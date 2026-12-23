@@ -1,0 +1,88 @@
+// @vitest-environment jsdom
+import {readFileSync} from 'node:fs';
+import {it,expect,vi,afterEach} from 'vitest';
+import {initRunners} from '../public/runners.js';
+afterEach(()=>vi.unstubAllGlobals());
+const tick=()=>new Promise(r=>setTimeout(r,0));
+it('renders only matching desktop event facts and notes, cancelling outdated or closed queries',async()=>{
+ document.documentElement.innerHTML=readFileSync('public/index.html','utf8');
+ HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};
+ HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');this.dispatchEvent(new Event('close'));};
+ const calls:{body:object;signal:AbortSignal;reply:(payload:unknown)=>void}[]=[];
+ vi.stubGlobal('fetch',vi.fn(async(url,init)=>{
+  const body=JSON.parse(init.body);
+  if(body.action==='list')return {ok:true,json:async()=>({runners:[]})};
+  if(url!=='/api/runners')throw Error('unexpected endpoint');
+  return new Promise(resolve=>calls.push({body,signal:init.signal,reply:payload=>resolve({ok:true,json:async()=>payload})}));
+ }));
+ initRunners({onOpen:vi.fn()});
+ document.getElementById('runners-btn')!.click();await tick();
+ const id='3ebf9901-d1bb-4dd6-b963-4c6437b21fb8';
+ const input=document.getElementById('runner-report-id') as HTMLInputElement;
+ const output=document.getElementById('runner-report-result')!;
+ const submit=()=>document.getElementById('runner-report-form')!.dispatchEvent(new Event('submit',{cancelable:true}));
+ input.value='not an event';submit();expect(calls).toHaveLength(0);
+ input.value=id.toUpperCase();submit();submit();
+ expect(calls[0].signal.aborted).toBe(true);
+ expect(calls[1].body).toEqual({action:'desktopReport',eventId:id});
+ const report={eventId:id,system:{code:'window_not_found',route:'background',path:'private'},notes:[{actual:'<img src=x>',secret:'private'}]};
+ calls[1].reply({report});await tick();
+ calls[0].reply({report:null});await tick();
+ expect(output.textContent).toContain('window_not_found');
+ expect(output.textContent).toContain('Agent 补报 1');
+ expect(output.textContent).toContain('<img src=x>');
+ expect(output.querySelector('img')).toBeNull();
+ expect(output.textContent).not.toContain('private');
+ submit();calls[2].reply({report:{...report,eventId:'other'}});await tick();
+ expect(output.textContent).not.toContain('window_not_found');
+ submit();document.getElementById('runners-close')!.click();
+ expect(calls[3].signal.aborted).toBe(true);
+ calls[3].reply({report});await tick();
+ expect(input.value).toBe('');
+ expect(output.textContent).toBe('');
+});
+it('opens from the Logo menu, saves/tests/edits/deletes without exposing a saved password',async()=>{
+ document.documentElement.innerHTML=readFileSync('public/index.html','utf8');
+ HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');this.dispatchEvent(new Event('close'));};
+ const calls:any[]=[],rows:any[]=[];
+ vi.stubGlobal('fetch',vi.fn(async(_url,init)=>{const body=JSON.parse(init.body);calls.push(body);let data:any={};
+  if(body.action==='list')data={runners:rows};
+  if(body.action==='save'){const {password,...r}=body.runner;const row={...r,id:r.id??'runner-1',hasPassword:Boolean(password)||Boolean(rows[0]?.hasPassword)};rows.splice(0,1,row);data={runner:row};}
+  if(body.action==='test')data={ok:true,message:'连接成功'};
+  if(body.action==='delete')rows.splice(0);
+  return {ok:true,json:async()=>structuredClone(data)};
+ }));
+ initRunners({onOpen:vi.fn()});
+ const click=(id:string)=>(document.getElementById(id) as HTMLButtonElement).click();
+ click('runners-btn');await tick();expect(document.getElementById('runners-dialog')!.hasAttribute('open')).toBe(true);
+ const fill=(id:string,value:string)=>{(document.getElementById(id) as HTMLInputElement).value=value;};
+ fill('runner-name','Test <server>');fill('runner-host','localhost');fill('runner-username','tester');fill('runner-password','fixture-secret');
+ document.getElementById('runner-form')!.dispatchEvent(new Event('submit',{cancelable:true}));await tick();
+ expect(document.getElementById('runner-platform')).toBeNull();expect(calls.find(c=>c.action==='save').runner.platform).toBe('windows');expect(calls.find(c=>c.action==='save').runner.password).toBe('fixture-secret');expect(document.body.textContent).not.toContain('fixture-secret');expect((document.getElementById('runner-password') as HTMLInputElement).value).toBe('');
+ expect(document.querySelector('#runners-list server')).toBeNull();expect(document.querySelector('#runners-list')!.textContent).toContain('Test <server>');
+ (document.querySelector('[data-runner-action="test"]') as HTMLButtonElement).click();await tick();expect(document.getElementById('runners-status')!.textContent).toBe('连接成功');
+ expect((document.getElementById('runner-password') as HTMLInputElement).value).toBe('');
+ fill('runner-name','Changed');document.getElementById('runner-form')!.dispatchEvent(new Event('submit',{cancelable:true}));await tick();expect(calls.filter(c=>c.action==='save').at(-1).runner.id).toBe('runner-1');expect(rows).toHaveLength(1);
+ (document.querySelector('[data-runner-action="delete"]') as HTMLButtonElement).click();await tick();expect(calls.at(-2)).toMatchObject({action:'delete',id:'runner-1'});expect(document.querySelector('#runners-list')!.textContent).toContain('尚未配置');
+});
+
+it('describes on-demand discovery and allows revocation when the provider is absent',async()=>{
+ document.documentElement.innerHTML=readFileSync('public/index.html','utf8');
+ HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};
+ const row={id:'test',name:'test',host:'win.invalid',username:'fixture',port:22,workdir:'',platform:'windows',desktopAllowed:true,desktopVersion:'v1'};
+ const calls:any[]=[];
+ vi.stubGlobal('fetch',vi.fn(async(_url,init)=>{
+  const body=JSON.parse(init.body);calls.push(body);
+  if(body.action==='desktop')row.desktopAllowed=body.desktopAllowed;
+  return {ok:true,json:async()=>structuredClone({runners:[row],runner:row,deviceDesktopReady:false})};
+ }));
+ initRunners({onOpen:vi.fn()});
+ document.getElementById('runners-btn')!.click();await tick();
+ const desktop=document.getElementById('runner-desktop') as HTMLInputElement;
+ expect(desktop.checked).toBe(true);expect(desktop.disabled).toBe(false);
+ desktop.click();await tick();
+ expect(calls.at(-1)).toMatchObject({action:'desktop',id:'test',desktopAllowed:false,desktopVersion:'v1'});
+ expect(desktop.disabled).toBe(true);
+ expect(document.getElementById('runners-dialog')!.textContent).not.toMatch(/下一轮消息|收到测试服务器提示/);
+ expect(document.getElementById('sshme-dialog')!.textContent).not.toContain('自动配对桌面');
+});

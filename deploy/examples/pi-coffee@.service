@@ -1,0 +1,16 @@
+[Unit]
+Description=PI Coffee %i
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/pi-coffee/current
+EnvironmentFile=%h/.config/pi-coffee/%i.env
+ExecStart=/usr/bin/env node dist/src/main.js %i
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=120
+UMask=0077
+
+[Install]
+WantedBy=default.target

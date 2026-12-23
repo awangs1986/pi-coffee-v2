@@ -1,0 +1,63 @@
+{
+  "name": "pi-coffee-harness",
+  "version": "0.3.5",
+  "description": "Native Pi Chat/Work harness, development prompt, Git and optional tool discovery",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "harness"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "pi": {
+    "extensions": [
+      "./dist/harness/extension.js",
+      "./dist/harness/integration.js",
+      "./dist/context/usage-extension.js"
+    ]
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/harness/public.d.ts",
+      "import": "./dist/harness/public.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "js-tiktoken": "1.0.21"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=0.99.1 <0.100.0 || >=1.0.0 <1.5.0 || ~1.6.0",
+    "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/awangs1986/pi-coffee-v2.git",
+    "directory": "plugin/agents/pi/extensions/harness"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "vitest run",
+    "test:package": "vitest run --config vitest.package.config.ts",
+    "check": "npm run build && npm test && npm run test:package",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.6.0",
+    "@types/node": "22.19.19",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12",
+    "typebox": "1.4.7"
+  }
+}

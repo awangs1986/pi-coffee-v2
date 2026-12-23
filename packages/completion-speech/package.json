@@ -1,0 +1,26 @@
+{
+  "name": "@pi-coffee/completion-speech",
+  "version": "0.1.2",
+  "private": true,
+  "type": "module",
+  "description": "Independent opt-in completion speech policy and browser components",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    },
+    "./profile": {
+      "types": "./profile.d.ts",
+      "import": "./profile.js"
+    },
+    "./browser": "./browser.js",
+    "./presentation": "./presentation.js"
+  },
+  "files": [
+    "*.js",
+    "*.d.ts",
+    "SKILL.md",
+    "README.md",
+    "LICENSE.upstream"
+  ]
+}

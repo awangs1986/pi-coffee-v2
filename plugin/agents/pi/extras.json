@@ -1,0 +1,7 @@
+{
+  "pi-xai-oauth": {
+    "version": "1.7.3-coffee.1",
+    "integrity": "sha512-09/QmvLtPepUZYb5C62P/BwKsvXT8ysbaJtVEZdRFtEVt+9TcP+UCoGtkpZI4eLKvx2vNIVIqQhMF9Fad2zcIg==",
+    "license": "MIT"
+  }
+}

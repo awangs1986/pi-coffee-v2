@@ -1,0 +1,23 @@
+# Place this map and server block in nginx's http context.
+map $http_upgrade $coffee_connection {
+    default upgrade;
+    '' close;
+}
+server {
+    listen 443 ssl;
+    server_name coffee.example.org;
+    ssl_certificate /etc/letsencrypt/live/coffee.example.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/coffee.example.org/privkey.pem;
+    client_max_body_size 64m;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $coffee_connection;
+        proxy_read_timeout 3600s;
+        proxy_buffering off;
+    }
+}

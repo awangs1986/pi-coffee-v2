@@ -1,0 +1,48 @@
+import type {DesktopJournal,DesktopSnapshot,ReceiptScope} from './desktop-journal.js';
+import type {ReportStore,TurnDecision,WindowsProvider} from '@pi-coffee/desktop-provider';
+import type {DesktopBinding,DesktopProvider} from './desktop-provider.js';
+
+export type Mode='view'|'background'|'control';
+export interface DesktopAuthority {
+ runnerRoot:string;
+ grantId:string;
+ mode:Mode;
+ withConnection?:TurnDecision['withConnection'];
+ saveTarget?:TurnDecision['saveTarget'];
+ current():Promise<boolean>;
+ stopped():void;
+}
+export type DesktopWithdrawal={confirmed:boolean;display?:'not_requested'|'unconfirmed'|'returned'|'failed';displayReturned?:boolean;revision?:number;operationId?:string;outcome:'none'|'verified'|'delivered'|'refused'|'effect_unknown'};
+export type WithdrawalListener=(binding:DesktopBinding,notice:DesktopWithdrawal)=>void;
+export type ManagedProvider=DesktopProvider & {
+ /** Present only after Host startup has verified the external Windows package. */
+ delivery?:{release:string;windowsPackageVersion:string};
+ work?:WindowsProvider['work'];
+ resources?:WindowsProvider['resources'];
+ reports?:ReportStore;
+ deliversReminders?:boolean;
+ subscribe?:(listener:WithdrawalListener)=>()=>void;
+ accepts?:(scope:string,task:string)=>boolean;
+ journal?:DesktopJournal;
+ closeFailed?:(binding:DesktopBinding)=>void;
+ lastStop?:(binding:ReceiptScope)=>Promise<DesktopSnapshot|undefined>;
+ shutdown?:()=>Promise<void>;
+};
+// Private capabilities are keyed by object identity. A reconstructed binding
+// from JSON or a second task can never select a directory or issue a grant.
+const active=new WeakMap<DesktopBinding,DesktopAuthority>();
+export function authorize(binding:DesktopBinding,grant:DesktopAuthority){
+ active.set(binding,grant);
+}
+export function retireTurn(binding:DesktopBinding){
+ const grant=active.get(binding);
+ if(!grant)return;
+ active.delete(binding);
+ grant.stopped();
+}
+export async function resolveAuthorizedWindowsTurn(binding:DesktopBinding){
+ const grant=active.get(binding);
+ if(!grant||binding.target.purpose!=='testing'||binding.signal.aborted||
+    !await binding.current()||!await grant.current()||binding.signal.aborted)return;
+ return grant;
+}

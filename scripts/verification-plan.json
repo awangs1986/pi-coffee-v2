@@ -1,0 +1,29 @@
+{
+  "steps": [
+    {
+      "name": "check-without-mishu",
+      "argv": [
+        "$NODE",
+        "scripts/check.mjs",
+        "--without-mishu",
+        "--retry-transient-tests"
+      ]
+    },
+    {
+      "name": "goalplus-workspace",
+      "argv": [
+        "npm",
+        "test",
+        "-w",
+        "pi-goalplus"
+      ]
+    },
+    {
+      "name": "goalplus-activation",
+      "argv": [
+        "$NODE",
+        "scripts/probe-v2-goalplus.mjs"
+      ]
+    }
+  ]
+}

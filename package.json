@@ -1,0 +1,77 @@
+{
+  "name": "pi-coffee-server",
+  "version": "2.0.2",
+  "private": true,
+  "repository": {"type": "git", "url": "https://github.com/awangs1986/pi-coffee-v2.git"},
+  "description": "PI Coffee V2 — Host, Web, Relay and Agent plugins",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "npm run build --workspaces && node scripts/clean.mjs && tsc -p tsconfig.json && node scripts/build-linux-kernel.mjs && node scripts/copy-runtime.mjs && node scripts/build-vendor.mjs && node scripts/copy-public.mjs",
+    "test": "vitest run",
+    "check": "node scripts/check.mjs",
+    "start": "node dist/src/main.js all",
+    "start:host": "node dist/src/main.js host",
+    "probe:owner-access": "npm run build && node scripts/probe-owner-access.mjs",
+    "smoke:gitea-workspaces": "npm run build && node scripts/smoke-gitea-workspaces.mjs",
+    "start:web": "node dist/src/main.js web",
+    "start:relay": "node dist/src/main.js relay",
+    "lint": "eslint public scripts eslint.config.mjs",
+    "check:browser": "node scripts/check-browser.mjs",
+    "verify": "node scripts/verify.mjs",
+    "hooks:install": "node scripts/install-hooks.mjs",
+    "check:release": "node scripts/verify.mjs --require-review .coffee-verification/review.json",
+    "verify:fresh": "node scripts/verify-fresh.mjs",
+    "test:tools": "vitest run test/developer-verification.test.ts test/developer-lint.test.ts test/developer-publish.test.ts test/developer-release.test.ts test/developer-fresh.test.ts test/release-status-http.test.ts",
+    "test:sidebar": "vitest run test/shell-logic.test.ts test/local-first-app.test.ts test/sidebar-interaction.test.ts test/sidebar-http.test.ts test/native-agents.test.ts",
+    "version:release": "node scripts/bump-version.mjs",
+    "test:pi": "npm test --workspaces",
+    "extras:install": "node scripts/install-pi-extras.mjs",
+    "probe:plugins": "node scripts/probe-v2-plugins.mjs",
+    "probe:codex-local": "node scripts/probe-v2-codex.mjs"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.6.0",
+    "@earendil-works/pi-ai": "1.6.0",
+    "@earendil-works/pi-coding-agent": "1.6.0",
+    "@earendil-works/pi-tui": "1.6.0",
+    "@pi-coffee/desktop-provider": "https://raw.githubusercontent.com/awangs1986/pi-coffee-v2/v2.0.2/vendor/pi-coffee-desktop-provider-0.13.1.tgz",
+    "context-handoff": "0.2.0-experimental.8",
+    "pi-antigravity": "0.15.0",
+    "pi-coffee-harness": "0.3.5",
+    "pi-coffee-lsp": "0.4.8",
+    "pi-goalplus": "0.4.2",
+    "pi-subagents": "0.89.2",
+    "pi-web-access": "0.48.0",
+    "typebox": "1.3.36",
+    "ws": "8.21.3",
+    "yaml": "2.8.3"
+  },
+  "devDependencies": {
+    "@pierre/diffs": "1.5.1",
+    "@types/node": "22.19.19",
+    "@types/ws": "8.18.1",
+    "dompurify": "3.4.17",
+    "esbuild": "0.28.2",
+    "eslint": "10.12.0",
+    "fake-indexeddb": "6.2.5",
+    "globals": "17.13.0",
+    "jsdom": "^30.1.0",
+    "marked": "^18.0.11",
+    "playwright": "1.63.0",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12"
+  },
+  "overrides": {
+    "@hono/node-server": "2.1.11",
+    "fast-uri": "3.1.9",
+    "hono": "4.13.20",
+    "undici": "8.12.4",
+    "vite": "8.3.3"
+  },
+  "workspaces": [
+    "plugin/agents/pi/extensions/*"
+  ]
+}
