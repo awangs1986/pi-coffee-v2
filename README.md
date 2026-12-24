@@ -1,44 +1,81 @@
-# PI Coffee V2
+<div align="center">
 
-**把运行在服务器上的 Pi 和 Codex，变成可以从浏览器继续使用的开发工作台。** 在电脑上打开一个仓库，让 Agent 修改代码。离开后可从另一台设备查看进度、核对差异、继续会话。服务器负责执行，浏览器无需安装 CLI。
+# ☕ PI Coffee V2
 
-本仓库提供 **2.0.2** 源码快照。主要支持 Linux 服务端和现代浏览器，当前启用 Pi、Codex 两种引擎。你需要自己的模型账号或 API 凭据。首次使用建议从单用户、仅回环访问开始。
+### AI coding agents for small teams that build real products.
 
-[安装与部署](docs/deployment.md) · [架构与源码导览](docs/architecture.md) · [使用与排障](docs/operations.md) · [配置样例](deploy/examples/) · [个人备份与恢复](docs/deployment/personal-backup.md)
+**A self-hosted, multi-user development workspace for software companies, indie game studios, startups and small engineering teams.**
 
-## 可以做什么
+[English](#english) · [简体中文](#简体中文) · [Quick Start](#quick-start) · [Team Deployment](docs/deployment.md)
 
-| 场景 | 工作方式 |
-|---|---|
-| 日常问答 | 在 Chat 中选择引擎和模型，上传材料，查看流式回复。上传需要开启传输服务 |
-| 开发项目 | 在 Work 中绑定项目、创建任务、查看文件和差异、核对生成的交付物。GitHub 或 Gitea 的读写取决于自己的授权 |
-| 长任务 | Host 持有任务、队列和原生会话绑定。刷新页面可以重新同步，关闭标签页不会主动终止执行 |
-| 多引擎 | 通过适配器统一接收事件和处理指令。切换引擎时通过交接机制传递上下文，各引擎仍保留自己的原生历史 |
-| 远程验证 | 授权测试机处理命令和文件。需要图形界面时，经工具注册表按需调用可选 Desktop Runner |
-| 诊断 | 展开左上角的「Host 插件」核对实际加载版本。用事件号在「远程计算机 · 测试服务器」查询当前账号已打开任务的报告 |
+![Version](https://img.shields.io/badge/snapshot-v2.0.2-795548?style=flat-square)
+![Pi](https://img.shields.io/badge/Agent-Pi-4668b0?style=flat-square)
+![Codex](https://img.shields.io/badge/Agent-Codex-217a64?style=flat-square)
+![Linux Host](https://img.shields.io/badge/Host-Linux-333333?style=flat-square)
+![Self-hosted](https://img.shields.io/badge/Self--hosted-Team_Workspace-795548?style=flat-square)
 
-## 先看全貌
+</div>
+
+<a id="english"></a>
+
+## One development workspace. Multiple people and AI agents.
+
+PI Coffee V2 turns server-side **Pi Coding Agent and Codex** into a browser-accessible AI development platform. Instead of every developer having to manage a separate terminal, the team can access its project workspaces, run agent tasks, inspect code changes and resume sessions from a common web entry point.
+
+Built for small companies that want AI-assisted software engineering without having to build and maintain their own agent infrastructure. Run it on your Linux server, connect your existing repositories and model credentials, and choose an appropriate deployment topology for your team.
+
+### Who is it for?
+
+| Team | Example workflow |
+| --- | --- |
+| **Game studios & indie game developers** | Work on gameplay systems, tools, UI and asset pipelines; run builds and tests on authorized machines. Use an optional desktop integration for GUI-dependent verification. |
+| **Software companies & product teams** | Work on features and bug fixes through repository-bound tasks, inspect diffs and coordinate changes through GitHub or Gitea. |
+| **Small businesses & startups** | Provide a common browser entry point to server-side coding agents without installing every CLI on every workstation. |
+| **QA, technical designers & remote collaborators** | Review task output, inspect files and diffs, or use an authorized runner for project-specific verification. |
+
+Example: a small game studio can have a programmer work on combat logic, a tools developer work on an asset importer, and a QA colleague verify a build on a dedicated test machine. Coordinate changes using separate branches or workspaces and your normal Git review process. PI Coffee provides the agent workbench; it does not replace your game engine, version control or review policy.
+
+## What you can do
+
+| Capability | How it works |
+| --- | --- |
+| **Multi-user AI workspace** | Gitea OAuth, an account allowlist and user-scoped workspaces; optional routing to a dedicated Host per user. |
+| **Multi-agent / multi-engine development** | Pi and Codex adapters provide a common interface while keeping their native sessions. Switch engines with context handoff; model availability depends on your credentials. |
+| **Browser-based coding** | Chat for everyday questions and Work for repository-bound development. No agent CLI is required in the browser. |
+| **Long-running agent tasks** | The Host owns tasks, queues and native session bindings. Close a browser tab without actively stopping the job; reconnect and synchronize when you return. Host restart may interrupt execution. |
+| **Git collaboration** | Connect authorized GitHub or Gitea repositories, inspect files, recent changes and branch diffs. Commit/push permissions depend on your repository authorization. |
+| **Remote build and testing** | Bind authorized machines for command execution and file operations. Optional Windows Desktop Runner requires a separately obtained device package. |
+| **Agent extensions** | Pi workspaces include harness, LSP, context handoff and GoalPlus integrations. |
+| **Self-hosted deployment** | Separate Web and Host services, Linux runtime, optional Relay, configurable model providers and dedicated per-user Hosts for separate trust domains. |
+| **Operational visibility** | Inspect Host plugin versions, task-scoped runner receipts, logs and recovery information; use the documented backup and upgrade paths. |
+
+## Architecture
+
 
 ```mermaid
 flowchart LR
-    User["浏览器"] <-->|"HTTP + WebSocket"| Web["Web 网关"]
-    Web <-->|"账号作用域 + Host 令牌"| Host["Host 工作台"]
-    Host --> Pi["Pi 适配器与扩展"]
+    subgraph Team["Small development team"]
+        Lead["Tech lead"]
+        Dev["Developers"]
+        QA["QA / designers"]
+    end
+    Team <-->|"Browser · HTTPS / WebSocket"| Web["Web gateway · Gitea OAuth"]
+    Web <-->|"User scope + host token"| Host["Linux Host · workspace & task sessions"]
+    Host --> Pi["Pi Coding Agent"]
     Host --> Codex["Codex app-server"]
-    Host --> Store["工作区、任务、会话与回执"]
-    Host --> Git["GitHub / Gitea"]
-    Host --> Tools["工具注册表"]
-    Tools --> Runner["远程命令与文件"]
-    Tools --> Desktop["可选 Windows 桌面助手"]
-    Pi -.-> Relay["可选 Relay"]
-    Relay -.-> API["自行配置的上游"]
+    Host <--> Git["GitHub / Gitea"]
+    Host --> Tools["Authorized tool registry"]
+    Tools --> Runner["Remote test machines"]
+    Tools -.-> Desktop["Optional Windows Desktop Runner"]
 ```
 
-Web 与 Host 可运行在同一个进程中，也可以拆开。Web 重启可能需要重新登录，Host 重启可能中断执行。正式升级前请先排空任务。
+Web and Host can run together or separately. Browser login, repository authorization, model credentials and remote-device permissions are independent. Shared Host deployment provides application-level account scopes; it is **not an operating-system sandbox for mutually untrusted users**. Use dedicated system accounts or VMs, separate Host tokens and native configuration directories for different trust domains.
 
-## 单机快速启动
+## Quick Start
 
-使用专门的非 root Linux 账号。准备 **Node.js 22.19 或更高版本的 22.x**、匹配的 Node 头文件、npm 10、Git、Python 3、C 编译器与常见 Linux 命令行工具。以下指令适合独占的开发机或虚拟机。
+Current source snapshot: **2.0.2**. Start with a private single-user Linux development machine or VM.
+
+Requirements: non-root Linux account, Node.js 22.x (at least 22.19) with matching development headers, npm 10, Git, Python 3 and a C compiler. Install and authenticate a compatible Codex CLI separately if you plan to use Codex. Configure your own model provider or API credentials.
 
 ```bash
 git clone https://github.com/awangs1986/pi-coffee-v2.git
@@ -59,13 +96,94 @@ export PI_COFFEE_CODEX_SANDBOX=workspace-write PI_COFFEE_CODEX_APPROVAL=on-reque
 node dist/src/main.js all
 ```
 
-在同一台电脑访问 [http://127.0.0.1:3000](http://127.0.0.1:3000)。如果服务运行在远端，在自己的电脑执行 `ssh -N -L 3300:127.0.0.1:3000 user@server.example.org`，再访问 [http://127.0.0.1:3300](http://127.0.0.1:3300)。替换示例用户名和域名。
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000). For a remote server, use an SSH local port forward:
 
-**这套快速启动没有 Web 登录保护。** 仅适合独占环境。不要将端口映射至公网或把未鉴权的回环服务直接接入反向代理。服务可以打开时，模型仍可能需要登录。下一步请按[部署指南](docs/deployment.md)配置引擎和身份。
+```bash
+ssh -N -L 3300:127.0.0.1:3000 user@server.example.org
+```
 
-## 发布范围
+Then open [http://127.0.0.1:3300](http://127.0.0.1:3300). Replace the example user and hostname.
 
-- 根目录包含 Pi 扩展的 npm workspaces。所有工作区源码随本仓库提供，不需要另外检出作者的代码仓库。独立的 Desktop Provider 固定到本仓库的 HTTPS 标签地址，锁文件记录完整性摘要。首次安装需要访问 npm 公共源和 GitHub Raw。
-- Host 侧包含 R14.1 接口和 Provider 0.13.1。独立的 Windows 设备包 `coffee-093.zip` 由设备端项目单独交付，未包含在本仓库。没有设备包也能启动聊天与开发工作台。不要下载来历不明的替代包。
-- MISHU 保持禁用。额外 OAuth 扩展、外部备份服务和模型凭据均不随仓库分发。示例域名与测试身份不能用于实际登录。
-- 本仓库独立初始化，不携带原开发仓库的历史、账号配置、部署记录或运行数据。保留上游组件的许可证及必要出处。项目根目录未授予统一的开源许可证，使用和再分发前请确认授权范围。
+> [!WARNING]
+> This quick start has **no Web login protection** and is for a private single-user environment only. Do not expose it to the internet or put the unauthenticated service behind a public reverse proxy. For team use, follow the authenticated deployment guide.
+
+## Team deployment
+
+- **Solo trial:** private loopback service and SSH tunnel.
+- **Small trusted team:** separate Web and Host processes, HTTPS reverse proxy, Gitea OAuth and an account allowlist.
+- **Separate trust domains:** route users to dedicated isolated Hosts with individual credentials and tokens.
+
+[Deployment and authentication](docs/deployment.md) · [Architecture and source map](docs/architecture.md) · [Operations and troubleshooting](docs/operations.md) · [Configuration examples](deploy/examples/) · [Backup & recovery](docs/deployment/personal-backup.md)
+
+The detailed technical guides are currently in Chinese. Follow the deployment guide for model login, permissions and first-run verification.
+
+## Release scope
+
+- Version 2.0.2 is a source snapshot for Linux Hosts and modern browsers, with Pi and Codex enabled. Bring your own authorized model accounts; credentials and subscriptions are not included.
+- All Pi npm workspace sources needed by this repository are included. The separate Desktop Provider dependency is pinned to an HTTPS tag URL with a lockfile integrity digest. Installation requires npm and GitHub Raw access.
+- Host includes R14.1 interfaces and Desktop Provider 0.13.1. The independently distributed Windows package `coffee-093.zip` is **not** included. Chat and Work can start without it. Obtain only an authorized matching package.
+- MISHU remains disabled. Additional OAuth extensions, external backup services, live configuration and running data are not distributed. Web restart may require reauthentication; drain tasks before Host upgrades.
+- The repository starts with a clean history. Upstream component license notices are retained. **There is no unified open-source license at the project root.** Confirm the applicable permissions before use or redistribution.
+
+---
+
+<a id="简体中文"></a>
+
+## PI Coffee V2：面向小团队的 AI 协作开发平台
+
+**让团队成员在同一个 Web 工作台上使用 AI Agent，协作开发软件与游戏。**
+
+PI Coffee V2 不是单纯的 AI 聊天界面，而是将运行在服务器上的 Pi Coding Agent 与 Codex 转化为面向实际项目的开发工作台。特别面向独立游戏工作室、小型游戏公司、软件开发团队、初创企业及中小型企业的内部研发部门。
+
+在自己的 Linux 服务器上集中部署 Agent。团队成员通过浏览器进入各自有权访问的工作区，创建开发任务、查看代码差异、核对交付物、继续长任务，并结合既有 Git 工作流协作。不需要每台工作电脑都安装 Agent CLI。
+
+### 适合哪些团队？
+
+| 场景 | 可以怎样使用 |
+| --- | --- |
+| **游戏公司、独立游戏工作室** | 分工开发玩法、战斗系统、编辑器、UI 与资源管线，在授权测试机上执行构建与验证；图形界面验证需可选桌面组件。 |
+| **软件公司、产品研发团队** | 在绑定仓库的 Work 中开发功能、修复 Bug、查看代码变化，通过 GitHub 或 Gitea 协作。 |
+| **小企业、创业团队** | 在自有服务器上集中部署 AI 开发工具，提供团队统一入口，分别管理正常授权的身份与模型配置。 |
+| **远程开发、QA 与技术设计师** | 查看任务、输出与差异，按授权使用远程测试机，在自己的设备上继续工作。 |
+
+例如，一个小型游戏工作室中的程序员负责战斗系统，工具开发人员负责素材导入器，QA 在授权测试机上核验构建。各自通过工作区和 Git 分支推进，最后按照团队自己的代码审查规则合入。PI Coffee 提供 Agent 工作台，不替代游戏引擎或版本控制系统。
+
+## 核心能力
+
+- **多人使用与身份管理：** Gitea OAuth 登录、允许名单、用户作用域；支持按用户路由至独立 Host。
+- **多 Agent / 多引擎：** Pi 与 Codex 统一接入，原生会话独立，切换时进行上下文交接。
+- **项目工作台：** Chat 用于问答，Work 绑定仓库和任务；查看实时回复、文件、代码差异和交付物，上传需启用传输服务。
+- **长程开发任务：** 服务端保留任务、队列和会话绑定，浏览器关闭不主动终止执行，重新进入后可同步状态。
+- **Git 协作：** 支持授权的 GitHub / Gitea 仓库，检查任务改动与分支差异，遵循实际仓库权限。
+- **远程构建与测试：** 连接获授权的测试机，使用命令与文件通道；Windows GUI 操作需另行配置匹配的 Desktop Runner。
+- **Pi 扩展生态：** Harness、LSP、上下文交接、GoalPlus 等集成。
+- **私有部署：** Linux Host、独立 Web 网关、可选 Relay、自带模型账号和 API 凭据；支持不同信任域的多 Host 路由。
+- **运维与恢复：** 查看插件版本、任务回执、日志以及备份、升级和恢复指南。
+
+### 如何部署？
+
+[单机快速启动（命令）](#quick-start) · [小团队部署及认证](docs/deployment.md) · [架构与源码导览](docs/architecture.md) · [使用与排障](docs/operations.md) · [配置样例](deploy/examples/) · [个人备份与恢复](docs/deployment/personal-backup.md)
+
+建议先用独占 Linux 账号和回环地址体验。**多人使用时**，采用独立 Host / Web 进程、HTTPS 反向代理、Gitea OAuth 和允许名单；互不信任的用户采用独立系统账号或虚拟机、独立 Host 令牌及原生配置目录。共享系统账号只提供应用层作用域，不能当作操作系统级隔离。
+
+快速启动模式没有 Web 登录保护，不能直接暴露公网。浏览器、仓库、模型和远程设备分别授权。Web 重启可能需要重新登录，Host 重启可能中断执行；升级前请先排空任务。
+
+### 当前版本与发布边界
+
+- 本仓库提供 **2.0.2** 源码快照，主要支持 Linux 服务端和现代浏览器，当前启用 Pi、Codex 两种引擎。模型账号或 API 凭据由使用者自行准备。
+- 根目录包含 Pi 扩展 npm workspaces，无需另外检出作者的代码仓库。Desktop Provider 固定到本仓库 HTTPS 标签地址，锁文件记录完整性摘要。首次安装需要访问 npm 公共源和 GitHub Raw。
+- Host 侧包含 R14.1 接口和 Provider 0.13.1。Windows 设备包 `coffee-093.zip` 由设备端项目单独交付，**未包含**在该仓库中。没有设备包也能启动聊天与开发工作台。不要下载来历不明的替代包。
+- MISHU 保持禁用。额外 OAuth 扩展、外部备份服务和模型凭据均不随仓库分发。示例域名与测试身份不可用于实际登录。
+- 本仓库独立初始化，不携带原开发仓库的历史、账号配置、部署记录或运行数据。保留上游组件许可证及必要出处。**项目根目录未授予统一的开源许可证**，请在使用和再分发之前确认授权范围。
+
+---
+
+## Discover / 项目关键词
+
+AI coding agent · multi-agent · agent orchestration · multi-user workspace · team collaboration · collaborative software development · self-hosted AI · browser IDE · remote development · agentic engineering · AI-assisted software engineering · Vibe Coding · game development · indie game studio · software development · DevTools · Pi Coding Agent · Codex · GitHub · Gitea · LSP · remote testing · computer use (optional Desktop Runner)
+
+AI 编程 · 多人协作 · 多 Agent · 游戏开发 · 软件研发 · 独立游戏工作室 · 中小企业 · 私有部署 · 远程开发 · 自动化测试 · 长程任务 · 代码审查与差异查看 · Agent 工作台
+
+If PI Coffee fits your team, consider starring the repository. Feedback and deployment experiences are welcome in [Issues](https://github.com/awangs1986/pi-coffee-v2/issues).
+
+如果 PI Coffee 符合你团队的需求，欢迎 Star，或者在 [Issues](https://github.com/awangs1986/pi-coffee-v2/issues) 分享使用体验与反馈。
