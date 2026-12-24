@@ -17,8 +17,16 @@
 ![Agent adapters](https://img.shields.io/badge/Architecture-Extensible_Agent_Adapters-795548?style=flat-square)
 ![Linux Host](https://img.shields.io/badge/Host-Linux-333333?style=flat-square)
 ![Self-hosted](https://img.shields.io/badge/Self--hosted-Team_Workspace-795548?style=flat-square)
+![Single-account sharing](https://img.shields.io/badge/Sharing-Single_Account_Multi_User-b8860b?style=flat-square)
 
 </div>
+
+> [!IMPORTANT]
+> **🔑 Single-account, multi-user safe sharing — one deployment, a whole team**
+> Deploy once on a single Linux account and share it safely with your team: every member signs in with their own Gitea identity and works inside an isolated user scope (`PI_COFFEE_SHARED_HOST=1`). This is application-level isolation — use separate system accounts or VMs for mutually untrusted users.
+>
+> **🔑 单个账号，多人安全分享使用**
+> 只需在一个 Linux 账号上部署一次，即可安全分享给整个团队：每位成员使用自己的 Gitea 身份登录，在各自隔离的用户作用域内工作（`PI_COFFEE_SHARED_HOST=1`）。这是应用层隔离；面对互不信任的用户，请使用独立系统账号或虚拟机。
 
 <a name="english"></a>
 
