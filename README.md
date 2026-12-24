@@ -1,12 +1,14 @@
 <div align="center">
 
+<img src="https://raw.githubusercontent.com/awangs1986/catskills/main/docs/engineering/poster/cats/cat_teacher.png" alt="A ginger-and-white cat welcomes your development team to PI Coffee" width="210">
+
 # ☕ PI Coffee V2
 
-### AI coding agents for small teams that build real products.
+### A cozy home for your team's AI coding agents.
 
 **A self-hosted, multi-user development workspace for software companies, indie game studios, startups and small engineering teams.**
 
-[English](#english) · [简体中文](#简体中文) · [Quick Start](#quick-start) · [Team Deployment](docs/deployment.md)
+[English](#english) · [简体中文](#简体中文) · [Meet the cats](#meet-the-coffee-cats) · [Quick Start](#quick-start) · [Team Deployment](docs/deployment.md)
 
 ![Version](https://img.shields.io/badge/snapshot-v2.0.2-795548?style=flat-square)
 ![Pi](https://img.shields.io/badge/Agent-Pi-4668b0?style=flat-square)
@@ -16,7 +18,7 @@
 
 </div>
 
-<a id="english"></a>
+<a name="english"></a>
 
 ## One development workspace. Multiple people and AI agents.
 
@@ -48,6 +50,30 @@ Example: a small game studio can have a programmer work on combat logic, a tools
 | **Agent extensions** | Pi workspaces include harness, LSP, context handoff and GoalPlus integrations. |
 | **Self-hosted deployment** | Separate Web and Host services, Linux runtime, optional Relay, configurable model providers and dedicated per-user Hosts for separate trust domains. |
 | **Operational visibility** | Inspect Host plugin versions, task-scoped runner receipts, logs and recovery information; use the documented backup and upgrade paths. |
+
+## Meet the Coffee Cats
+
+A little cat café for the people who build software together. Every cat represents a part of the team's development workflow, from planning to verification and maintenance.
+
+给一起开发软件和游戏的人开一间猫咖。每只猫代表团队研发中的一种工作角色，从需求对齐、编程、调试到测试与维护。
+
+<table width="100%">
+  <tr>
+    <td align="center" width="33%"><img src="https://raw.githubusercontent.com/awangs1986/catskills/main/docs/engineering/poster/cats/cat_storyteller.png" width="135" alt="The planner · 策划猫"><br><strong>The planner · 策划猫</strong><br><sub>Product ideas, tasks and project context<br>需求、任务与项目上下文</sub></td>
+    <td align="center" width="33%"><img src="https://raw.githubusercontent.com/awangs1986/catskills/main/docs/engineering/poster/cats/cat_clipboard.png" width="135" alt="The tester · 测试猫"><br><strong>The tester · 测试猫</strong><br><sub>Builds, test machines and verification<br>构建、测试机与验收</sub></td>
+    <td align="center" width="33%"><img src="https://raw.githubusercontent.com/awangs1986/catskills/main/docs/engineering/poster/cats/cat_detective.png" width="135" alt="The debugger · 侦探猫"><br><strong>The debugger · 侦探猫</strong><br><sub>Follow logs, diffs and failures<br>追踪日志、差异与故障</sub></td>
+  </tr>
+</table>
+
+<table width="100%">
+  <tr>
+    <td align="center" width="33%"><img src="https://raw.githubusercontent.com/awangs1986/catskills/main/docs/engineering/poster/cats/cat_shield.png" width="135" alt="The guardian · 守护猫"><br><strong>The guardian · 守护猫</strong><br><sub>Review changes and respect permissions<br>审查改动、尊重授权</sub></td>
+    <td align="center" width="33%"><img src="https://raw.githubusercontent.com/awangs1986/catskills/main/docs/engineering/poster/cats/cat_broom.png" width="135" alt="The maintainer · 清洁猫"><br><strong>The maintainer · 清洁猫</strong><br><sub>Keep workspaces and code organized<br>整理工作区与持续维护</sub></td>
+    <td align="center" width="33%"><img src="https://raw.githubusercontent.com/awangs1986/catskills/main/docs/engineering/poster/cats/cat_dizzy.png" width="135" alt="The wanderer · 迷路猫"><br><strong>The wanderer · 迷路猫</strong><br><sub>Find the session and resume the work<br>找回会话、继续工作</sub></td>
+  </tr>
+</table>
+
+<p align="center"><sub>Illustrations from our sibling project <a href="https://github.com/awangs1986/catskills">Cat Skills</a>. These mascots illustrate team workflows, not separate built-in agent products.</sub></p>
 
 ## Architecture
 
@@ -127,9 +153,11 @@ The detailed technical guides are currently in Chinese. Follow the deployment gu
 
 ---
 
-<a id="简体中文"></a>
+<a name="简体中文"></a>
 
 ## PI Coffee V2：面向小团队的 AI 协作开发平台
+
+<p align="center"><img src="https://raw.githubusercontent.com/awangs1986/catskills/main/docs/engineering/poster/cats/cat_storyteller.png" alt="花猫带着故事书和你一起开始新项目" width="150"></p>
 
 **让团队成员在同一个 Web 工作台上使用 AI Agent，协作开发软件与游戏。**
 
@@ -148,7 +176,7 @@ PI Coffee V2 不是单纯的 AI 聊天界面，而是将运行在服务器上的
 
 例如，一个小型游戏工作室中的程序员负责战斗系统，工具开发人员负责素材导入器，QA 在授权测试机上核验构建。各自通过工作区和 Git 分支推进，最后按照团队自己的代码审查规则合入。PI Coffee 提供 Agent 工作台，不替代游戏引擎或版本控制系统。
 
-## 核心能力
+## 🐾 核心能力
 
 - **多人使用与身份管理：** Gitea OAuth 登录、允许名单、用户作用域；支持按用户路由至独立 Host。
 - **多 Agent / 多引擎：** Pi 与 Codex 统一接入，原生会话独立，切换时进行上下文交接。
@@ -178,7 +206,7 @@ PI Coffee V2 不是单纯的 AI 聊天界面，而是将运行在服务器上的
 
 ---
 
-## Discover / 项目关键词
+## 🐾 Discover / 项目关键词
 
 AI coding agent · multi-agent · agent orchestration · multi-user workspace · team collaboration · collaborative software development · self-hosted AI · browser IDE · remote development · agentic engineering · AI-assisted software engineering · Vibe Coding · game development · indie game studio · software development · DevTools · Pi Coding Agent · Codex · GitHub · Gitea · LSP · remote testing · computer use (optional Desktop Runner)
 
@@ -186,4 +214,4 @@ AI 编程 · 多人协作 · 多 Agent · 游戏开发 · 软件研发 · 独立
 
 If PI Coffee fits your team, consider starring the repository. Feedback and deployment experiences are welcome in [Issues](https://github.com/awangs1986/pi-coffee-v2/issues).
 
-如果 PI Coffee 符合你团队的需求，欢迎 Star，或者在 [Issues](https://github.com/awangs1986/pi-coffee-v2/issues) 分享使用体验与反馈。
+如果 PI Coffee 符合你团队的需求，欢迎给猫咖点一颗 Star，或者在 [Issues](https://github.com/awangs1986/pi-coffee-v2/issues) 分享使用体验与反馈。
