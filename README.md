@@ -6,13 +6,15 @@
 
 ### A cozy home for your team's AI coding agents.
 
-**A self-hosted, multi-user development workspace for software companies, indie game studios, startups and small engineering teams.**
+**A self-hosted, multi-user, multi-agent development platform for software companies, indie game studios, startups and small engineering teams.**<br>
+**One workspace. Multiple agent engines. Choose the right agent for each task.**
 
 [English](#english) · [简体中文](#简体中文) · [Meet the cats](#meet-the-coffee-cats) · [Quick Start](#quick-start) · [Team Deployment](docs/deployment.md)
 
 ![Version](https://img.shields.io/badge/snapshot-v2.0.2-795548?style=flat-square)
 ![Pi](https://img.shields.io/badge/Agent-Pi-4668b0?style=flat-square)
 ![Codex](https://img.shields.io/badge/Agent-Codex-217a64?style=flat-square)
+![Agent adapters](https://img.shields.io/badge/Architecture-Extensible_Agent_Adapters-795548?style=flat-square)
 ![Linux Host](https://img.shields.io/badge/Host-Linux-333333?style=flat-square)
 ![Self-hosted](https://img.shields.io/badge/Self--hosted-Team_Workspace-795548?style=flat-square)
 
@@ -22,9 +24,21 @@
 
 ## One development workspace. Multiple people and AI agents.
 
-PI Coffee V2 turns server-side **Pi Coding Agent and Codex** into a browser-accessible AI development platform. Instead of every developer having to manage a separate terminal, the team can access its project workspaces, run agent tasks, inspect code changes and resume sessions from a common web entry point.
+PI Coffee V2 integrates multiple AI coding agent engines into a browser-accessible development platform. **Pi Coding Agent and OpenAI Codex are supported in the current public snapshot.** Instead of every developer having to manage a separate terminal, the team can access its project workspaces, run agent tasks, inspect code changes and resume sessions from a common web entry point.
 
 Built for small companies that want AI-assisted software engineering without having to build and maintain their own agent infrastructure. Run it on your Linux server, connect your existing repositories and model credentials, and choose an appropriate deployment topology for your team.
+
+## Bring your own agent engine
+
+Work with multiple AI coding agents through a unified browser experience instead of tying your whole team to a single agent or model provider.
+
+| Agent engine | Public v2.0.2 support |
+| --- | --- |
+| **Pi Coding Agent** | Included; configurable Pi providers, native sessions and extension ecosystem. |
+| **OpenAI Codex** | Included adapter; install and authenticate a compatible Codex CLI with app-server. |
+| **Claude Code, Cursor, Grok Build, Antigravity** | Named engine identities exist in the source architecture, but these engines are not enabled in the public v2.0.2 snapshot. Additional adapters, packaging and verification are required for actual use. |
+
+**Extensible by design:** the [agent adapter architecture](docs/architecture.md) separates browser UI, task execution and engine-specific commands/events. New engine integrations can be implemented without rewriting the entire workbench. Each engine retains its own native history; context handoff helps users move between supported engines. Model access still depends on the configured provider and authorized credentials.
 
 ### Who is it for?
 
@@ -89,6 +103,7 @@ flowchart LR
     Web <-->|"User scope + host token"| Host["Linux Host · workspace & task sessions"]
     Host --> Pi["Pi Coding Agent"]
     Host --> Codex["Codex app-server"]
+    Host -.-> Other["Additional engine adapters · extension path"]
     Host <--> Git["GitHub / Gitea"]
     Host --> Tools["Authorized tool registry"]
     Tools --> Runner["Remote test machines"]
@@ -159,11 +174,19 @@ The detailed technical guides are currently in Chinese. Follow the deployment gu
 
 <p align="center"><img src="https://raw.githubusercontent.com/awangs1986/catskills/main/docs/engineering/poster/cats/cat_storyteller.png" alt="花猫带着故事书和你一起开始新项目" width="150"></p>
 
-**让团队成员在同一个 Web 工作台上使用 AI Agent，协作开发软件与游戏。**
+**一个平台，多种 AI Agent 接入。让小团队在统一的 Web 工作台上自由选择适合任务的 Agent，协作开发软件与游戏。**
 
-PI Coffee V2 不是单纯的 AI 聊天界面，而是将运行在服务器上的 Pi Coding Agent 与 Codex 转化为面向实际项目的开发工作台。特别面向独立游戏工作室、小型游戏公司、软件开发团队、初创企业及中小型企业的内部研发部门。
+PI Coffee V2 不是单纯的 AI 聊天界面，而是采用可扩展 Agent 适配器架构，将多种运行在服务器上的编程 Agent 接入同一套项目开发工作台。当前公开版已接入 Pi Coding Agent 与 OpenAI Codex。特别面向独立游戏工作室、小型游戏公司、软件开发团队、初创企业及中小型企业的内部研发部门。
 
 在自己的 Linux 服务器上集中部署 Agent。团队成员通过浏览器进入各自有权访问的工作区，创建开发任务、查看代码差异、核对交付物、继续长任务，并结合既有 Git 工作流协作。不需要每台工作电脑都安装 Agent CLI。
+
+### 🐾 多 Agent 接入，统一研发体验
+
+- **Pi Coding Agent：** 已接入，支持配置 Pi 的模型供应商、原生会话及扩展生态。
+- **OpenAI Codex：** 已接入，需要安装和登录兼容 app-server 的 Codex CLI。
+- **Claude Code、Cursor、Grok Build、Antigravity：** 源码中已有对应引擎身份定义；当前 v2.0.2 公开快照尚未启用这些引擎，实际接入仍需要对应适配器、打包和验收。
+
+不把团队锁定在某一个 Agent 上。统一管理任务、工作区和事件，同时保留各引擎自身的原生会话及能力。新增引擎可沿用现有[适配器架构](docs/architecture.md)，不必重新开发整套 Web 工作台。
 
 ### 适合哪些团队？
 
@@ -208,9 +231,9 @@ PI Coffee V2 不是单纯的 AI 聊天界面，而是将运行在服务器上的
 
 ## 🐾 Discover / 项目关键词
 
-AI coding agent · multi-agent · agent orchestration · multi-user workspace · team collaboration · collaborative software development · self-hosted AI · browser IDE · remote development · agentic engineering · AI-assisted software engineering · Vibe Coding · game development · indie game studio · software development · DevTools · Pi Coding Agent · Codex · GitHub · Gitea · LSP · remote testing · computer use (optional Desktop Runner)
+AI coding agent · multi-agent · multi-engine · agent adapters · pluggable AI agents · bring your own agent · agent orchestration · multi-user workspace · team collaboration · collaborative software development · self-hosted AI · browser IDE · remote development · agentic engineering · AI-assisted software engineering · Vibe Coding · game development · indie game studio · software development · DevTools · Pi Coding Agent · Codex · GitHub · Gitea · LSP · remote testing · computer use (optional Desktop Runner)
 
-AI 编程 · 多人协作 · 多 Agent · 游戏开发 · 软件研发 · 独立游戏工作室 · 中小企业 · 私有部署 · 远程开发 · 自动化测试 · 长程任务 · 代码审查与差异查看 · Agent 工作台
+AI 编程 · 多人协作 · 多 Agent 接入 · 多引擎 · Agent 适配器 · 游戏开发 · 软件研发 · 独立游戏工作室 · 中小企业 · 私有部署 · 远程开发 · 自动化测试 · 长程任务 · 代码审查与差异查看 · Agent 工作台
 
 If PI Coffee fits your team, consider starring the repository. Feedback and deployment experiences are welcome in [Issues](https://github.com/awangs1986/pi-coffee-v2/issues).
 
