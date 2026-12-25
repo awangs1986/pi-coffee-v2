@@ -10,8 +10,8 @@
 
 一间属于小团队的 AI 猫咖。部署一次，团队成员各自登录，选择适合任务的 Agent。
 
-**🔑 支持单个账号，多人安全分享使用**<br>
-**Share one account safely across your whole team**
+**🔑 支持单个账号，多人安全分享使用 — 绝对不采用任何反代技术**<br>
+**Share one account safely across your whole team — absolutely no reverse-proxy technology**
 
 [Quick Start](#quick-start) · [Team Deployment](docs/deployment.md) · [English](#english) · [简体中文](#简体中文) · [Coffee Cats](#meet-the-coffee-cats)
 
@@ -26,11 +26,11 @@
 </div>
 
 > [!IMPORTANT]
-> **🔑 单个账号，多人安全分享使用 · Share one account safely with multiple people**
+> **🔑 单个账号，多人安全分享使用 · 绝对不采用任何反代技术 · Share one account safely with multiple people — absolutely no reverse-proxy technology**
 >
-> Deploy once on a single Linux account and share it safely with your whole team: every member signs in with their own Gitea identity and works inside an isolated user scope (`PI_COFFEE_SHARED_HOST=1`). This is application-level isolation — use separate system accounts or VMs for mutually untrusted users.
+> Deploy once on a single Linux account and share it safely with your whole team: every member signs in with their own Gitea identity and works inside an isolated user scope (`PI_COFFEE_SHARED_HOST=1`). This is application-level isolation — use separate system accounts or VMs for mutually untrusted users. **No reverse-proxy technology is used, ever.**
 >
-> 只需在一个 Linux 账号上部署一次，即可安全分享给整个团队：每位成员使用自己的 Gitea 身份登录，在各自隔离的用户作用域内工作（`PI_COFFEE_SHARED_HOST=1`）。这是应用层隔离；面对互不信任的用户，请使用独立系统账号或虚拟机。
+> 只需在一个 Linux 账号上部署一次，即可安全分享给整个团队：每位成员使用自己的 Gitea 身份登录，在各自隔离的用户作用域内工作（`PI_COFFEE_SHARED_HOST=1`）。这是应用层隔离；面对互不信任的用户，请使用独立系统账号或虚拟机。**绝对不采用任何反代技术。**
 
 <a name="english"></a>
 
@@ -203,7 +203,7 @@ PI Coffee V2 面向游戏公司、独立游戏工作室、软件公司、创业�
 - **问答、开发、审查在同一个入口完成。** Chat 用于问答，Work 绑定项目仓库；浏览文件、实时输出、代码差异和交付物；上传需启用传输服务。
 - **让合适的机器负责构建和测试。** Agent 可使用授权的远程命令及文件通道。Windows GUI 操作需另行配置匹配的 Desktop Runner。
 - **使用自己的服务器和账号。** 团队成员各自通过 Gitea OAuth 登录，可按用户配置独立 Host；自行配置获授权的模型账号、API 凭据和仓库权限。
-- **单个账号，多人安全分享使用。** 只在一个 Linux 账号上部署一次，即可安全分享给整个团队：每位成员使用自己的 Gitea 身份登录，在各自隔离的用户作用域内工作（`PI_COFFEE_SHARED_HOST=1`）。应用层隔离；互不信任的用户请使用独立系统账号或虚拟机。
+- **单个账号，多人安全分享使用，绝对不采用任何反代技术。** 只在一个 Linux 账号上部署一次，即可安全分享给整个团队：每位成员使用自己的 Gitea 身份登录，在各自隔离的用户作用域内工作（`PI_COFFEE_SHARED_HOST=1`）。应用层隔离；互不信任的用户请使用独立系统账号或虚拟机。
 
 ### 🎮 一个小型游戏工作室的日常
 
