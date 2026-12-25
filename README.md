@@ -10,6 +10,9 @@
 
 一间属于小团队的 AI 猫咖。部署一次，团队成员各自登录，选择适合任务的 Agent。
 
+**🔑 支持单个账号，多人安全分享使用**<br>
+**Share one account safely across your whole team**
+
 [Quick Start](#quick-start) · [Team Deployment](docs/deployment.md) · [English](#english) · [简体中文](#简体中文) · [Coffee Cats](#meet-the-coffee-cats)
 
 ![Version](https://img.shields.io/badge/snapshot-v2.0.2-795548?style=flat-square)
@@ -18,8 +21,16 @@
 ![Self-hosted](https://img.shields.io/badge/Self--hosted-Linux-795548?style=flat-square)
 ![Team](https://img.shields.io/badge/Workspace-Multi--user-b8860b?style=flat-square)
 ![Adapters](https://img.shields.io/badge/Architecture-Extensible_Agent_Adapters-795548?style=flat-square)
+![Single-account sharing](https://img.shields.io/badge/Sharing-Single_Account_Multi_User-b8860b?style=flat-square)
 
 </div>
+
+> [!IMPORTANT]
+> **🔑 单个账号，多人安全分享使用 · Share one account safely with multiple people**
+>
+> Deploy once on a single Linux account and share it safely with your whole team: every member signs in with their own Gitea identity and works inside an isolated user scope (`PI_COFFEE_SHARED_HOST=1`). This is application-level isolation — use separate system accounts or VMs for mutually untrusted users.
+>
+> 只需在一个 Linux 账号上部署一次，即可安全分享给整个团队：每位成员使用自己的 Gitea 身份登录，在各自隔离的用户作用域内工作（`PI_COFFEE_SHARED_HOST=1`）。这是应用层隔离；面对互不信任的用户，请使用独立系统账号或虚拟机。
 
 <a name="english"></a>
 
@@ -49,7 +60,7 @@ Run authorized commands and file operations on connected machines. An optional, 
 
 ### Your server, your team
 
-Deploy on a Linux machine you control. For a trusted team, configure Gitea OAuth, an account allowlist and user-scoped workspaces. For different trust domains, use dedicated Hosts and isolated system accounts or VMs.
+Deploy on a Linux machine you control. **One Linux account can be safely shared across a trusted team:** each member signs in with their own Gitea identity and works in an isolated user scope (`PI_COFFEE_SHARED_HOST=1`). For different trust domains, use dedicated Hosts and isolated system accounts or VMs.
 
 ## A day in a small game studio
 
@@ -192,6 +203,7 @@ PI Coffee V2 面向游戏公司、独立游戏工作室、软件公司、创业�
 - **问答、开发、审查在同一个入口完成。** Chat 用于问答，Work 绑定项目仓库；浏览文件、实时输出、代码差异和交付物；上传需启用传输服务。
 - **让合适的机器负责构建和测试。** Agent 可使用授权的远程命令及文件通道。Windows GUI 操作需另行配置匹配的 Desktop Runner。
 - **使用自己的服务器和账号。** 团队成员各自通过 Gitea OAuth 登录，可按用户配置独立 Host；自行配置获授权的模型账号、API 凭据和仓库权限。
+- **单个账号，多人安全分享使用。** 只在一个 Linux 账号上部署一次，即可安全分享给整个团队：每位成员使用自己的 Gitea 身份登录，在各自隔离的用户作用域内工作（`PI_COFFEE_SHARED_HOST=1`）。应用层隔离；互不信任的用户请使用独立系统账号或虚拟机。
 
 ### 🎮 一个小型游戏工作室的日常
 
