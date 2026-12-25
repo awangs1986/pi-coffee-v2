@@ -1,77 +1,78 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/awangs1986/catskills/main/docs/engineering/poster/cats/cat_teacher.png" alt="A ginger-and-white cat welcomes your development team to PI Coffee" width="210">
+<img src="https://raw.githubusercontent.com/awangs1986/catskills/main/docs/engineering/poster/cats/cat_teacher.png" alt="PI Coffee's ginger-and-white cat" width="210">
 
 # ☕ PI Coffee V2
 
-### A cozy home for your team's AI coding agents.
+### Your whole team. One AI development workspace.
 
-**A self-hosted, multi-user, multi-agent development platform for software companies, indie game studios, startups and small engineering teams.**<br>
-**One workspace. Multiple agent engines. Choose the right agent for each task.**
+**Run Pi and Codex on your own server. Build software and games together, from a modern browser.**
 
-[English](#english) · [简体中文](#简体中文) · [Meet the cats](#meet-the-coffee-cats) · [Quick Start](#quick-start) · [Team Deployment](docs/deployment.md)
+一间属于小团队的 AI 猫咖。部署一次，团队成员各自登录，选择适合任务的 Agent。
+
+[Quick Start](#quick-start) · [Team Deployment](docs/deployment.md) · [English](#english) · [简体中文](#简体中文) · [Coffee Cats](#meet-the-coffee-cats)
 
 ![Version](https://img.shields.io/badge/snapshot-v2.0.2-795548?style=flat-square)
 ![Pi](https://img.shields.io/badge/Agent-Pi-4668b0?style=flat-square)
 ![Codex](https://img.shields.io/badge/Agent-Codex-217a64?style=flat-square)
-![Agent adapters](https://img.shields.io/badge/Architecture-Extensible_Agent_Adapters-795548?style=flat-square)
-![Linux Host](https://img.shields.io/badge/Host-Linux-333333?style=flat-square)
-![Self-hosted](https://img.shields.io/badge/Self--hosted-Team_Workspace-795548?style=flat-square)
-![Single-account sharing](https://img.shields.io/badge/Sharing-Single_Account_Multi_User-b8860b?style=flat-square)
+![Self-hosted](https://img.shields.io/badge/Self--hosted-Linux-795548?style=flat-square)
+![Team](https://img.shields.io/badge/Workspace-Multi--user-b8860b?style=flat-square)
+![Adapters](https://img.shields.io/badge/Architecture-Extensible_Agent_Adapters-795548?style=flat-square)
 
 </div>
 
-> [!IMPORTANT]
-> **🔑 Single-account, multi-user safe sharing — one deployment, a whole team**
-> Deploy once on a single Linux account and share it safely with your team: every member signs in with their own Gitea identity and works inside an isolated user scope (`PI_COFFEE_SHARED_HOST=1`). This is application-level isolation — use separate system accounts or VMs for mutually untrusted users.
->
-> **🔑 单个账号，多人安全分享使用**
-> 只需在一个 Linux 账号上部署一次，即可安全分享给整个团队：每位成员使用自己的 Gitea 身份登录，在各自隔离的用户作用域内工作（`PI_COFFEE_SHARED_HOST=1`）。这是应用层隔离；面对互不信任的用户，请使用独立系统账号或虚拟机。
-
 <a name="english"></a>
 
-## One development workspace. Multiple people and AI agents.
+PI Coffee V2 is a self-hosted, browser-based AI coding agent platform for software companies, indie game studios and small engineering teams. It brings multiple coding agents, project workspaces, Git workflows and remote execution into one place.
 
-PI Coffee V2 integrates multiple AI coding agent engines into a browser-accessible development platform. **Pi Coding Agent and OpenAI Codex are supported in the current public snapshot.** Instead of every developer having to manage a separate terminal, the team can access its project workspaces, run agent tasks, inspect code changes and resume sessions from a common web entry point.
+Your agents run on a Linux Host. Your team works from the browser. Each member of an authenticated team deployment signs in with their own identity; there is no need to install an agent CLI on every workstation.
 
-Built for small companies that want AI-assisted software engineering without having to build and maintain their own agent infrastructure. Run it on your Linux server, connect your existing repositories and model credentials, and choose an appropriate deployment topology for your team.
+## Everything your team needs to work with coding agents
 
-## Bring your own agent engine
+<img align="right" src="https://raw.githubusercontent.com/awangs1986/catskills/main/docs/engineering/poster/cats/cat_storyteller.png" width="120" alt="The planner cat">
 
-Work with multiple AI coding agents through a unified browser experience instead of tying your whole team to a single agent or model provider.
+### Choose the agent for the job
 
-| Agent engine | Public v2.0.2 support |
+Pi Coding Agent and OpenAI Codex are integrated in v2.0.2. Work with their native sessions through a common interface, switch engines with context handoff and bring your own authorized model configuration.
+
+### Leave a task running. Come back to it later.
+
+The Host manages development tasks, queues and native session bindings. Closing your browser does not actively stop the job. Return to the workspace and synchronize its state while the Host remains available.
+
+### From idea to code review
+
+Use Chat for questions and Work for repository-bound development. Inspect files, changes and branch diffs, then coordinate delivery through your existing GitHub or Gitea review process.
+
+### Let your test machines do the testing
+
+Run authorized commands and file operations on connected machines. An optional, separately distributed Windows Desktop Runner supports GUI-dependent workflows. Build and test on the machines that suit your project.
+
+### Your server, your team
+
+Deploy on a Linux machine you control. For a trusted team, configure Gitea OAuth, an account allowlist and user-scoped workspaces. For different trust domains, use dedicated Hosts and isolated system accounts or VMs.
+
+## A day in a small game studio
+
+| Who | What they do in PI Coffee |
 | --- | --- |
-| **Pi Coding Agent** | Included; configurable Pi providers, native sessions and extension ecosystem. |
-| **OpenAI Codex** | Included adapter; install and authenticate a compatible Codex CLI with app-server. |
-| **Claude Code, Cursor, Grok Build, Antigravity** | Named engine identities exist in the source architecture, but these engines are not enabled in the public v2.0.2 snapshot. Additional adapters, packaging and verification are required for actual use. |
+| 🎮 Gameplay programmer | Develop combat or gameplay systems with Codex in a project workspace. |
+| 🛠️ Tools developer | Use Pi for an asset importer, editor extension or build tool in a separate branch or workspace. |
+| 🐞 QA / technical designer | Inspect results and verify builds on an authorized test machine. |
+| ☕ Technical lead | Review changes and coordinate the team's normal Git workflow. |
 
-**Extensible by design:** the [agent adapter architecture](docs/architecture.md) separates browser UI, task execution and engine-specific commands/events. New engine integrations can be implemented without rewriting the entire workbench. Each engine retains its own native history; context handoff helps users move between supported engines. Model access still depends on the configured provider and authorized credentials.
+The same pattern works for software products, startups and internal engineering teams. PI Coffee is the shared agent workbench, not a replacement for your game engine, CI or code review process.
 
-### Who is it for?
+## Bring your own coding agents
 
-| Team | Example workflow |
+| Agent | Public v2.0.2 availability |
 | --- | --- |
-| **Game studios & indie game developers** | Work on gameplay systems, tools, UI and asset pipelines; run builds and tests on authorized machines. Use an optional desktop integration for GUI-dependent verification. |
-| **Software companies & product teams** | Work on features and bug fixes through repository-bound tasks, inspect diffs and coordinate changes through GitHub or Gitea. |
-| **Small businesses & startups** | Provide a common browser entry point to server-side coding agents without installing every CLI on every workstation. |
-| **QA, technical designers & remote collaborators** | Review task output, inspect files and diffs, or use an authorized runner for project-specific verification. |
+| **Pi Coding Agent** | Integrated. Configurable providers, native sessions and Pi extensions, including Harness, LSP, context handoff and GoalPlus. |
+| **OpenAI Codex** | Integrated adapter. Install and authenticate a compatible Codex CLI with app-server. |
+| Claude Code · Cursor · Grok Build · Antigravity | Extension path only. Engine identities exist in the architecture, but these engines are not enabled in the public snapshot. They need adapters, packaging and verification before use. |
 
-Example: a small game studio can have a programmer work on combat logic, a tools developer work on an asset importer, and a QA colleague verify a build on a dedicated test machine. Coordinate changes using separate branches or workspaces and your normal Git review process. PI Coffee provides the agent workbench; it does not replace your game engine, version control or review policy.
+The [agent adapter architecture](docs/architecture.md) separates the browser UI, task execution and engine-specific commands and events. New agent integrations need not replace the whole platform. Each engine keeps its own native session history; switching engines uses context handoff, not a claim of identical contexts or model access.
 
-## What you can do
-
-| Capability | How it works |
-| --- | --- |
-| **Multi-user AI workspace** | Gitea OAuth, an account allowlist and user-scoped workspaces; optional routing to a dedicated Host per user. |
-| **Multi-agent / multi-engine development** | Pi and Codex adapters provide a common interface while keeping their native sessions. Switch engines with context handoff; model availability depends on your credentials. |
-| **Browser-based coding** | Chat for everyday questions and Work for repository-bound development. No agent CLI is required in the browser. |
-| **Long-running agent tasks** | The Host owns tasks, queues and native session bindings. Close a browser tab without actively stopping the job; reconnect and synchronize when you return. Host restart may interrupt execution. |
-| **Git collaboration** | Connect authorized GitHub or Gitea repositories, inspect files, recent changes and branch diffs. Commit/push permissions depend on your repository authorization. |
-| **Remote build and testing** | Bind authorized machines for command execution and file operations. Optional Windows Desktop Runner requires a separately obtained device package. |
-| **Agent extensions** | Pi workspaces include harness, LSP, context handoff and GoalPlus integrations. |
-| **Self-hosted deployment** | Separate Web and Host services, Linux runtime, optional Relay, configurable model providers and dedicated per-user Hosts for separate trust domains. |
-| **Operational visibility** | Inspect Host plugin versions, task-scoped runner receipts, logs and recovery information; use the documented backup and upgrade paths. |
+[See the architecture](#architecture) · [Deploy your own workspace](docs/deployment.md)
 
 ## Meet the Coffee Cats
 
@@ -178,54 +179,42 @@ The detailed technical guides are currently in Chinese. Follow the deployment gu
 
 <a name="简体中文"></a>
 
-## PI Coffee V2：面向小团队的 AI 协作开发平台
+## PI Coffee V2：让整个团队在一间 AI 猫咖里开发软件和游戏
 
-<p align="center"><img src="https://raw.githubusercontent.com/awangs1986/catskills/main/docs/engineering/poster/cats/cat_storyteller.png" alt="花猫带着故事书和你一起开始新项目" width="150"></p>
+**一个服务器，一套 Web 工作台，多名开发者，多种 Agent。**
 
-**一个平台，多种 AI Agent 接入。让小团队在统一的 Web 工作台上自由选择适合任务的 Agent，协作开发软件与游戏。**
+PI Coffee V2 面向游戏公司、独立游戏工作室、软件公司、创业团队和中小企业研发部门。在自己的 Linux 服务器上部署，团队成员通过浏览器进入各自授权的项目工作区，不需要每台电脑安装一套 Agent CLI。
 
-PI Coffee V2 不是单纯的 AI 聊天界面，而是采用可扩展 Agent 适配器架构，将多种运行在服务器上的编程 Agent 接入同一套项目开发工作台。当前公开版已接入 Pi Coding Agent 与 OpenAI Codex。特别面向独立游戏工作室、小型游戏公司、软件开发团队、初创企业及中小型企业的内部研发部门。
+### 🐾 你可以用它做什么？
 
-在自己的 Linux 服务器上集中部署 Agent。团队成员通过浏览器进入各自有权访问的工作区，创建开发任务、查看代码差异、核对交付物、继续长任务，并结合既有 Git 工作流协作。不需要每台工作电脑都安装 Agent CLI。
+- **选对 Agent，再开始工作。** 当前公开版已接入 Pi Coding Agent 和 OpenAI Codex，原生会话独立，支持上下文交接。未来可通过适配器扩展其他 Agent。
+- **关掉网页，工作继续。** Host 管理任务、执行队列和原生会话。只要服务端正常运行，关闭网页不会主动停止任务；回来即可同步状态。
+- **问答、开发、审查在同一个入口完成。** Chat 用于问答，Work 绑定项目仓库；浏览文件、实时输出、代码差异和交付物；上传需启用传输服务。
+- **让合适的机器负责构建和测试。** Agent 可使用授权的远程命令及文件通道。Windows GUI 操作需另行配置匹配的 Desktop Runner。
+- **使用自己的服务器和账号。** 团队成员各自通过 Gitea OAuth 登录，可按用户配置独立 Host；自行配置获授权的模型账号、API 凭据和仓库权限。
 
-### 🐾 多 Agent 接入，统一研发体验
+### 🎮 一个小型游戏工作室的日常
 
-- **Pi Coding Agent：** 已接入，支持配置 Pi 的模型供应商、原生会话及扩展生态。
-- **OpenAI Codex：** 已接入，需要安装和登录兼容 app-server 的 Codex CLI。
-- **Claude Code、Cursor、Grok Build、Antigravity：** 源码中已有对应引擎身份定义；当前 v2.0.2 公开快照尚未启用这些引擎，实际接入仍需要对应适配器、打包和验收。
+程序员使用 Codex 开发战斗系统，工具开发人员用 Pi 编写资源导入器，QA 在授权测试机上完成游戏构建验证，技术负责人查看改动和交付结果。
 
-不把团队锁定在某一个 Agent 上。统一管理任务、工作区和事件，同时保留各引擎自身的原生会话及能力。新增引擎可沿用现有[适配器架构](docs/architecture.md)，不必重新开发整套 Web 工作台。
+大家从同一个平台进入各自有权访问的工作区，通过 Git 分支和既有审查流程协作。软件公司、创业团队也可以采用相同方式。
 
-### 适合哪些团队？
+### 多 Agent 接入，不锁定单一引擎
 
-| 场景 | 可以怎样使用 |
+| Agent | 当前公开版支持情况 |
 | --- | --- |
-| **游戏公司、独立游戏工作室** | 分工开发玩法、战斗系统、编辑器、UI 与资源管线，在授权测试机上执行构建与验证；图形界面验证需可选桌面组件。 |
-| **软件公司、产品研发团队** | 在绑定仓库的 Work 中开发功能、修复 Bug、查看代码变化，通过 GitHub 或 Gitea 协作。 |
-| **小企业、创业团队** | 在自有服务器上集中部署 AI 开发工具，提供团队统一入口，分别管理正常授权的身份与模型配置。 |
-| **远程开发、QA 与技术设计师** | 查看任务、输出与差异，按授权使用远程测试机，在自己的设备上继续工作。 |
-
-例如，一个小型游戏工作室中的程序员负责战斗系统，工具开发人员负责素材导入器，QA 在授权测试机上核验构建。各自通过工作区和 Git 分支推进，最后按照团队自己的代码审查规则合入。PI Coffee 提供 Agent 工作台，不替代游戏引擎或版本控制系统。
-
-## 🐾 核心能力
-
-- **多人使用与身份管理：** Gitea OAuth 登录、允许名单、用户作用域；支持按用户路由至独立 Host。
-- **多 Agent / 多引擎：** Pi 与 Codex 统一接入，原生会话独立，切换时进行上下文交接。
-- **项目工作台：** Chat 用于问答，Work 绑定仓库和任务；查看实时回复、文件、代码差异和交付物，上传需启用传输服务。
-- **长程开发任务：** 服务端保留任务、队列和会话绑定，浏览器关闭不主动终止执行，重新进入后可同步状态。
-- **Git 协作：** 支持授权的 GitHub / Gitea 仓库，检查任务改动与分支差异，遵循实际仓库权限。
-- **远程构建与测试：** 连接获授权的测试机，使用命令与文件通道；Windows GUI 操作需另行配置匹配的 Desktop Runner。
-- **Pi 扩展生态：** Harness、LSP、上下文交接、GoalPlus 等集成。
-- **私有部署：** Linux Host、独立 Web 网关、可选 Relay、自带模型账号和 API 凭据；支持不同信任域的多 Host 路由。
-- **运维与恢复：** 查看插件版本、任务回执、日志以及备份、升级和恢复指南。
+| **Pi Coding Agent** | 已接入，支持原生会话、模型供应商以及 Harness、LSP、上下文交接、GoalPlus 等扩展。 |
+| **OpenAI Codex** | 已接入适配器，需安装并登录兼容 app-server 的 Codex CLI。 |
+| Claude Code、Cursor、Grok Build、Antigravity | 源码已有引擎身份定义，但 v2.0.2 尚未启用；需要补充适配器、打包和验收。 |
 
 ### 如何部署？
 
-[单机快速启动（命令）](#quick-start) · [小团队部署及认证](docs/deployment.md) · [架构与源码导览](docs/architecture.md) · [使用与排障](docs/operations.md) · [配置样例](deploy/examples/) · [个人备份与恢复](docs/deployment/personal-backup.md)
+[快速启动（命令）](#quick-start) · [小团队部署及认证](docs/deployment.md) · [架构与源码导览](docs/architecture.md) · [使用与排障](docs/operations.md) · [配置样例](deploy/examples/) · [个人备份与恢复](docs/deployment/personal-backup.md)
 
-建议先用独占 Linux 账号和回环地址体验。**多人使用时**，采用独立 Host / Web 进程、HTTPS 反向代理、Gitea OAuth 和允许名单；互不信任的用户采用独立系统账号或虚拟机、独立 Host 令牌及原生配置目录。共享系统账号只提供应用层作用域，不能当作操作系统级隔离。
+先使用独占 Linux 账号和回环地址体验。团队部署请配置独立 Web / Host 进程、HTTPS、Gitea OAuth 和允许名单。
 
-快速启动模式没有 Web 登录保护，不能直接暴露公网。浏览器、仓库、模型和远程设备分别授权。Web 重启可能需要重新登录，Host 重启可能中断执行；升级前请先排空任务。
+> [!IMPORTANT]
+> 共享 Linux Host 提供应用层用户作用域，并非操作系统级安全隔离。互不信任的用户应使用独立系统账号或虚拟机、独立 Host 令牌与原生配置目录。快速启动模式没有 Web 登录保护，不可直接暴露公网。模型、仓库及远程设备分别授权，不包含任何模型订阅。Host 重启可能中断任务，Web 重启可能要求重新登录。
 
 ### 当前版本与发布边界
 
