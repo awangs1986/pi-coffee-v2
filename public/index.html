@@ -39,6 +39,7 @@
               <button id="speech-browser" class="brand-menu-item" type="button" hidden>在此浏览器播报</button>
               <button id="github-accounts-btn" class="brand-menu-item" type="button" role="menuitem">代码托管账号</button>
               <button id="backup-btn" class="brand-menu-item" type="button" role="menuitem">任务备份</button>
+              <button id="storage-btn" class="brand-menu-item" type="button" role="menuitem">存储占用</button>
               <button id="runners-btn" class="brand-menu-item" type="button" role="menuitem">远程计算机 · 测试服务器</button>
               <button class="brand-menu-item" id="create-sidebar-group" type="button" role="menuitem">新建分组</button>
               <button class="brand-menu-item" id="manage-sidebar-groups" type="button" role="menuitem">管理分组</button>
@@ -56,10 +57,13 @@
               <button class="brand-menu-item" id="mishu-configure" type="button" hidden>MISHU 设置</button>
                 </div>
               </div>
+              <button id="restart-btn" class="brand-menu-item" type="button" role="menuitem" title="仅运维账号可用，确认后将停止所有账号运行中的任务">重启 Host + Web</button>
               <button class="brand-menu-item" id="plugins-btn" type="button" role="menuitem">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4M12 18v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M2 12h4M18 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8"/><circle cx="12" cy="12" r="3.5"/></svg>
                 <span>插件</span>
               </button>
+              <button id="release-center-btn" class="brand-menu-item" type="button" role="menuitem" hidden>发布中心</button>
+              <button class="brand-menu-item" id="service-health-btn" type="button" role="menuitem">服务健康</button>
               <div class="brand-menu-foot" id="release-status" aria-live="polite">版本信息</div>
             </div>
           </div>
@@ -125,6 +129,8 @@
 
         </header>
         <div class="conn-banner hidden" id="conn-banner" role="status">连接已断开，正在自动重连…（Host 上的任务不会被打断）</div>
+        <section class="conn-banner hidden" id="maintenance-progress" aria-label="维护进度"></section>
+        <div class="conn-banner hidden" id="recovery-status" role="status"></div>
         <div class="conn-banner hidden" id="runtime-banner" role="status" aria-live="polite"></div>
 
         <section id="skills-page" class="skills-page hidden" aria-label="Skills 管理">
@@ -181,13 +187,38 @@
         </button>
 
         <div class="composer-wrap">
+          <div class="goal-status" id="sshme-session" hidden aria-label="连续远程协助">
+            <span class="goal-label" id="sshme-session-state" role="status"></span>
+            <button id="sshme-end" class="context-action" type="button">结束协助</button>
+          </div>
           <div class="goal-status" id="goal-status" hidden aria-label="持续目标">
             <span class="goal-label">持续目标 · <span id="goal-state" role="status" aria-live="polite"></span></span>
             <span id="goal-objective" class="goal-objective"></span><span id="goal-usage" class="goal-usage"></span>
             <button id="goal-toggle" class="context-action" type="button" hidden>暂停</button>
+            <button id="goal-clear" class="context-action goal-clear" type="button" hidden>取消目标</button>
             <button id="goal-refresh" class="context-action" type="button" hidden>刷新</button>
             <button id="goal-details" class="context-action" type="button">目标详情</button>
           </div>
+          <section class="subagent-bar" id="subagent-bar" aria-label="子代理任务" hidden>
+            <button id="subagent-toggle" type="button" aria-controls="subagent-details" aria-expanded="false">
+              <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+                <rect x="7" y="2" width="6" height="5" rx="1.5"/><path d="M10 7v3M5 13v-3h10v3"/>
+                <rect x="2" y="13" width="6" height="5" rx="1.5"/><rect x="12" y="13" width="6" height="5" rx="1.5"/>
+              </svg>
+              <span class="subagent-label">子代理</span>
+              <span id="subagent-summary" role="status" aria-live="polite"></span>
+              <span id="subagent-model" hidden></span>
+              <span id="subagent-action">查看详情</span>
+              <svg class="subagent-chevron" aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>
+            </button>
+            <div id="subagent-details" tabindex="0" role="region" aria-label="本轮子代理详情" hidden>
+              <table aria-label="子代理运行情况">
+                <thead><tr><th scope="col">子代理</th><th scope="col">状态</th><th scope="col">模型</th><th scope="col">运行时长</th><th scope="col">Token</th></tr></thead>
+                <tbody></tbody>
+              </table>
+              <p id="subagent-note" hidden></p>
+            </div>
+          </section>
           <div class="widgets hidden" id="widgets"></div>
           <button type="button" class="btn question-reopen hidden" id="ui-reopen" aria-controls="ui-modal">继续回答</button>
           <div class="queue hidden" id="queue"></div>
@@ -280,6 +311,9 @@
                 <select id="project-select" aria-label="Gitea 仓库"><option value="">选择仓库</option></select>
               </label>
               <a id="task-project" class="task-project hidden" target="_blank" rel="noopener noreferrer"></a>
+              <button type="button" id="task-repositories-trigger" class="hidden" title="管理任务仓库" aria-label="管理任务仓库" aria-expanded="false" aria-haspopup="dialog" aria-controls="task-repositories">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+              </button>
               <span class="project-create-wrap hidden">
                 <button id="project-create" class="strip-btn ghost hidden" type="button" aria-label="新建 Gitea 项目" aria-expanded="false">＋ 新建项目</button>
                 <div id="project-create-menu" class="review-scope-menu create-menu hidden" role="menu" aria-label="新建或添加项目">
@@ -391,6 +425,38 @@
 
     </dialog>
 
+    <div class="modal-backdrop hidden" id="mishu-roster">
+      <section class="modal mishu-setup-card" role="dialog" aria-modal="true" aria-labelledby="mishu-roster-title">
+        <h2 id="mishu-roster-title">MISHU 关注的对话</h2>
+        <p role="status"></p>
+        <button type="button" class="btn" id="mishu-pending-notes" hidden>待处理的任务记忆</button>
+        <div class="mishu-setup-body"></div>
+        <nav class="mishu-pages" aria-label="对话分页" hidden>
+          <button type="button" class="btn" id="mishu-previous">上一页</button>
+          <span aria-live="polite"></span>
+          <button type="button" class="btn" id="mishu-next">下一页</button>
+        </nav>
+        <div class="mishu-wechat"></div>
+        <div class="mishu-setup-footer">
+          <button type="button" class="btn" id="mishu-roster-cancel">取消</button>
+          <button type="button" class="btn primary" id="mishu-roster-save" disabled>确定</button>
+        </div>
+      </section>
+    </div>
+
+    <div class="modal-backdrop hidden" id="mishu-task-choice">
+      <section class="modal" role="dialog" aria-modal="true" aria-labelledby="mishu-task-choice-title">
+        <h2 id="mishu-task-choice-title">处理任务记忆</h2>
+        <p class="mishu-removed-task"></p>
+        <p role="status"></p>
+        <div class="mishu-setup-footer">
+          <button type="button" class="btn" id="mishu-decide-later">稍后决定</button>
+          <button type="button" class="btn" id="mishu-erase-notes">删除记忆</button>
+          <button type="button" class="btn" id="mishu-keep-notes">保留记忆</button>
+        </div>
+      </section>
+    </div>
+
     <div class="modal-backdrop hidden" id="modal">
       <div class="modal" role="dialog" aria-modal="true">
         <h2 id="modal-title"></h2>
@@ -404,6 +470,18 @@
     </div>
 
     <!-- GitHub repositories the Host token can reach (ADR-0022): add once, then pick from the dropdown -->
+    <div class="modal-backdrop hidden" id="task-repositories">
+      <section class="modal repo-sheet" role="dialog" aria-modal="true" aria-labelledby="task-repositories-title">
+        <header>
+          <button id="task-repositories-back" class="icon-btn hidden" type="button" aria-label="返回仓库列表">‹</button>
+          <h2 id="task-repositories-title">任务仓库</h2>
+          <button id="task-repositories-close" class="icon-btn" type="button" aria-label="关闭仓库管理">×</button>
+        </header>
+        <div id="task-repositories-notice" role="status" aria-live="polite" hidden></div>
+        <div id="task-repositories-body"></div>
+      </section>
+    </div>
+
     <div class="modal-backdrop hidden" id="github-modal">
       <div class="modal github-picker" role="dialog" aria-modal="true" aria-labelledby="github-title">
         <div class="plugins-head">
@@ -414,7 +492,11 @@
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
         </div>
-        <label id="github-account-row" hidden>GitHub 账号 <select id="github-account-select" aria-label="GitHub 账号"></select> <button id="github-account-manage" class="btn small" type="button">管理账号</button></label>
+        <div id="github-account-row" hidden>
+          <label for="github-account-select">GitHub 账号</label>
+          <select id="github-account-select"></select>
+          <button id="github-account-manage" class="btn small" type="button">管理账号</button>
+        </div>
         <input id="github-search" type="search" autocomplete="off" spellcheck="false" placeholder="搜索仓库，或粘贴 owner/repo、仓库 URL" aria-label="搜索 GitHub 仓库" aria-controls="github-list" />
         <div class="github-list" id="github-list" role="listbox" aria-label="GitHub 仓库"></div>
         <div class="stats-note">任务分支 <code>coffee/…</code> 会推送到所选仓库，PR 也在所选平台上创建。需要 Host 令牌有写权限，VM 的 Git 能 clone/push 该仓库。</div>
@@ -431,7 +513,13 @@
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
         </div>
-        <div class="plugins-body" id="plugins-body"></div>
+        <div class="plugins-body" id="plugins-body">
+          <h3 class="side-label">Host 插件</h3>
+          <div id="host-plugins"></div>
+          <div id="plugin-actions"></div>
+          <h3 class="side-label">当前会话加载项</h3>
+          <div id="session-extensions"></div>
+        </div>
         <div class="stats-note">列表来自当前对话的 Pi 进程（User VM 内）实际加载的内容；扩展按注册命令的源文件分组，PI Coffee 通过 <code>--extension</code> 传入的扩展即使没有命令也会显示。</div>
       </div>
     </div>
@@ -498,17 +586,30 @@
     </dialog>
     <dialog id="sshme-dialog" class="runners-dialog" aria-labelledby="sshme-title">
       <div class="runner-heading"><h2 id="sshme-title">连接我的电脑</h2><button id="sshme-close" type="button" class="icon-btn" aria-label="取消 SSH 协助">✕</button></div>
-      <p id="sshme-request" class="runner-help"></p>
       <form id="sshme-form" autocomplete="off">
         <div class="runner-fields">
+          <label class="runner-wide">协助要求<textarea id="sshme-request" rows="2" required maxlength="65536" placeholder="想让我在这台电脑上做什么？"></textarea></label>
+          <label class="runner-wide" id="sshme-duration-field" hidden>协助范围<select id="sshme-duration">
+            <option value="session">连续协助 · 本页当前对话，直到结束协助</option>
+            <option value="once">仅本次请求</option>
+          </select></label>
+          <label class="runner-wide" id="sshme-borrow-field" hidden><input type="checkbox" id="sshme-borrow" />仅本次项目测试借用我的电脑，不更改默认测试机</label>
           <label class="runner-wide">你的电脑系统<select id="sshme-platform"><option value="linux">Linux</option><option value="macos">macOS</option><option value="windows">Windows</option></select></label>
           <label>SSH 地址<input id="sshme-host" required maxlength="253" placeholder="确认你的电脑 IP" /></label>
           <label>端口<input id="sshme-port" type="number" min="1" max="65535" value="22" required /></label>
           <label>用户名<input id="sshme-username" required maxlength="64" autocomplete="off" /></label>
           <label>密码<input id="sshme-password" type="password" maxlength="4096" autocomplete="new-password" /></label>
         </div>
-        <p class="runner-help">确认后，仅本次请求可以在这台电脑上执行命令、传输文件。支持 Windows、Linux 和 macOS，请先开启 SSH 服务。桌面操作需在 Work 测试机设置中单独授权。</p>
-        <div class="runner-form-foot"><span class="runner-help">密码不会发送给模型。</span><button id="sshme-forget" class="btn small" type="button" hidden>清除已保存连接</button><button id="sshme-connect" class="btn small primary" type="submit">保存连接并继续</button></div>
+        <p id="sshme-help" class="runner-help" aria-live="polite">请先开启 SSH 服务。确认后，仅本次请求可在这台电脑上执行命令、传输文件。</p>
+        <div class="runner-form-foot sshme-actions">
+          <span class="runner-help">密码不会发送给模型。</span>
+          <button id="sshme-forget" class="btn small" type="button" hidden>清除已保存连接</button>
+          <button id="sshme-connect" class="btn small primary" type="submit" disabled>保存连接并发送</button>
+        </div>
+        <div id="sshme-testing" class="runner-form-foot hidden" hidden>
+          <span class="runner-help">仅本对话从下一轮起使用测试机，已保存的登录会保留。</span>
+          <button id="sshme-resume-testing" class="btn small" type="button" hidden>切回测试机</button>
+        </div>
       </form>
       <p id="sshme-status" class="runner-help" role="status" aria-live="polite"></p>
     </dialog>
@@ -526,8 +627,7 @@
           <label>密码<input id="runner-password" type="password" maxlength="4096" autocomplete="new-password" placeholder="留空使用 VM 的 SSH 密钥" /></label>
           <label class="runner-wide">Windows 工作目录（可选）<input id="runner-workdir" maxlength="1024" placeholder="例如 C:/coffee；WSL 可通过 /mnt/c/coffee 访问" /></label>
         </div>
-        <label class="runner-check"><input id="runner-desktop" type="checkbox" aria-describedby="runner-desktop-help" /><strong>允许 PI Coffee 操作这台电脑</strong></label>
-        <p class="runner-help" id="runner-desktop-help">允许 Work 任务查看和操作应用，必要时使用前台和鼠标键盘。离开网页后任务可以继续。取消勾选即撤销桌面授权，SSH 仍可使用。</p>
+        <p class="runner-help">请填写专用测试机。保存后，Work 可在该机运行测试、操作桌面及清理测试数据。清除配置即可停止使用。</p>
         <div class="runner-form-foot"><label class="runner-check"><input id="runner-clear-password" type="checkbox" />清除已存密码，使用 SSH 密钥</label><div class="runner-actions"><button id="runner-save" class="btn small primary" type="submit">保存</button></div></div>
       </form>
       <p id="runners-status" class="runner-help" role="status" aria-live="polite"></p>
@@ -563,6 +663,7 @@
         <div class="settings-links">
           <button data-settings-link="github-accounts-btn">代码托管账号</button>
           <button data-settings-link="backup-btn">备份与恢复</button>
+          <button data-settings-link="storage-btn">存储占用</button>
           <button data-settings-link="manage-sidebar-groups">对话分组</button>
           <button data-settings-link="speech-settings">完成播报</button>
           <button data-settings-link="skills-btn">Skills</button>

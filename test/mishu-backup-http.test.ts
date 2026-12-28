@@ -18,7 +18,7 @@ it('captures API-created MISHU note revisions, tombstones and old bindings as in
  SessionManager.create(task.cwd,sessions,{id:task.id}).appendMessage({role:'user',content:'synthetic task context',timestamp:1000});
  const factory=new RpcPiSessionFactory({cliPath:resolve('test/fixtures/fake-pi-rpc.mjs'),sessionDir:sessions,agentDir,writerFence:fence});
  const backup=new BackupCoordinator({root:join(root,'checkpoints'),adapter:new PiNativeRecoveryAdapter({scope:'fixtureadmin',workspaces,sessionDir:sessions,agentDir,fence,sourceCustody:async()=>({known:true})})});
- const host=new HostServer({port:0,token:'fixture',requireUser:true,factory,backup:{coordinator:backup},scopeForUser:()=>({factory,workspaces})});
+ const host=new HostServer({mishuEnabled:true,mishuLegacy:true,port:0,token:'fixture',requireUser:true,factory,backup:{coordinator:backup},scopeForUser:()=>({factory,workspaces})});
  const call=async(path:string,body:Record<string,unknown>)=>{const response=await fetch(`http://127.0.0.1:${host.address().port}${path}`,{method:'POST',headers:{authorization:'Bearer fixture','x-pi-coffee-user':'fixtureadmin','x-pi-coffee-actor':'fixtureadmin','content-type':'application/json'},body:JSON.stringify(body)});expect(response.status).toBe(200);return response.json();};
  const memory=(id:string,body:Record<string,unknown>)=>call('/api/mishu',{id,action:'memory',...body});
  try{await host.start();
@@ -63,7 +63,7 @@ it('retains the old point when a MISHU API write arrives during capture and reje
  let hold=false,reached=()=>{},release=()=>{};
  const adapter={version:native.version,async resolve(scope:string,id:string){const group=await native.resolve(scope,id);return {...group,async validate(){if(hold){hold=false;reached();await new Promise<void>(r=>release=r);}await group.validate();}};}};
  const backup=new BackupCoordinator({root:join(root,'checkpoints'),adapter}),factory=new RpcPiSessionFactory({cliPath:resolve('test/fixtures/fake-pi-rpc.mjs'),sessionDir:sessions,agentDir,writerFence:fence});
- const host=new HostServer({port:0,token:'fixture',requireUser:true,factory,backup:{coordinator:backup},scopeForUser:()=>({factory,workspaces})});
+ const host=new HostServer({mishuEnabled:true,mishuLegacy:true,port:0,token:'fixture',requireUser:true,factory,backup:{coordinator:backup},scopeForUser:()=>({factory,workspaces})});
  const call=async(path:string,body:Record<string,unknown>)=>{const response=await fetch(`http://127.0.0.1:${host.address().port}${path}`,{method:'POST',headers:{authorization:'Bearer fixture','x-pi-coffee-user':'fixtureadmin','x-pi-coffee-actor':'fixtureadmin','content-type':'application/json'},body:JSON.stringify(body)});expect(response.status).toBe(200);return response.json();};
  const memory=(body:Record<string,unknown>)=>call('/api/mishu',{id:task.id,action:'memory',...body});
  try{await host.start();await memory({action:'select',selected:true});await memory({operation:'configure',operationId:'enable',enabled:true});await memory({operation:'save',operationId:'original',kind:'preference',text:'original checkpoint note'});

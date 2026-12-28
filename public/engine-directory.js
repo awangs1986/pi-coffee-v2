@@ -1,3 +1,27 @@
+const launchReasons={
+  native_executable_missing:'未找到启动程序，请检查 Host 上的 CLI 安装和启动路径',
+  native_executable_denied:'启动程序没有执行权限，请检查 Host 上的文件权限',
+  native_probe_timeout:'CLI 版本检查超时，请在 Agent 列表重新检查',
+  native_probe_failed:'CLI 版本检查失败，请核对启动程序及依赖',
+  native_version_unsupported:'CLI 版本不受支持，请使用已验证版本',
+  native_not_configured:'Host 尚未配置这个 Agent',
+  native_login_required:'请先登录这个 Agent，再重新检查',
+  native_auth_unverified:'暂时无法确认登录状态，请重新检查',
+  native_start_failed:'启动失败，请检查启动程序及依赖',
+  native_process_exited:'进程已退出，请先核对上一条消息状态再重新打开对话',
+  native_input_closed:'进程通信已中断，请先核对上一条消息状态',
+  native_initialize_timeout:'初始化握手超时，请检查 CLI 状态',
+  native_initialize_failed:'初始化失败，请核对 CLI 版本和配置',
+  native_workspace_unavailable:'工作目录不可用，请核对存储状态',
+  native_resource_exhausted:'启动资源不足，请检查磁盘、内存及进程限制',
+  native_prepare_failed:'启动准备失败，请检查写入保护和存储状态',
+  source_group_lock_changed:'写入锁身份已改变，请先核实挂载和存储绑定'
+};
+export function launchFailureText(frame){
+  if(frame.code!=='operation_failed'||!['pi','codex'].includes(frame.engine)||!Object.hasOwn(launchReasons,frame.reasonCode))return '';
+  return (frame.engine==='codex'?'Codex':'Pi')+' · '+launchReasons[frame.reasonCode]+'（'+frame.reasonCode+'）';
+}
+
 // Availability is observed per engine. Scope changes invalidate all late responses.
 export function createEngineDirectory({fetch: request = globalThis.fetch, ids: fallbackIds = [], onChange}) {
   let ids=fallbackIds, scope, generation = 0, rows = new Map(), pending = new Map(), individual = false;

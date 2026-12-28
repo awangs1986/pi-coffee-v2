@@ -111,3 +111,85 @@ it('does not automatically send after Stop or silently treat in-flight work as h
  expect(deliver).toHaveBeenCalledTimes(1);
  expect(queue.items.map(item=>item.text)).toEqual(['second']);
 });
+
+it('leaves queued work intact through maintenance and never promotes it through the fence',async()=>{
+ let busy=true,blocked=false;
+ const delivered:string[]=[];
+ const queue=new InputQueue({writesBlocked:()=>blocked,busy:()=>busy,validate:async()=>{},
+   deliver:async text=>{delivered.push(text);},changed:()=>{}});
+ await queue.add('existing',undefined,'r-existing');
+ const original=queue.items;
+ blocked=true;busy=false;queue.wake();await tick();
+ await expect(queue.change({...original[0],action:'promote'})).rejects.toThrow('maintenance');
+ await expect(queue.add('new')).rejects.toThrow('maintenance');
+ expect(delivered).toEqual([]);
+ expect(queue.items).toEqual(original);
+ blocked=false;queue.wake();await tick();
+ expect(delivered).toEqual(['existing']);
+ queue.stop();
+});
+
+it('parks only definite non-deliveries on restore and keeps an uncertain row as an ordering barrier',async()=>{
+ const sent:string[]=[];
+ const q=new InputQueue({busy:()=>false,validate:async()=>{},changed:()=>{},deliver:async text=>{sent.push(text);}});
+ const draft={status:'failed' as const,revision:1,imageCount:0};
+ q.restore([{...draft,text:'stopped',id:'held',held:true},{...draft,text:'stale',id:'changed',delivery:'unsent'},
+   {...draft,text:'in flight',id:'unknown',delivery:'unknown'}]);
+ await q.add('later');
+ await tick();
+ expect(sent).toEqual([]);
+ await q.change({...q.items[2],action:'cancel'});
+ await tick();
+ expect(sent).toEqual(['later']);
+ expect(q.items.map(row=>row.id)).toEqual(['held','changed']);
+});
+
+it('binds SSHME queued content and parks only a known pre-send cancellation',async()=>{
+ const {DeliveryCancelledError}=await import('../src/host/agent-adapter.js');
+ const q=new InputQueue({busy:()=>true,validate:async()=>{},changed:()=>{},deliver:async()=>{throw new DeliveryCancelledError('expired');}});
+ await q.add('authorized',undefined,'web-sshme-1');
+ await expect(q.change({...q.items[0],action:'edit',text:'different'})).rejects.toThrow(/SSHME/);
+ await expect(q.change({...q.items[0],action:'promote'})).rejects.toThrow('expired');
+ expect(q.items[0]).toMatchObject({text:'authorized',status:'failed',error:expect.stringContaining('未发送')});
+ expect(q.blocksWebPrompt).toBe(false);
+ await q.change({...q.items[0],action:'cancel'});
+ expect(q.items).toEqual([]);
+});
+
+it.each(['web-sshme-continue-example','web-sshme-work-example'])('keeps %s read-only after response loss and restore',async requestId=>{
+ const send=vi.fn(async()=>{throw Error('reply lost');});
+ let disk:any[]=[];
+ const options={busy:()=>true,changed:()=>{},validate:async()=>{},deliver:send,persist:async(rows:any[])=>{disk=rows;}};
+ const queue=new InputQueue(options);
+ await queue.add('mixed request',[{type:'image',mimeType:'image/png',data:'YQ=='}],requestId);
+ await expect(queue.change({...queue.items[0],action:'promote'})).rejects.toThrow('reply lost');
+ const restored=new InputQueue(options);
+ restored.restore(disk);
+ for(const q of [queue,restored]){
+  await expect(q.change({...q.items[0],action:'promote'})).rejects.toThrow(/核对/);
+  expect(q.needsReconciliation).toBe(true);
+ }
+ expect(send).toHaveBeenCalledOnce();
+});
+
+it('does not turn an unknown delivery into a harmless draft if a later retry fails preflight',async()=>{
+ const q=new InputQueue({busy:()=>false,validate:async()=>{},changed:()=>{},deliver:async()=>{throw Error('target_changed');}});
+ q.restore([{id:'first',revision:2,text:'check before retry',status:'sending',imageCount:0}]);
+ await expect(q.change({...q.items[0],action:'promote'})).rejects.toThrow('target_changed');
+ expect(q.needsReconciliation).toBe(true);
+ expect(q.blocksWebPrompt).toBe(true);
+});
+
+it('pins promotion before the durable sending checkpoint and retains an unsent draft when the turn changes',async()=>{
+ const {DeliveryCancelledError}=await import('../src/host/agent-adapter.js');
+ let epoch=1;
+ const deliver=vi.fn(async()=>{});
+ const q=new InputQueue({busy:()=>true,validate:async()=>{},deliver,changed:()=>{},
+  persist:async rows=>{if(rows.some(row=>row.status==='sending'))epoch++;},
+  pinPromotion:()=>{const seen=epoch;return ()=>{if(seen!==epoch)throw new DeliveryCancelledError();};}});
+ await q.add('original only');
+ await expect(q.change({...q.items[0],action:'promote'})).rejects.toBeInstanceOf(DeliveryCancelledError);
+ expect(deliver).not.toHaveBeenCalled();
+ expect(q.items).toMatchObject([{status:'failed',text:'original only'}]);
+ expect(q.blocksWebPrompt).toBe(false);
+});

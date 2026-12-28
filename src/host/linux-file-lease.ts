@@ -15,13 +15,13 @@ export interface FileLease {readonly fd:number;readonly mode:'shared'|'exclusive
 /** Nonblocking kernel flock held by this Node process's CLOEXEC descriptor.
  * The private authority file is stable: callers must never unlink/replace it to
  * reclaim a lock. Kernel exit cleanup reclaims it without PID/age heuristics. */
-export function acquireFileLease(path:string,mode:'shared'|'exclusive'):FileLease|undefined{
+export function acquireFileLease(path:string,mode:'shared'|'exclusive',create=true):FileLease|undefined{
  if(mode!=='shared'&&mode!=='exclusive')throw Error('Invalid kernel lease mode');
  const file=resolve(path),parent=dirname(file),directory=lstatSync(parent);
  if(!directory.isDirectory()||directory.isSymbolicLink()||directory.uid!==process.getuid?.()||(directory.mode&0o077)!==0||realpathSync(parent)!==parent)throw Error('Kernel lease authority directory is unsafe');
  let fd:number|undefined;
  try{
-  fd=openSync(file,constants.O_CREAT|constants.O_RDWR|constants.O_NOFOLLOW,0o600);
+  fd=openSync(file,(create?constants.O_CREAT:0)|constants.O_RDWR|constants.O_NOFOLLOW,0o600);
   const identity=fstatSync(fd),named=lstatSync(file);
   if(!identity.isFile()||identity.nlink!==1||identity.uid!==process.getuid?.()||(identity.mode&0o077)!==0||identity.dev!==named.dev||identity.ino!==named.ino||named.isSymbolicLink())throw Error('Kernel lease authority file is unsafe');
   if(!kernel().tryLock(fd,mode==='shared'?1:2)){closeSync(fd);fd=undefined;return undefined;}

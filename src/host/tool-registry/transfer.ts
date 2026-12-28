@@ -52,13 +52,14 @@ export function transferCapability(binding:Binding):Capability{
    const stage='coffee-'+randomUUID()+'.part',tmp=join(folder,'.'+stage);
    const id=createHash('sha256').update(JSON.stringify([binding.scope,binding.task])).digest('hex').slice(0,32);
    const info={operationId,direction:args.direction,alias:target.alias,revision:target.revision.slice(0,12),purpose:target.purpose,canReplay:false};
-   let phase='prepare',remoteRoot='',staged=false;
+   let phase='prepare',remoteRoot='',staged=false,started=false;
    let spool:string|undefined;
    const guard=async()=>{
     if(signal.aborted||!await active.current?.()||!await target.valid?.())throw Error('cancelled');
    };
    const exec=async(command:string)=>{
     await guard();
+    started=true;
     const result=await runner.run({kind:'exec',environment:target.windows?'windows':undefined,signal,command});
     if(result.code!==0)throw Error('transfer_failed');
     if(target.windows)return JSON.parse(result.stdout.trim());
@@ -131,7 +132,7 @@ rm "$tmp"
 `+posixOutput));
      if(result.sha256!==source.sha256||result.bytes!==source.bytes)throw Error('checksum');
      staged=false;
-     return {...info,...source,status:'verified',stage:'published',remotePath:remoteRoot+'/'+remote};
+     return {...info,...source,status:'verified',dispatch:'sent',stage:'published',remotePath:remoteRoot+'/'+remote};
     }
     const exists=await lstat(dest).then(()=>true,(e:NodeJS.ErrnoException)=>{if(e.code!=='ENOENT')throw e;return false;});
     if(exists)return refused('already_exists');
@@ -147,9 +148,9 @@ rm "$tmp"
     await guard();
     if(await realpath(folder)!==folder)throw Error('unsafe_folder');
     await link(tmp,dest);
-    return {...info,...actual,status:'verified',stage:'published',remotePath:remoteRoot+'/'+remote};
+    return {...info,...actual,status:'verified',dispatch:'sent',stage:'published',remotePath:remoteRoot+'/'+remote};
    }catch{
-    return {...info,status:'error',stage:phase,reason:'transfer_failed'};
+    return {...info,status:'error',dispatch:started?'unknown':'not_sent',stage:phase,reason:'transfer_failed'};
    }finally{
     if(spool){
      await unlink(join(spool,'payload')).catch(()=>{});

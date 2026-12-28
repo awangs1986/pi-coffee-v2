@@ -1,0 +1,21 @@
+{
+  "socketPath": "/run/pi-coffee-supervisor/control.sock",
+  "stateDir": "/var/lib/pi-coffee-supervisor",
+  "handover": {"mode":"observe","legacyJobs":null,"legacyDisabled":false,"writerOwners":null,"archivesReadable":false},
+  "deadlineMs": 120000,
+  "agentUids": [2200],
+  "operators": [
+    {"uid": 2100, "actor": "id:42", "permissions": ["status", "restart"]},
+    {"uid": 2101, "actor": "id:43", "permissions": ["status"]}
+  ],
+  "roles": {
+    "host": {"unit": "pi-coffee-host.service", "port": 8788, "commit": "REPLACE_WITH_INSTALLED_HOST_COMMIT"},
+    "web": {"unit": "pi-coffee-web.service", "port": 3000, "commit": "REPLACE_WITH_INSTALLED_WEB_COMMIT",
+      "tls": {
+        "caFile": "/etc/pi-coffee-supervisor/web-ca.pem",
+        "certificateSha256": "REPLACE_WITH_64_HEX_LEAF_FINGERPRINT"
+      }
+    }
+  },
+  "workspaceProbe": {"actor": "id:44", "cookieFile": "/etc/pi-coffee-supervisor/synthetic-session"}
+}

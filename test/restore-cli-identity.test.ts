@@ -1,4 +1,4 @@
-import {it,expect} from 'vitest';
+import {it,expect,vi} from 'vitest';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
@@ -9,9 +9,57 @@ import {createServer} from 'node:http';
 import {once} from 'node:events';
 import {HostServer} from '../src/host/server.js';
 import {Workspaces} from '../src/host/workspaces.js';
-import {BackupCoordinator} from '../src/host/backup.js';
+import {BackupCoordinator,BackupError} from '../src/host/backup.js';
 import {RestoreCoordinator} from '../src/host/restore.js';
 const execute=promisify(execFile);
+
+it('reports the failing preview phase without echoing native errors or silently repeating recovery',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'personal-preview-'));
+ const workspaces=new Workspaces(join(root,'alice','projects'));
+ const restore=new RestoreCoordinator({root:join(root,'operations'),scope:async()=>({workspaces}),authorize:async()=>true});
+ const request=vi.spyOn(restore,'request');
+ const plan=vi.spyOn(restore,'operate').mockRejectedValueOnce(new BackupError('native_row_conflict','/private/file token secret'))
+  .mockRejectedValueOnce(new BackupError('secret','/private/provider'));
+ const factory={list:async()=>[],delete:async()=>false,create:async()=>{throw Error('No native provider calls');}};
+ const host=new HostServer({port:0,token:'fixture-token',requireUser:true,factory,scopeForUser:()=>({factory,workspaces}),
+  backup:{personal:true,coordinator:new BackupCoordinator({root:join(root,'checkpoints')}),restore,scopes:['alice']}});
+ try{
+  await host.start();
+  const endpoint='http://127.0.0.1:'+host.address().port;
+  const profile=join(root,'profile.json');
+  await writeFile(profile,JSON.stringify({schema:3,endpoint,token:'fixture-token',scope:'alice'}),{mode:0o600});
+  const job=randomUUID();
+  await expect(execute(process.execPath,['dist/src/restore-cli.js','preview','--profile',profile,'--task','task','--job',job]))
+   .rejects.toMatchObject({code:1,stderr:JSON.stringify({error:'http_409',code:'native_row_conflict',stage:'plan'})+'\n'});
+  expect(request).toHaveBeenCalledTimes(1);expect(plan).toHaveBeenCalledTimes(1);
+  const next=await fetch(endpoint+'/api/backup',{method:'POST',headers:{
+   authorization:'Bearer fixture-token','x-pi-coffee-user':'alice','x-pi-coffee-actor':'fixtureadmin','content-type':'application/json'},
+   body:JSON.stringify({action:'restore-preview',taskId:'task',jobId:job})});
+  expect(next.status).toBe(409);
+  const body=await next.text();
+  expect(body).not.toMatch(/secret|private|provider|token/);
+  expect(JSON.parse(body)).toMatchObject({stage:'plan',code:'restore_conflict'});
+  expect(request).toHaveBeenCalledTimes(2);expect(plan).toHaveBeenCalledTimes(2);
+ }finally{await host.close();await rm(root,{recursive:true,force:true});}
+},20000);
+
+it('does not trust server text, unknown codes or mismatched phases on a personal recovery conflict',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'personal-preview-invalid-'));
+ const replies=[JSON.stringify({code:'secret',stage:'plan'}),JSON.stringify({code:'operation_active',stage:'confirm'}),'not JSON /private/file'];
+ let calls=0;
+ const server=createServer((_request,response)=>{response.writeHead(409,{'content-type':'application/json'});response.end(replies[calls++]);});
+ try{
+  server.listen(0,'127.0.0.1');await once(server,'listening');
+  const address=server.address();if(!address||typeof address==='string')throw Error('Synthetic listener missing');
+  const profile=join(root,'profile.json');
+  await writeFile(profile,JSON.stringify({schema:3,endpoint:'http://127.0.0.1:'+address.port,token:'fixture-token',scope:'alice'}),{mode:0o600});
+  for(const _reply of replies){
+   await expect(execute(process.execPath,['dist/src/restore-cli.js','preview','--profile',profile,'--task','task','--job',randomUUID()]))
+    .rejects.toMatchObject({code:1,stderr:'{"error":"http_409"}\n'});
+  }
+  expect(calls).toBe(replies.length);
+ }finally{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));await rm(root,{recursive:true,force:true});}
+},20000);
 
 it('the recovery CLI authenticates the explicit login independently of its routed scope',async()=>{
  const root=await mkdtemp(join(tmpdir(),'recovery-cli-identity-'));let host:HostServer|undefined;

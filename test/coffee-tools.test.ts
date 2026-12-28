@@ -74,12 +74,6 @@ it('keeps read-only and background restrictions on the task, invalidates old vie
  };
  const f=await fixture(provider);
  try{
-  const allow=async(allowed:boolean)=>{
-   const state=await f.manager.handleWeb({action:'list'}) as any;
-   const row=state.runners[0];
-   await f.manager.handleWeb({action:'desktop',id:row.id,desktopAllowed:allowed,desktopVersion:row.desktopVersion});
-  };
-  await allow(true);
   await f.begin('不要抢鼠标');
   const old=await f.find('desktop.inspect');
   expect(calls).toEqual([]);
@@ -93,9 +87,9 @@ it('keeps read-only and background restrictions on the task, invalidates old vie
   await f.begin('只看，别点');
   const view=await f.find('desktop.inspect');
   expect((await f.call(view,{requestControl:true})).status).toBe('refused');
-  await allow(false);
+  await f.manager.handleWeb({action:'delete',id:f.runner.id});
   expect((await f.call(view)).status).toBe('refused');
-  expect((await f.call(await f.find('runner.exec'),{environment:'windows',command:'example'})).stdout).toBe('answer');
+  expect(f.sent).toEqual([]);
  }finally{await f.close();}
 });
 
@@ -187,7 +181,7 @@ it.each(['pi','codex'] as const)('discovers work.report for %s and records a ver
  }finally{await f.close();await rm(root,{recursive:true,force:true});}
 });
 
-it('keeps a POSIX assistance target separate from the following Windows Work turn',async()=>{
+it('refuses stale POSIX assistance independently of Windows testing',async()=>{
  const f=await fixture();
  try{
   const m=f.sshme.forConversation('sample');
@@ -198,7 +192,12 @@ it('keeps a POSIX assistance target separate from the following Windows Work tur
   const h=await f.find('runner.exec');
   expect(await f.call(h,{environment:'posix',command:'hostname'})).toMatchObject({purpose:'sshme',stdout:'mac'});
   await f.begin('继续');
-  expect((await f.call(h,{environment:'posix',command:'hostname'})).reason).toBe('stale_handle');
+  expect(await f.call(h,{environment:'posix',command:'hostname'})).toMatchObject({
+   reason:'sshme_reconfirmation_required',canReplay:false,dispatch:'not_sent'
+  });
+  expect(await f.find('runner.inspect')).toBeTruthy();
+  await f.begin('新的测试任务');
+  expect((await f.call(h,{environment:'posix',command:'hostname'})).reason).toBe('sshme_reconfirmation_required');
   expect((await f.call(await f.find('runner.inspect'))).purpose).toBe('testing');
   await expect(f.begin(prompt,requestId)).rejects.toThrow();
   expect(f.sent).toEqual([]);
@@ -317,7 +316,7 @@ it('reports an absent binding without launching a provider or substituting a loc
  }finally{await f.close();}
 });
 
-it('does not persist a read-only checksum command as desktop consent or a task-wide GUI restriction',async()=>{
+it('does not persist a read-only checksum command as a task-wide GUI restriction',async()=>{
  const f=await fixture({id:'desktop-runner',version:'0.8.0',capabilities:[
   {name:'desktop.status',description:'Status',effect:'read',inputSchema:{type:'object',properties:{},additionalProperties:false}}
  ],async open(){throw Error('status must stay local');}});
@@ -327,10 +326,7 @@ it('does not persist a read-only checksum command as desktop consent or a task-w
   return f.call(handle);
  };
  try{
-  await f.begin('用独立只读命令重新打开产物取 SHA-256');
-  expect(await f.find('desktop.status')).toBeUndefined();
-  const r=(await f.manager.handleWeb({action:'list'}) as any).runners[0];
-  await f.manager.handleWeb({action:'desktop',id:r.id,desktopAllowed:true,desktopVersion:r.desktopVersion});
+  expect(await mode('用独立只读命令重新打开产物取 SHA-256')).toMatchObject({access:'control'});
   expect(await mode('再用独立只读命令重新打开产物取长度及 SHA-256')).toMatchObject({access:'control'});
   expect(await mode('继续')).toMatchObject({access:'control'});
   expect(await mode('不要抢鼠标，使用只读命令校验文件')).toMatchObject({access:'background'});
@@ -341,25 +337,25 @@ it('does not persist a read-only checksum command as desktop consent or a task-w
 });
 
 it.each([['只看','view'],['不要抢鼠标，使用只读命令校验文件','background']])(
- 'persists %s before the first device grant without opening a desktop',async(text,mode)=>{
+ 'persists %s before setup and across dedicated target changes without opening a desktop',async(text,mode)=>{
  const f=await fixture({id:'desktop-runner',version:'0.10.0',capabilities:[
   {name:'desktop.status',description:'Status',effect:'read',inputSchema:{type:'object',properties:{},additionalProperties:false}},
   {name:'desktop.run',description:'Action',effect:'write',inputSchema:{type:'object',properties:{},additionalProperties:false}},
  ],async open(){throw Error('unexpected device access');}});
  try{
+  await f.manager.handleWeb({action:'delete',id:f.runner.id});
   await f.begin(text);
   expect(await f.find('desktop.status')).toBeUndefined();
   expect(await f.find('desktop.run')).toBeUndefined();
   expect(await f.find('runner.exec')).toBeTruthy();
-  const row=(await f.manager.handleWeb({action:'list'}) as any).runners[0];
-  await f.manager.handleWeb({action:'desktop',id:row.id,desktopAllowed:true,desktopVersion:row.desktopVersion});
+  const {runner:row}=await f.manager.handleWeb({action:'save',runner:{...f.runner,id:undefined}}) as any;
   await f.begin('继续');
   expect(await f.call(await f.find('desktop.status'))).toMatchObject({access:mode});
   expect(Boolean(await f.find('desktop.run'))).toEqual(mode!=='view');
   await f.begin('解除只读限制');
   expect(await f.find('desktop.run')).toBeTruthy();
-  const updated=(await f.manager.handleWeb({action:'list'}) as any).runners[0];
-  await f.manager.handleWeb({action:'desktop',id:row.id,desktopAllowed:false,desktopVersion:updated.desktopVersion});
+  await f.manager.handleWeb({action:'delete',id:row.id});
+  await f.begin('继续');
   expect(await f.find('desktop.run')).toBeUndefined();
   expect(await f.find('runner.transfer')).toBeTruthy();
   expect(f.sent).toEqual([]);
@@ -376,8 +372,6 @@ it.each(['pi','codex'] as const)('binds R14 to the authorized Windows runner for
  }};
  const f=await fixture(provider,engine);
  try{
-  const row=((await f.manager.handleWeb({action:'list'})) as any).runners[0];
-  await f.manager.handleWeb({action:'desktop',id:row.id,desktopAllowed:true,desktopVersion:row.desktopVersion});
   await f.begin();
   const result=await f.request(engine==='pi'?'call':'inspect',{handle:await f.find('desktop.inspect'),arguments:{}});
   expect(result.status).toBe('observed');
@@ -390,5 +384,30 @@ it.each(['pi','codex'] as const)('binds R14 to the authorized Windows runner for
   let called=false;
   await expect(connect!(()=>{called=true;})).rejects.toThrow('binding_changed');
   expect(called).toBe(false);
+ }finally{await f.close();}
+});
+
+it('distinguishes a reserved runner and known offline runner without rerouting or connecting on search',async()=>{
+ const {writeFile}=await import('node:fs/promises');
+ const f=await fixture();
+ try{
+  const target=await f.manager.boundTarget('sample');
+  const status=join(f.manager.root,'testing-availability.json');
+  const set=(state:string,until:number,revision=target!.revision)=>writeFile(status,JSON.stringify({version:1,state,until,revision}));
+  for(const state of ['busy','offline']){
+   await set(state,Date.now()+30000);
+   await f.begin();
+   for(const name of ['runner.inspect','runner.exec']){
+    const observed=await f.call(await f.find(name),name==='runner.exec'?{environment:'windows',command:'fixture'}:{});
+    expect(observed).toMatchObject({purpose:'testing',reason:'runner_'+state,dispatch:'not_sent'});
+    expect(observed.next).not.toMatch(/sshme/i);
+   }
+   expect(f.sent).toEqual([]);
+  }
+  for(const [until,revision] of [[Date.now()-1,target!.revision],[Date.now()+30000,'0'.repeat(64)]] as const){
+   await set('busy',until,revision);
+   await f.begin();
+   expect(await f.call(await f.find('runner.inspect'))).toMatchObject({purpose:'testing',status:'observed'});
+  }
  }finally{await f.close();}
 });

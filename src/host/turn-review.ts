@@ -1,6 +1,6 @@
 // A prompt owns a start snapshot. Only a visible change advances the retained
 // pair. Metadata here is serializable; no browser-supplied path becomes a cwd.
-import {discoverTurnRepositories,type ExtraRepository,type TurnRepositoryStore} from './turn-repositories.js';
+import {discoverTurnRepositories,type ExtraRepository,type AttachedRepository,type TurnRepositoryStore} from './turn-repositories.js';
 
 interface Tree {tree:string;head?:string}
 export interface TurnSnapshot {
@@ -19,6 +19,7 @@ interface Task {
 interface Options {
   store?:TurnRepositoryStore;
   taskRoot?:string;
+  attached?:AttachedRepository[];
   snapshot:()=>Promise<Tree>;
   count:(cwd:string,base:string,target:string)=>Promise<number>;
 }
@@ -36,7 +37,7 @@ export class TurnReview {
     });
     if(taskRoot && store){
       try{
-        const {repositories,limited}=await discoverTurnRepositories(taskRoot);
+        const {repositories,limited}=await discoverTurnRepositories(taskRoot,this.options.attached);
         const captures=await Promise.allSettled(repositories.map(async repo=>({...repo,tree:await store.snapshot(taskRoot,repo)})));
         if(limited||captures.some(r=>r.status==='rejected'))snapshot.limited=true;
         const extras=captures.flatMap(r=>r.status==='fulfilled'?[r.value]:[]);

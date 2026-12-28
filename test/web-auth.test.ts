@@ -169,14 +169,17 @@ describe("Gitea login on the Web Server (ADR-0004 / ADR-0010)", () => {
     const fake = await fakeGitea({ "code-alice": "alice" });
     gitea = fake.server;
     const options = { giteaUrl: fake.url, clientId: "coffee", clientSecret: "s3cret", allowedUsers: ["alice"], cookieSecret: "stable-test-secret" };
+    host = new HostServer({host:"127.0.0.1",port:0,token:"fixture",factory:new FakeFactory()});
+    await host.start();
+    const hostUrl = "ws://127.0.0.1:"+host.address().port+"/host";
     const start = async () => {
-      web = new WebServer({ host: "127.0.0.1", port: 0, hostUrl: "ws://127.0.0.1:1/host", auth: new GiteaAuth(options) });
+      web = new WebServer({ host: "127.0.0.1", port: 0, hostUrl,hostToken:"fixture", auth: new GiteaAuth(options) });
       await web.start();
       return `http://127.0.0.1:${web.address().port}`;
     };
     let url = await start();
     const alice = await login(url, "code-alice");
-    await fetch(`${url}/auth/logout`, { method: "POST", headers: { cookie: alice.cookie!, origin: url }, redirect: "manual" });
+    expect((await fetch(`${url}/auth/logout`, { method: "POST", headers: { cookie: alice.cookie!, origin: url }, redirect: "manual" })).status).toBe(303);
     const again = await login(url, "code-alice");
     expect((await fetch(`${url}/auth/me`, { headers: { cookie: again.cookie! } })).status).toBe(200);
     await web!.close();
@@ -214,7 +217,7 @@ describe("Gitea login on the Web Server (ADR-0004 / ADR-0010)", () => {
     gitea = fake.server;
     const perUser = new Map<string, FakeFactory>();
     host = new HostServer({
-      host: "127.0.0.1", port: 0, factory: new FakeFactory(),
+      host: "127.0.0.1", port: 0, token:"fixture",factory: new FakeFactory(),
       scopeForUser: (user) => {
         let factory = perUser.get(user);
         if (!factory) { factory = new FakeFactory(); perUser.set(user, factory); }
@@ -223,7 +226,7 @@ describe("Gitea login on the Web Server (ADR-0004 / ADR-0010)", () => {
     });
     await host.start();
     const auth = new GiteaAuth({ giteaUrl: fake.url, clientId: "coffee", clientSecret: "s3cret", allowedUsers: ["alice", "BOB"], cookieSecret: "test-secret" });
-    web = new WebServer({ host: "127.0.0.1", port: 0, hostUrl: `ws://127.0.0.1:${host.address().port}/host`, auth });
+    web = new WebServer({ host: "127.0.0.1", port: 0, hostToken:"fixture",hostUrl: `ws://127.0.0.1:${host.address().port}/host`, auth });
     await web.start();
     const webUrl = `http://127.0.0.1:${web.address().port}`;
 

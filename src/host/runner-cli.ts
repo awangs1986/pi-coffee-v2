@@ -1,10 +1,30 @@
 #!/usr/bin/env node
 import {dirname,resolve,basename} from 'node:path';
-import {RunnerManager} from './runners.js';
 const args=process.argv.slice(2);
+
+// Configuration paths can persist in old transcripts and be inherited by
+// child agents. This is a routing guard for managed sessions, not a sandbox.
+function requireIndependentOperator(env:NodeJS.ProcessEnv){
+ const has=(key:string)=>Object.hasOwn(env,key);
+ const assist=['PI_COFFEE_ASSIST_CLI','PI_COFFEE_ASSIST_URL','PI_COFFEE_ASSIST_TOKEN'].some(has);
+ const tools=['COFFEE_TOOLS_URL','COFFEE_TOOLS_TOKEN'].some(has);
+ const task=['PI_COFFEE_INITIAL_MODE','PI_COFFEE_DATA_ROOT','PI_COFFEE_WORKSPACE_CWD','PI_COFFEE_TASK_REPOSITORIES',
+  'PI_COFFEE_ROOT_SESSION','PI_COFFEE_CONTEXT_CONTROL','PI_COFFEE_DISPATCH_CONTROL',
+  'PI_COFFEE_PEER_CLI','PI_COFFEE_PEER_URL','PI_COFFEE_PEER_TOKEN'].some(has);
+ const subagent=/[\\/]artifacts[\\/]subagent-runs[\\/]?$/.test(env.PI_SUBAGENTS_TEMP_ROOT??'');
+ if(!task&&!subagent&&!assist&&!tools)return;
+ const chat='Chat: only use node "$PI_COFFEE_ASSIST_CLI" inspect for this confirmed turn. If unavailable or expired, stop and ask for /sshme.';
+ const work='Work: use Coffee Tools to find runner.inspect.';
+ const mode=env.PI_COFFEE_INITIAL_MODE?.trim().toLowerCase();
+ const hint=mode==='chat'?chat:mode==='work'?work:assist?chat:tools?work:chat+' '+work;
+ throw Error('managed_runner_cli_denied: '+hint+' Never try another target.');
+}
+
 async function main(){
+ requireIndependentOperator(process.env);
  if(args.shift()!=='--config')throw new Error('Usage: node runner-cli.js --config /absolute/path/runners.json list|exec|upload|download ...');
  const config=args.shift();if(!config||basename(config)!=='runners.json')throw new Error('Specify runners.json');
+ const {RunnerManager}=await import('./runners.js');
  const manager=new RunnerManager(dirname(resolve(config))),action=args.shift();
  if(action==='list'){console.log(JSON.stringify(await manager.list(),null,2));return;}
  const id=args.shift();if(!id)throw new Error('Specify a runner id');

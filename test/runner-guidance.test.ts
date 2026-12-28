@@ -49,11 +49,31 @@ it('delivers unmodified user messages across settings changes, SSHME and steerin
   await expect(sshme.assistance(work.id,prepared.prompt,prepared.requestId)).rejects.toThrow();
   const first=await prompt('test now');expect(first).not.toContain(pointer);expect(first).not.toMatch(/fixture-password|SSHME|sshme/);
   expect(await prompt('continue')).not.toContain(runners.configPath);
+  // An old client's one-use route action remains scoped to that Work.
+  const route=(conversationId:string,body:object)=>fetch(base+'/api/sshme',{method:'POST',
+   headers:{authorization:'Bearer fixture','content-type':'application/json'},body:JSON.stringify({...body,conversationId})});
+  const {resumeToken}=await (await route(work.id,{action:'list'})).json() as any;
+  const resume={action:'resume_testing',id:computer.id,resumeToken};
+  expect((await route(chat.id,resume)).status).toBe(409);
+  expect(await runners.testingRestriction(work.id)).toBeUndefined();
+  expect((await route(work.id,resume)).status).toBe(200);
+  expect(await runners.testingRestriction(work.id)).toBeUndefined();
+  expect((await route(work.id,resume)).status).toBe(409);
   await request({action:'save',runner:{...runner,name:'Changed test server',password:''}});
   expect(await prompt('next test')).not.toContain(pointer);
   await request({action:'delete',id:runner.id});expect(await prompt('after clear')).not.toContain('No test server is currently configured');
   expect(await chatPrompt('Chat after config removal')).not.toMatch(/runners\.json|No test server/);
   frames.length=0;socket.send(JSON.stringify({v:1,type:'prompt',requestId:crypto.randomUUID(),text:'hold: running task'}));await expect.poll(()=>frames.some(f=>f.event?.type==='agent_start')).toBe(true);
+  const inspectMatch=async()=>{
+   const response=await lookup();
+   expect(response.status).toBe(200);
+   const match=(await response.json() as any).matches[0];
+   expect(match).toMatchObject({name:'runner.inspect',origin:'testing',intent:'test',handle:expect.any(String)});
+   return match.handle as string;
+  };
+  const beforeChange=await inspectMatch();
+  const edit=await route(work.id,{action:'save',runner:{...computer,name:'personal edit'}});
+  expect(edit.status).toBe(200);
   expect((await (await lookup()).json() as any).matches[0].name).toBe('runner.inspect');
   const queued=crypto.randomUUID();
   socket.send(JSON.stringify({v:1,type:'prompt',requestId:queued,mode:'follow_up',text:'queued follow-up'}));
@@ -67,7 +87,15 @@ it('delivers unmodified user messages across settings changes, SSHME and steerin
   expect(row().error).toContain('测试机已变更，指令未发送');
   frames.length=0;socket.send(JSON.stringify({v:1,type:'prompt',requestId:crypto.randomUUID(),mode:'steer',text:'use the updated testing target'}));
   await expect.poll(()=>JSON.stringify(frames)).toContain('target_changed');expect(JSON.stringify(frames)).not.toContain(pointer);
-  expect((await lookup()).status).toBe(403);
+  // The rejected insertion must not move the active turn to the newly saved machine.
+  for(const handle of [beforeChange,await inspectMatch()]){
+   const response=await fetch(service!.url,{method:'POST',headers:{authorization:'Bearer '+service!.token},
+    body:JSON.stringify({tool:'call',args:{handle,arguments:{}}})});
+   const result=await response.json();
+   expect(result).toMatchObject({status:'refused',reason:'target_unavailable',origin:'testing',dispatch:'not_sent',canReplay:false});
+   expect(result).not.toHaveProperty('alias');
+   expect(result).not.toHaveProperty('revision');
+  }
  }finally{socket.terminate();chatSocket.terminate();await host.close();await rm(root,{recursive:true,force:true});}
 },15000);
 

@@ -1,7 +1,11 @@
+import {launchWitness} from '../../../src/host/executor-rollback.js';
 import { PiSubagents } from "./subagents.js";
+import {goalPlusCapability,startGoalPlus} from './goal.js';
+import type {NativeGoal} from '../../../src/host/agent-adapter.js';
 import {isDesktopTool,privateSummary,projectDesktopEvent} from '../../../src/host/history-redaction.js';
 import {bounded,preparationExecution,preparationBudget} from '../../../src/host/preparation-execution.js';
 import {spawn,type ChildProcess} from 'node:child_process';
+import {classifyOpenFailure,NativeLaunchError,preparationFailure} from '../../../src/host/native-launch.js';
 import {ownedNativeAuditClose} from '../../../src/host/native-audit-process.js';
 import {BackupError} from '../../../src/host/backup.js';
 import {persistNativeHistoryObservation,persistNativeNormalClose,type NativeHistoryObservation} from '../../../src/host/native-source-handoff.js';
@@ -11,7 +15,7 @@ import type { HostPiRuntime } from './pi-runtime.js';
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseSourceLines, readStableSource, sourceHash, unknownHistory } from "../../../src/host/native/history-source.js";
 import { nativeHistoryJob, nativeHistoryNeedsWorker } from "../../../src/host/native/history-pool.js";
@@ -89,6 +93,7 @@ export const HOST_STRIPPED_ENV_KEYS = [
   "PI_COFFEE_GITHUB_TOKEN",
   "PI_COFFEE_GITHUB_CLIENT_SECRET",
   "PI_COFFEE_HOST_TOKEN",
+  "PI_COFFEE_REPOSITORY_ROLLBACK_FENCE",
 ] as const;
 
 /**
@@ -102,6 +107,13 @@ export function buildHostChildEnv(
   // Provider registration is needed for Gemini, not its optional search/image tools.
   const env: Record<string, string | undefined> = { ANTIGRAVITY_NO_EXTRA_TOOLS: '1', ...overrides };
   for (const key of HOST_STRIPPED_ENV_KEYS) env[key] = undefined;
+  // The versioned secretary may inherit a launcher's ordinary Chat env.
+  // Override all three keys before Pi or any other extension can read them.
+  if (env.PI_COFFEE_MISHU_PROTOCOL !== undefined) {
+    env.PI_COFFEE_PEER_TOKEN = undefined;
+    env.PI_COFFEE_PEER_URL = undefined;
+    env.PI_COFFEE_PEER_CLI = undefined;
+  }
   // Upstream child launcher resolves the same installed Pi, never a legacy PATH shim.
   env.PI_SUBAGENT_PI_BINARY = undefined;
   env.PI_COFFEE_PI_CLI = undefined;
@@ -118,10 +130,29 @@ export class RpcPiSessionFactory implements PiSessionFactory {
     this.options = {...options};if(new.target===RpcPiSessionFactory&&options.nativeCustody)piWriterProvenance.set(this,Object.freeze({custody:options.nativeCustody,fence:options.writerFence}));
   }
 
+  /** Only the incumbent factory supplies private directory, provider and
+   * environment policy. Package metadata cannot inject any of them. */
+  forRelease(release:import('../../../src/host/executor-handoff.js').ExecutorRelease){
+    if(release.engine!=='pi'||!release.extensions?.some(entry=>entry.commands?.includes('coffee-workspace-jobs'))||
+       !this.options.args?.includes('--no-extensions')||!this.options.nativeCustody||
+       !this.options.sessionDir||!this.options.agentDir)throw Error('Unverified Pi release');
+    return new RpcPiSessionFactory({...this.options,cliPath:release.cli.path,runtime:undefined,
+      extensions:release.extensions.map(item=>item.path)});
+  }
+
+  async preparePiExecutor(input:Pick<import('./pi-executor.js').PiExecutorOptions,
+      'workspaces'|'taskId'|'user'|'version'|'cli'|'extensions'|'writers'|'fallback'>){
+    const {sessionDir,agentDir,nativeCustody}=this.options;
+    if(!nativeCustody||!sessionDir||!agentDir)throw Error('Pi execution roots unavailable');
+    const {PiExecutorReplacement}=await import('./pi-executor.js');
+    return new PiExecutorReplacement({...input,sessionDir,agentDir,nativeCustody,policy:this.options});
+  }
+
   private async managedClient(options:ConstructorParameters<typeof RpcClient>[0]):Promise<RpcClient>{
     const release=this.options.writerFence?.beginWriter(this.options.nativeCustody?'native':'unmanaged-native');
     try{
-      const launch=this.options.nativeCustody?await this.options.nativeCustody.prepare({engine:'pi',executable:process.execPath,args:[options?.cliPath??resolvePiCliPath()],cwd:options?.cwd,env:options?.env}):undefined;
+      const launch=this.options.nativeCustody?await this.options.nativeCustody.prepare({engine:'pi',executable:process.execPath,args:[options?.cliPath??resolvePiCliPath()],cwd:options?.cwd,env:options?.env})
+        .catch(error=>{throw preparationFailure('pi',error);}):undefined;
       const client=new RpcClient({...options,...(launch?{cliPath:launch.cliPath,env:{...options?.env,...launch.env}}:{})});
       const entries=client.getEntries.bind(client);
       client.getEntries=async(since)=>{const result=await entries(since);
@@ -211,7 +242,30 @@ export class RpcPiSessionFactory implements PiSessionFactory {
   async create(options: { sessionId: string; workspaceSessionId?:string; requireExisting?:boolean }): Promise<PiSession> {
     return this.startWithRecovery(()=>this.createOnce(options));
   }
-  private async createOnce(options: { sessionId: string; workspaceSessionId?:string; requireExisting?:boolean }): Promise<PiSession> {
+  /** Private release path. The manager already qualified one native v3 file.
+   * Do not resolve by ID again, start a fresh session or retry another runtime. */
+  resumeExact(sessionId:string, workspaceSessionId:string, path:string):Promise<PiSession> {
+    return this.createOnce({sessionId,workspaceSessionId,requireExisting:true},path);
+  }
+
+
+  isolatedChat(root:string, runtime?:{extensions:string[];env:Record<string,string>}) {
+    const cwd = join(root, 'chat');
+    // Keep the account's provider/model policy and writer custody. Do not
+    // inherit the project cwd, instructions, tools, credentials or Pi thread.
+    const chat = new RpcPiSessionFactory({...this.options, cwd, sessionDir:join(root,'sessions'),
+      cwdForSession:undefined, coffeeTools:undefined, instructions:undefined,
+      extensionsForSession:async () => runtime?.extensions ?? [],
+      envForSession:async () => ({...runtime?.env, PI_COFFEE_INITIAL_MODE:'chat',
+        PI_COFFEE_WORKSPACE_CWD:cwd, PI_COFFEE_DATA_ROOT:cwd}),
+    });
+    return {
+      open: (sessionId:string, {requireExisting}:{requireExisting:boolean}) => chat.create({sessionId,requireExisting}),
+      read: (sessionId:string) => chat.readHistory(sessionId),
+    };
+  }
+
+  private async createOnce(options: { sessionId: string; workspaceSessionId?:string; requireExisting?:boolean }, exactFile?:string): Promise<PiSession> {
     const args = appendSkillArgs(
       appendExtensionArgs([...(this.options.args ?? [])], [...this.extensions(),...await this.options.extensionsForSession?.(options.workspaceSessionId??options.sessionId)??[]]),
       this.options.skills ?? [],
@@ -221,11 +275,14 @@ export class RpcPiSessionFactory implements PiSessionFactory {
       ?await this.options.coffeeTools?.(options.workspaceSessionId??options.sessionId):undefined;
     const instructions=environment.PI_COFFEE_INITIAL_MODE==='chat'?undefined:await this.options.instructions?.(options.workspaceSessionId??options.sessionId);
     if(instructions)args.push("--append-system-prompt",instructions);
+    const cliPath=this.options.cliPath??resolvePiCliPath();
+    const matches=this.options.nativeCustody&&!exactFile&&args.includes('--no-extensions')
+      ?await launchWitness('pi',cliPath,extensionPathsFromArgs(args)):undefined;
     // Final integration hook enforces zero-system Chat; Work retains Host guidance.
     appendExtensionArgs(args, [fileURLToPath(new URL(`./pi-environment-extension.${import.meta.url.endsWith('.ts') ? 'ts' : 'js'}`, import.meta.url))]);
     // Resume from the durable store when the conversation already exists there;
     // only a genuinely new conversation gets a fresh file with our id.
-    const existing = (await this.listWithPaths()).find((session) => session.id === options.sessionId);
+    const existing = exactFile ? {path:exactFile} : (await this.listWithPaths()).find((session) => session.id === options.sessionId);
     if(options.requireExisting&&!existing)throw new Error("Native Pi history is missing; restore its original store before reopening this task");
     const resumeContext=options.requireExisting&&existing?.path?SessionManager.open(existing.path).buildSessionContext():undefined;
     if (!args.includes("--session") && !args.includes("--session-id")) {
@@ -237,7 +294,7 @@ export class RpcPiSessionFactory implements PiSessionFactory {
     }
     const dispatchToken=randomUUID();
     const client = await this.managedClient({
-      cliPath: this.options.cliPath ?? resolvePiCliPath(),
+      cliPath,
       cwd: this.options.cwdForSession ? await this.options.cwdForSession(options.workspaceSessionId ?? options.sessionId, existing !== undefined) : this.options.cwd,
       // Global defaults seed new sessions only. Pi restores existing choices
       // natively; passing defaults here overrides them on child recreation.
@@ -256,9 +313,14 @@ export class RpcPiSessionFactory implements PiSessionFactory {
       args,
     });
     const session = new RpcPiSession(client, extensionPathsFromArgs(args), this.options.allowedModels, dispatchToken,this.options.providerOnly);
+    if(matches)session.matchesExecutor=async release=>{
+      if(!release.extensions||!await matches(release))return false;
+      await verifyPiExtensions(session,release.extensions);
+      return true;
+    };
     session.releaseCoffee=coffee?.dispose;
     try{
-      await bounded(()=>session.start(),preparationBudget(120000),preparationExecution.getStore()?.signal);
+      await bounded(()=>session.start(exactFile ? {file:exactFile,id:options.sessionId} : undefined),preparationBudget(120000),preparationExecution.getStore()?.signal);
       // Pi applies defaults when resuming a branch with no messages. Restore the
       // native branch settings captured before startup, without injecting text.
       if(resumeContext&&!resumeContext.messages.length){
@@ -316,18 +378,26 @@ export class RpcPiSessionFactory implements PiSessionFactory {
       for (const entry of entries) children.set(entry.parentId ?? null, (children.get(entry.parentId ?? null) ?? 0) + 1);
       const branches: string[] = [], seen = new Set<string>();
       let entry = leafId === null ? undefined : byId.get(leafId);
+      let currentModel:AgentHistoryRead['currentModel'];
       while (entry) {
         if (seen.has(entry.id)) return unknownHistory(binding);
         seen.add(entry.id);
+        if (!currentModel) {
+          const model = entry.type === 'model_change' ? entry :
+            entry.type === 'message' && entry.message?.role === 'assistant' ? entry.message : undefined;
+          const id = model?.modelId ?? model?.model;
+          if (typeof model?.provider==='string' && typeof id==='string') currentModel={provider:model.provider,id};
+        }
         if ((children.get(entry.parentId ?? null) ?? 0) > 1) branches.push(entry.id);
         if (entry.parentId != null && !byId.has(entry.parentId)) return unknownHistory(binding);
         entry = entry.parentId == null ? undefined : byId.get(entry.parentId);
       }
-      return { usage:projectPiUsage(entries),history: projectHistory(entries, leafId, { preserveToolContent: true }), binding: `${binding}:${source.identity}:${sourceHash(JSON.stringify(branches.reverse()))}`, sourceGeneration: source.generation, sourceFreshness: "current", checkedAt: new Date().toISOString() };
+      return { currentModel, usage:projectPiUsage(entries),history: projectHistory(entries, leafId, { preserveToolContent: true }), binding: `${binding}:${source.identity}:${sourceHash(JSON.stringify(branches.reverse()))}`, sourceGeneration: source.generation, sourceFreshness: "current", checkedAt: new Date().toISOString() };
     } catch { return unknownHistory(binding); }
   }
 
   async supportsDispatchCorrelation(_sessionId:string){return true;}
+  async supportsReadOnlyInquiry(_sessionId:string){return true;}
 
   async readRunEvidence(sessionId:string,runId?:string):Promise<import('../../../src/host/agent-adapter.js').AgentRunEvidence> {
     let result=await this.readRunEvidenceSnapshot(sessionId,runId);
@@ -460,9 +530,23 @@ export function extensionPathsFromArgs(args: readonly string[]): string[] {
   return paths;
 }
 
+export async function verifyPiExtensions(session:PiSession,extensions:import('./pi-executor.js').PiExecutorOptions['extensions']){
+  const loaded = await session.getExtensions();
+  for (const entry of extensions) {
+    const actual = loaded.filter(row=>row.kind==='extension' &&
+      (row.path===entry.path || row.path?.startsWith(entry.path+sep)));
+    if (!actual.length || entry.commands?.some(name=>!actual.some(row=>row.commands.some(command=>command.name===name))))
+      throw Error('Pi command unavailable');
+  }
+  if (!loaded.some(row=>row.name==='pi-environment-extension' &&
+      row.commands.some(command=>command.name==='coffee-speech-control')))
+    throw Error('Pi environment unavailable');
+}
+
 class RpcPiSession implements PiSession {
-  private readonly children = new PiSubagents(count => {
-    for (const listener of this.listeners) listener({type:'subagent_count',count});
+  matchesExecutor?:PiSession['matchesExecutor'];
+  private readonly children = new PiSubagents((count,subagents) => {
+    for (const listener of this.listeners) listener({type:'subagent_count',count,subagents});
   });
   private turnInstructionVersion='off';
   releaseCoffee?:()=>void;
@@ -474,11 +558,18 @@ class RpcPiSession implements PiSession {
   private runGeneration = 0;
   private running = false;
   private handoffActive = false;
+  private readonly jobProbes = new Set<string>();
 
   constructor(client: RpcClient, configuredExtensions: readonly string[] = [], private readonly allowedModels?: readonly string[], private readonly dispatchToken?:string,private readonly providerOnly?:string) {
     this.client = client;
     this.configuredExtensions = configuredExtensions;
     this.unsubscribe = client.onEvent((event) => {
+      // Our own background receipt is stored by Pi. Sending it to Host as
+      // new task activity would invalidate every idle check. Forward any
+      // other append, including a second response or a different nonce.
+      if (event.type==='entry_appended' && event.entry.type==='custom' &&
+          event.entry.customType==='coffee-workspace-jobs' && isRecord(event.entry.data) &&
+          typeof event.entry.data.nonce==='string' && this.jobProbes.delete(event.entry.data.nonce)) return;
       if (event.type === "agent_start") {
         this.running = true;
         this.watchActiveProcess();
@@ -497,7 +588,9 @@ class RpcPiSession implements PiSession {
   private get child():ChildProcess|undefined {
     return (this.client as unknown as {process?:ChildProcess|null}).process??undefined;
   }
+  private childExited = false;
   private readonly onChildClose=()=>{
+    this.childExited = true;
     if(this.running||this.handoffActive)return;
     for(const listener of this.listeners)listener({type:'agent_process_exit'});
   };
@@ -530,18 +623,28 @@ class RpcPiSession implements PiSession {
     this.healthTimer = undefined;
   }
 
-  async start(): Promise<void> {
+  async start(expected?:{file:string;id:string}): Promise<void> {
     try {
       await this.client.start();
       // RpcClient.start only waits 100 ms; a package can fail after it returns.
       // Do not expose a session (or allow a prompt) before native RPC is ready.
-      await this.client.getState();
+      const state = await this.client.getState();
+      if (expected && (state.sessionId !== expected.id || state.sessionFile !== expected.file))
+        throw Error('Pi resumed a different native session');
+      this.nativeSessionId = state.sessionId;
       this.child?.once('close',this.onChildClose);
     } catch (error) {
       this.unsubscribe?.();
       this.unsubscribe = undefined;
       await this.client.stop().catch(()=>undefined);
-      throw error;
+      // Preserve the existing extension-only emergency retry. Never expose
+      // package paths, the process stderr or the failed command to a client.
+      const failure=classifyOpenFailure('pi',error);
+      if(failure instanceof NativeLaunchError)throw failure;
+      if(error instanceof Error&&/Failed to load extension|Extension load errors/.test(error.message))
+        throw Error('Failed to load extension during Pi startup');
+      throw new NativeLaunchError('pi',error instanceof Error&&/timed?\s*out/i.test(error.message)
+        ?'native_initialize_timeout':'native_initialize_failed');
     }
   }
 
@@ -557,6 +660,14 @@ class RpcPiSession implements PiSession {
     const disposition=await this.client.prompt(`/coffee-speech-control ${this.dispatchToken} ${version}`);
     if(disposition!=='handled')throw Error('Native speech instruction slot unavailable');
     this.turnInstructionVersion=version;
+  }
+
+  goalCapability() {
+    return goalPlusCapability(this.client,this.configuredExtensions);
+  }
+
+  startGoal(goal:NativeGoal) {
+    return startGoalPlus(this.client,goal,(provider,id)=>this.modelAllowed(provider,id));
   }
 
   async prompt(text: string, images?: ImageInput[],correlation?:{runId:string}): Promise<void> {
@@ -627,11 +738,21 @@ class RpcPiSession implements PiSession {
     await this.client.abort();
   }
 
+  private nativeSessionId?: string;
+  executionIdentity() {
+    const child = this.child;
+    const state = this.childExited ? 'exited' : !child || !this.nativeSessionId ? 'unknown'
+      : child.exitCode !== null || child.signalCode !== null ? 'exited' : 'connected';
+    return {engine: 'pi', nativeId: this.nativeSessionId, state} as const;
+  }
+
   async getState(): Promise<SessionState> {
     const state = await this.client.getState();
+    this.nativeSessionId = state.sessionId;
+    const subagents = this.children.details;
     return {
       isStreaming: state.isStreaming,
-      ...(this.children.count ? {runningSubagents:this.children.count} : {}),
+      ...(subagents.length ? {runningSubagents:this.children.count,subagents} : {}),
       ...(state.pendingMessageCount>0?{pendingMessageCount:state.pendingMessageCount}:{}),
       ...(state.isCompacting?{isCompacting:true}:{}),
       messageCount: state.messageCount,
@@ -639,11 +760,19 @@ class RpcPiSession implements PiSession {
     };
   }
 
+  probeBackgroundState() {
+    // Pi can prove zero workspace jobs only by writing a new native receipt.
+    return {known:false,active:this.children.count};
+  }
+
   async backgroundState():Promise<{known:boolean;active:number}> {
     const commands=await this.client.getCommands();
     if(!commands.some(c=>c.name==="coffee-workspace-jobs"))return {known:false,active:0};
     const before=await this.client.getEntries();const since=before.entries.at(-1)?.id;
-    const nonce=randomUUID();await this.client.prompt(`/coffee-workspace-jobs ${nonce}`);
+    const nonce=randomUUID();
+    this.jobProbes.add(nonce);
+    try { await this.client.prompt(`/coffee-workspace-jobs ${nonce}`); }
+    finally { this.jobProbes.delete(nonce); }
     const result=await this.client.getEntries(since);
     const entry=result.entries.find(e=>e.type==="custom" && e.customType==="coffee-workspace-jobs" && (e.data as any)?.nonce===nonce);
     const value=entry?.type==="custom" ? entry.data as any : undefined;

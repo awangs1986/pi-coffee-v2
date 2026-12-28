@@ -1,3 +1,4 @@
+import {backupTimestamp} from '../shared/disk-backup-status.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {mkdir,open,lstat,realpath,readFile,rename} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
@@ -235,3 +236,26 @@ async function json(path:string):Promise<any>{const info=await lstat(path);if(!i
 async function atomic(dir:string,name:string,value:unknown,assert=()=>{}){const temp=join(dir,randomUUID()+'.tmp'),file=await open(temp,'wx',0o600);try{await file.writeFile(JSON.stringify(value));await file.sync();}finally{await file.close();}assert();await rename(temp,join(dir,name));await sync(dir);}
 async function sync(path:string){const handle=await open(path,'r');try{await handle.sync();}finally{await handle.close();}}
 async function identity(pid:number):Promise<string|undefined>{try{const boot=(await readFile('/proc/sys/kernel/random/boot_id','utf8')).trim(),stat=await readFile('/proc/'+pid+'/stat','utf8');const fields=stat.slice(stat.lastIndexOf(')')+2).split(' ');if(fields[0]==='Z'||fields[0]==='X')return undefined;return boot+':'+fields[19];}catch{try{process.kill(pid,0);return 'unknown';}catch(error){if((error as NodeJS.ErrnoException).code==='ESRCH')return undefined;return 'unknown';}}}
+
+/** Passive, scoped projection. Never initialize the scheduler or ask it to
+ * refresh coverage. A Gitea success cannot stand in for a native backup. */
+export async function readNativeScheduleHealth(root:string,scope:string):Promise<import('../shared/service-health.js').NativeBackupHealth>{
+ const unavailable={state:'unavailable' as const,lastBackupAt:null,observedAt:null};
+ try{
+  await checkedDirectory(root);
+  const journal:Journal=await json(join(root,'state.json'));
+  if(journal?.schema!==1||!Array.isArray(journal.runs)||journal.runs.length>4096||!validScope(scope))return unavailable;
+  const now=Date.now(),at=backupTimestamp(journal.lastCheckedAt);
+  const runs=journal.runs.filter(run=>run.scopes?.includes(scope)&&Object.hasOwn(run.scopeStates??{},scope));
+  const valid=runs.flatMap(run=>{
+   const time=backupTimestamp(run.finishedAt);
+   return run.scopeStates?.[scope]==='succeeded'&&time&&Date.parse(time)<=now?[time]:[];
+  });
+  const lastBackupAt=valid.sort().at(-1)??null;
+  const latest=runs.at(-1)?.scopeStates?.[scope];
+  const state=!at||Date.parse(at)>now?'unavailable':now-Date.parse(at)>120000?'stale':
+    latest==='running'?'running':!latest?'waiting':
+    latest!=='succeeded'||!lastBackupAt?'warning':now-Date.parse(lastBackupAt)>86400000?'stale':'healthy';
+  return {state,lastBackupAt,observedAt:at};
+ }catch{return unavailable;}
+}

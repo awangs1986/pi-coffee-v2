@@ -9,7 +9,7 @@ it('coalesces concurrent Pi secretary directory reads without creating or prompt
   const ws=new Workspaces(join(root,'projects'));const source=await ws.createChatConversation('pi-secretary');const target=await ws.createChatConversation('codex-target','codex');
   await ws.setNativeBinding(target.id,{state:'bound',id:'00000000-0000-4000-8000-000000000001'});
   const factory={list:async()=>{calls++;active++;max=Math.max(max,active);await gate;active--;return [];},create:async()=>{creates++;throw Error('A read must never create or resume an Agent');},delete:async()=>false};
-  server=new HostServer({host:'127.0.0.1',port:0,token:'synthetic-queue',factory,workspaces:ws});await server.start();const base=`http://127.0.0.1:${server.address().port}`;
+  server=new HostServer({mishuEnabled:true,mishuLegacy:true,host:'127.0.0.1',port:0,token:'synthetic-queue',factory,workspaces:ws});await server.start();const base=`http://127.0.0.1:${server.address().port}`;
   const selected=await fetch(base+'/api/mishu',{method:'POST',headers:{authorization:'Bearer synthetic-queue','content-type':'application/json'},body:JSON.stringify({action:'select',id:source.id,selected:true})});expect(selected.status).toBe(200);
   const runtime=await server.mishuRuntime(undefined,source.id),env=runtime.env;
   const requests=Array.from({length:20},()=>fetch(env.PI_COFFEE_MISHU_URL,{method:'POST',headers:{authorization:'Bearer '+env.PI_COFFEE_MISHU_TOKEN,'content-type':'application/json'},body:JSON.stringify({action:'directory'})}));

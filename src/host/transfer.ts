@@ -1,3 +1,5 @@
+import {MaintenanceGate} from '../shared/maintenance.js';
+import {taskRepositoryGate} from './task-repository-gate.js';
 import type { Workspaces } from "./workspaces.js";
 import { createHash, randomBytes, randomUUID, X509Certificate } from "node:crypto";
 import { constants, createReadStream, createWriteStream } from "node:fs";
@@ -21,6 +23,7 @@ import type { JsonValue } from "../shared/protocol.js";
  * target, and access is scoped by a token the Host issues per open Session.
  */
 export interface TransferServerOptions {
+  maintenanceFile?:string;
   host?: string;
   port?: number;
   /** Pi's working directory; uploads land under `<workdir>/.pi-coffee/inbox/<scope>/`. */
@@ -67,6 +70,7 @@ interface UploadSession {
 }
 
 interface PublishedUpload {
+  fileId:string;
   scope:string;
   uploadId:string;
   path:string;
@@ -79,6 +83,7 @@ interface PublishedUpload {
 }
 
 export class TransferServer {
+  private readonly maintenance:MaintenanceGate;
   private readonly host: string;
   private readonly port: number;
   private readonly workdir: string;
@@ -97,6 +102,8 @@ export class TransferServer {
   private readonly roots = new Map<string, string>();         // scope -> per-user root (ADR-0010)
   private readonly inboxScopes = new Map<string, string>();   // opaque grant -> original session inbox
   private readonly activeRequests = new Map<string,Set<IncomingMessage>>();
+  maintenanceWrites(){return this.activeRequests.size>0||[...this.uploads.values()].some(upload=>
+    [...upload.files.values()].some(file=>file.state==='uploading'));}
   private readonly uploads = new Map<string, UploadSession>(); // upload session id -> session
   // Only completed, workspace-bound uploads can back an SSHME request.
   // No bytes, credentials or live upload sessions remain in these receipts.
@@ -110,6 +117,7 @@ export class TransferServer {
   private readonly workspaces?: Workspaces;
 
   constructor(options: TransferServerOptions) {
+    this.maintenance=new MaintenanceGate(options.maintenanceFile);
     this.host = options.host ?? "0.0.0.0";
     this.port = options.port ?? 53317;
     this.workdir = resolve(options.workdir);
@@ -315,7 +323,20 @@ export class TransferServer {
     if (path === "/healthz") { sendJson(response, 200, { ok: true, role: "transfer" }); return; }
     if (!path.startsWith(API + "/")) { sendJson(response, 404, { message: "Not found" }); return; }
     const route = path.slice(API.length + 1);
+    const scope=this.scopeOf(url);
+    const workspace=scope&&this.workspaceFor(scope);
+    if(!scope||!workspace)return this.handleRoute(request,response,url,route);
+    // Keep an admitted workspace path stable until both route resolution and
+    // streaming have finished. A disconnected client may leave a read pending.
+    let release:()=>void;
+    try{release=taskRepositoryGate(workspace).enter(this.taskFor(scope));}
+    catch{sendJson(response,409,{message:'Task repository change in progress'});return;}
+    const closed=new Promise<void>(resolve=>response.once('close',resolve));
+    try{await this.handleRoute(request,response,url,route);}
+    finally{void closed.then(release);}
+  }
 
+  private async handleRoute(request:IncomingMessage,response:ServerResponse,url:URL,route:string):Promise<void>{
     if(route === "tree" || route === "artifacts" || route === "preview" || route === "workspace-download") {
       const scope=this.scopeOf(url);
       if(!scope || !this.workspaceFor(scope)) {sendJson(response,401,{message:"Authorized workspace required"});return;}
@@ -420,6 +441,7 @@ export class TransferServer {
       sendJson(response, 400, { message: "Invalid body" });
       return;
     }
+    if(this.maintenance.blocked()){sendJson(response,503,{message:"Host maintenance"});return;}
     const files = isRecord(body) && isRecord(body.files) ? body.files : null;
     if (!files || Object.keys(files).length === 0) { sendJson(response, 400, { message: "Invalid body: files" }); return; }
 
@@ -453,6 +475,7 @@ export class TransferServer {
       });
     }
     if(this.workspaceFor(scope) && !this.tokens.has(scope)){sendJson(response,403,{message:"File authorization revoked"});return;}
+    if(this.maintenance.blocked()){sendJson(response,503,{message:"Host maintenance"});return;}
     this.uploads.set(session.id, session);
     const tokens: Record<string, string> = {};
     for (const [id, file] of session.files) tokens[id] = file.token;
@@ -474,6 +497,7 @@ export class TransferServer {
     if (this.workspaceFor(session.scope) && (this.tokenExpiry.get(session.scope) ?? 0) <= Date.now()) {
       sendJson(response, 403, { message: "File authorization expired; refresh the workspace and retry" }); return;
     }
+    if(this.maintenance.blocked()){sendJson(response,503,{message:"Host maintenance"});return;}
     file.state = "uploading";
 
     const hash = createHash("sha256");
@@ -530,6 +554,7 @@ export class TransferServer {
     if (file.sha256 !== undefined && file.sha256 !== digest) { await fail(422, "Checksum mismatch (sha256)"); return; }
     if(!this.tokens.has(scope) || this.uploads.get(session.id)!==session){await fail(403,"File authorization revoked");return;}
     try {
+      if(this.maintenance.blocked()){await fail(503,"Host maintenance");return;}
       await this.publishUpload(file);
     } catch (error) {
       await fail(500, error instanceof Error ? error.message : "Upload publication failed");
@@ -567,8 +592,21 @@ export class TransferServer {
       if(row.until>now&&this.published.size<4096)break;
       this.published.delete(old);
     }
-    this.published.set(key,{scope,uploadId:session.id,path,full:file.finalPath,size:file.size,sha256,
+    this.published.set(key,{scope,uploadId:session.id,fileId:file.id,path,full:file.finalPath,size:file.size,sha256,
       fingerprint,generation:relayGeneration(task),until:now+3600000});
+  }
+
+  /** An observation of an original publication. This cannot mint a file
+   * grant, repeat the upload or authorize assistance. */
+  async uploadReceipt(scope:string,workspace:Workspaces,taskId:string,uploadId:string,fileId:string){
+    const row=[...this.published.values()].find(row=>row.scope===scope&&row.uploadId===uploadId&&row.fileId===fileId);
+    if(!row||row.until<=Date.now()||this.workspaceFor(scope)!==workspace||this.taskFor(scope)!==taskId)return;
+    const path=await workspace.file(taskId,row.path);
+    if(path!==row.full||deliveryFingerprint(await lstat(path))!==row.fingerprint)return;
+    const task=await workspace.lookup(taskId);
+    if(!relayReady(task)||relayGeneration(task)!==row.generation||!this.tokens.has(scope)||
+      this.published.get(JSON.stringify([scope,row.path]))!==row||row.until<=Date.now())return;
+    return {state:'published' as const,path:row.path,sha256:row.sha256,size:row.size};
   }
 
   /** Match the browser's selection to Host-completed uploads. A file grant

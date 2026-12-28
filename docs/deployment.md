@@ -43,8 +43,9 @@ node -e "const p=require('node:path');require('node:fs').accessSync(p.resolve(p.
 umask 077
 cd /srv/pi-coffee
 mkdir -p releases state/work state/sessions
-git clone --branch v2.0.2 --depth 1 https://github.com/awangs1986/pi-coffee-v2.git releases/2.0.2
-cd releases/2.0.2
+git clone --branch main --depth 1 https://github.com/awangs1986/pi-coffee-v2.git releases/2.0.9
+cd releases/2.0.9
+test "$(cat VERSION)" = "2.0.9"
 git rev-parse HEAD
 npm ci
 npm run build
@@ -54,9 +55,9 @@ node scripts/probe-v2-plugins.mjs
 
 两个探针只在隔离的构建环境运行。先确认使用的账号没有生产数据。启动探针采用临时主目录与模拟引擎，不能证明实际模型已登录。生产机器复用在同系统、同架构、同 Node 版本下验证过的制品。
 
-- `npm ci` 会从 npm 公共源和 GitHub Raw 取包。Provider 0.13.1 的下载地址锁定到本仓库 `v2.0.2` 标签。构建脚本还会核对随仓库分发的归档、安装目录和文件清单。禁止为解决下载问题而关闭摘要校验或执行任意替代代码。
+- `npm ci` 会从 npm 公共源和 GitHub Raw 取包。Provider 0.13.2 的下载地址锁定到本仓库的公开提交 `31b81f1ea358f942921bb2a2900168a22bc8fb22`。构建脚本还会核对随仓库分发的归档、安装目录和文件清单。禁止为解决下载问题而关闭摘要校验或执行任意替代代码。
 - 根锁文件管理四个 Pi 工作区。保留整个构建目录以及工作区链接、`node_modules`、`plugin` 和 `dist`。只复制 `dist` 会丢失运行时依赖。
-- 首次安装完成后，在 `/srv/pi-coffee` 执行 `ln -s releases/2.0.2 current`。升级时使用新目录，避免覆盖在线目录。
+- 首次安装完成后，在 `/srv/pi-coffee` 执行 `ln -s releases/2.0.9 current`。升级时使用新目录，避免覆盖在线目录。
 - 从源码构建会生成网页版本清单。独立服务版本标记还依赖正式打包产生的角色清单。开发目录出现未标记时以检出提交和构建结果为准，不要手写一份生产验收记录。
 
 ## 3. 配置模型账号

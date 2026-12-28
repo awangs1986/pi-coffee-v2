@@ -5,7 +5,7 @@ import {join} from 'node:path';
 const probes=['probe-navigation-settings.mjs','probe-conversation-models.mjs','probe-completion-icon.mjs','probe-completion-speech.mjs','probe-sidebar-activity.mjs','probe-sidebar-scroll.mjs','probe-streaming-responsiveness.mjs','probe-codex-chat.mjs','probe-attachment-download.mjs','probe-answer-files.mjs','probe-attachment-drafts.mjs','probe-connection-recovery.mjs','probe-idle-recovery.mjs','probe-question-replay.mjs','probe-restart.mjs','probe-conversation-display.mjs','probe-recent-history.mjs','probe-codex-commands.mjs'];
 // Check both the real Host model menu and the responsive V2 workbench.
 // The design fixture alone cannot detect failures in account or task creation.
-probes.push('probe-composer-model.mjs','probe-v2-design.mjs');
+probes.push('probe-browser-switch.mjs','probe-composer-model.mjs','probe-v2-design.mjs');
 // The backup probe requires the explicit reviewed engine; never download one implicitly.
 if(process.env.PI_COFFEE_TEST_RESTIC)probes.push('probe-task-backup.mjs');
 if(process.argv.includes('--list'))console.log(JSON.stringify(probes));

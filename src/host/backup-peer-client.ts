@@ -7,7 +7,7 @@ import {BackupBrokerError} from './backup-key-protocol.js';
 
 /** Connect in the real Host process: SO_PEERCRED must identify the enrolled
  * caller, never a helper child or a PID supplied in the request body. */
-export async function* backupPeerFrames(options:{socket:string;serviceUid:number;request:unknown;maxBytes?:number;timeoutMs?:number;signal?:AbortSignal}):AsyncGenerator<any>{
+export async function* backupPeerFrames(options:{socket:string;serviceUid:number;servicePid?:number;request:unknown;maxBytes?:number;timeoutMs?:number;signal?:AbortSignal}):AsyncGenerator<any>{
  const maximum=options.maxBytes??1024*1024,timeout=options.timeoutMs??30*60*1000;
  if(!isAbsolute(options.socket)||!Number.isSafeInteger(options.serviceUid)||options.serviceUid<0||!Number.isSafeInteger(maximum)||maximum<1||maximum>2*1024**3)throw new BackupBrokerError('peer_identity_mismatch');
  const encoded=JSON.stringify(options.request)+'\n';if(Buffer.byteLength(encoded)>1024*1024)throw new BackupBrokerError('request_limit');
@@ -16,7 +16,8 @@ export async function* backupPeerFrames(options:{socket:string;serviceUid:number
  const timer=setTimeout(()=>socket.destroy(new BackupBrokerError('broker_timeout')),timeout),abort=()=>socket.destroy(new BackupBrokerError('job_cancelled'));options.signal?.addEventListener('abort',abort,{once:true});
  try{
   await once(socket,'connect');const descriptor=(socket as typeof socket&{_handle?:{fd?:number}})._handle?.fd;
-  if(descriptor===undefined||kernelPeerCredentials(descriptor).uid!==options.serviceUid)throw new BackupBrokerError('peer_identity_mismatch');
+  const peer=descriptor===undefined?undefined:kernelPeerCredentials(descriptor);
+  if(!peer||peer.uid!==options.serviceUid||options.servicePid!==undefined&&peer.pid!==options.servicePid)throw new BackupBrokerError('peer_identity_mismatch');
   const after=await lstat(options.socket);if(after.dev!==before.dev||after.ino!==before.ino)throw new BackupBrokerError('peer_identity_mismatch');
   if(options.signal?.aborted)throw new BackupBrokerError('job_cancelled');socket.write(encoded);socket.setEncoding('utf8');let bytes=0,buffer='';
   for await(const chunk of socket){bytes+=Buffer.byteLength(chunk);buffer+=chunk;if(bytes>maximum)throw new BackupBrokerError('response_limit');

@@ -1,18 +1,26 @@
+import {serviceHealthDialog} from './service-health.js';
+import {renderPluginInventory} from './plugin-inventory.js';
+import {renderPluginSelection} from './plugin-selection.js';
+import {releaseCenterDialog} from './release-center.js';
+import {deploymentControls,rollbackControls} from './release-rollback.js';
+import {createMaintenanceProgress} from './maintenance-progress.js';
+import {initTaskRepositories,repositoryRequest} from './task-repositories.js';
 import {setupWorkbench, welcomeHeading, setupPreferences, appendLoadedMatches} from './workbench.js';
-import {conversationTitle} from './subagent-title.js';
+import {initSubagentBar} from './subagent-bar.js';
 import {appendPluginVersions} from './plugin-versions.js';
 import {appendDiskBackupStatus} from './disk-backup-status.js';
 import {canonicalTaskPath,previewKind} from './task-file-reference.js';
 import {openTaskFilePreview} from './task-file-preview.js';
 import {createTaskFileAccess,installTaskDownloads} from './task-file-access.js';
 import {createAnswerDeliveries,setAnswerDeliveryKey} from './answer-deliveries.js';
-import {createEngineDirectory} from './engine-directory.js';
+import {createEngineDirectory,launchFailureText} from './engine-directory.js';
 import {prepareTask,prepareLegacyTask,preparationLabel,initPreparationRecovery} from './task-preparation.js';
 import {mountOptionalSpeech} from './speech-bootstrap.js';
 import {initBackupControls} from './backup.js';
+import {storageDialog} from './storage-usage.js';
 import {CODEX_COMMANDS,parseCodexCommand} from './codex-commands.js';
-import {initGoalControls} from './goal-controls.js';
-import {recentHistoryPanel,createRecentContent} from './recent-history.js';
+import {goalSummary,initGoalControls} from './goal-controls.js';
+import {recentHistoryPanel,createRecentContent,historyRetry} from './recent-history.js';
 import {isProcessEvent,isTranscriptEvent} from './display-events.js';
 import {createSocketHeartbeat} from './socket-heartbeat.js';
 import {CompletionReads,completionKey} from './completion-reads.js';
@@ -22,6 +30,7 @@ import {initMishuMemory} from './mishu-memory.js';
 import {initMishuCommands} from './mishu-commands.js';
 import {initMishuCollaboration} from './mishu-collaboration.js';
 import {initMishuControls} from './mishu.js';
+import {initMishuRoster, mishuSecretaryIcon, mishuEyeIcon} from './mishu-roster.js';
 import {randomId} from './ids.js';
 import {createConversationNavigation,conversationHref} from './conversation-navigation.js';
 import {ConversationDisplay} from './conversation-display.js';
@@ -69,7 +78,7 @@ import { compactionNotice, isContextError } from './context-status.js';
 
 
 let taskSelectionEpoch=0;
-let sshmeDraftId=null,sshmeRequestId;
+let sshmeDraftId=null,sshmeSubmission,sshmePanel;
 let creationRequest = (()=>{try{return JSON.parse(sessionStorage.getItem('coffee.pending-creation'));}catch{return null;}})();
 let preparingCreation=null;
 function saveCreation(){if(creationRequest)sessionStorage.setItem('coffee.pending-creation',JSON.stringify(creationRequest));else sessionStorage.removeItem('coffee.pending-creation');}
@@ -110,16 +119,18 @@ ui.scroller.dataset.speechScroller='';
 
 // ---------- state ----------
 const preferences=setupPreferences();
-const headerTitle=conversationTitle(ui.title);
+const subagentBar=initSubagentBar($('#subagent-bar'),ui.scroller);
 const workbench=setupWorkbench({
   prompt:ui.prompt, applyTheme, closeMenu:closeBrandMenu, runningIcon:()=>runningCat(document),
   onFilter:renderSessionList,
   onOpen:id=>{if(!takeoverBusy()){switchSession(id);closeSidebarOnMobile();}}
 });
 let socket, reconnectTimer, connectionEpoch=0;
+const maintenanceProgress=createMaintenanceProgress($('#maintenance-progress'));
+let maintenanceSupported=false,maintenanceError=null,maintenanceTimer,maintenanceRead=0;
 let connectionDeadline=null, connectionExpiresAt=0, connectionAbort=null;
 let heartbeat=null, reconnectAttempt=0;
-let openHistoryTimer=null, retriedSelection=null;
+let openHistoryTimer=null, retriedSelection=null, pendingHistoryRead=null;
 let connectionAuthEpoch=null, resumeMetadataEpoch=null, resumeMetadataAt=0;
 let modelsRequestEpoch=0, modelsSyncTimer=null;
 
@@ -135,11 +146,14 @@ let closeNativeCommandResult;
 let completionSpeech=null;
 let completionProof=null, completionIndexState=null, openCompletionKey=null, openedEventCursor=0, receivedEventCursor=0, liveCompletionStart=null, liveCompletionSettled=false;
 const loginCoffee=createLoginCoffee();
-let activeBindingEpoch=null, syncHintTimer=null;
+let activeBindingEpoch=null, activeControlEpoch=null, syncHintTimer=null;
+// This cursor describes the live DOM, not durable history. A new tab, a new
+// binding or a discarded projection must always request a complete snapshot.
+let retainedStream=null, requestedResume=null, streamEpoch=null, retainOnHistory=false;
 const preferDurableSync=new URLSearchParams(location.search).get('syncProtocol')!=='1';
 const viewScheduler=createRenderScheduler({budgetMs:4});
 function currentRenderView(){return {userScope:currentUser,conversationId:activeId,epoch:connectionEpoch,viewGeneration:taskSelectionEpoch};}
-const syncStatus=createSyncStatus($('#conversation-sync-status'),{onRetry:()=>{if(activeId){void conversationRepository.sync(activeId,{priority:0});if(!opened||!historyReady)connect();}},timeoutMs:10000});
+const syncStatus=createSyncStatus($('#conversation-sync-status'),{onRetry:()=>{if(pendingHistoryRead?.manual){void retryHistoryOpen(pendingHistoryRead);return;}if(activeId){void conversationRepository.sync(activeId,{priority:0});if(!opened||!historyReady)connect();}},timeoutMs:10000});
 let displayMode="compact",displaySaving=false,displayAnchor=null,displayRequest=null,displayTimer=null;
 const conversationRepository=new ConversationRepository({displayMode,onUnauthorized:()=>{revokeCachedIdentity();void clearPreviews();}});
 const syncedView=new ConversationSyncView({container:ui.thread,scroller:ui.scroller,repository:conversationRepository,context:()=>currentRenderView(),
@@ -161,6 +175,7 @@ const conversationDisplay=new ConversationDisplay({onState:state=>{completionInd
   if (!readingPreview && nearBottom()) syncedView.anchor.observe({followTail:true});
 }});
 function selectConversationView(id){
+  subagentBar.reset();
   goalControls.reset();
   clearTimeout(displayTimer);displayRequest=null;displayAnchor=null;
   closeNativeCommandResult?.();completionProof=null;completionIndexState=null;openCompletionKey=null;openedEventCursor=0;receivedEventCursor=0;liveCompletionStart=null;liveCompletionSettled=false;
@@ -175,8 +190,9 @@ let pendingOpenId = null, queuedPrompt = null, prepareNew = false;
 const textDrafts=createComposerDrafts();
 const attachmentDrafts=new Map();
 const draftKey=()=>JSON.stringify([currentUser,activeId]);
+function queuedDraft(){return queuedPrompt?.sshmeDraft??queuedPrompt?.text;}
 function rememberTextDraft(){
-  const pending=queuedPrompt?.text;
+  const pending=queuedDraft();
   const entered=ui.prompt.value;
   textDrafts.set(activeId,pending&&pending!==entered?[pending,entered].filter(Boolean).join('\n\n'):entered);
 }
@@ -214,6 +230,25 @@ let statusRequest=null,changesRequest=null,detailRequestSeq=0,disposeFilePreview
 const dialogs=createDialogManager(ui.app,ui.prompt);
 const backupControls=initBackupControls({context:()=>({user:currentUser}),onOpen:()=>{closeBrandMenu();closeSidebarOnMobile();}});
 $('#backup-btn')?.addEventListener('click',()=>void backupControls.open());
+const serviceHealth=serviceHealthDialog({owner:()=>currentUser,onOpen:()=>{closeBrandMenu();closeSidebarOnMobile();}});
+$('#service-health-btn')?.addEventListener('click',()=>void serviceHealth.open());
+const storageControls=storageDialog({
+  owner:()=>currentUser,onOpen:()=>{closeBrandMenu();closeSidebarOnMobile();},
+  recheck:async signal=>{
+    const response=await fetch('/auth/me',{signal,cache:'no-store'});
+    if(!response.ok)return undefined;
+    return authenticatedScope(await response.json());
+  },
+});
+$('#storage-btn')?.addEventListener('click',()=>void storageControls.open());
+const releaseCenter=releaseCenterDialog({owner:()=>currentUser,...rollbackControls({owner:()=>currentUser}),...deploymentControls({owner:()=>currentUser}),
+  onOpen:()=>{closeBrandMenu();closeSidebarOnMobile();}});
+const releaseButton=$('#release-center-btn');
+releaseButton?.addEventListener('click',()=>void releaseCenter.open());
+function releaseAccess(allowed){
+  if(releaseButton)releaseButton.hidden=!allowed;
+  if(!allowed)releaseCenter.close();
+}
 let draftFiles = [];
 const decodingFiles=new Map();
 const imagesDecoding=()=>draftFiles.some(file=>decodingFiles.has(file));
@@ -310,11 +345,50 @@ function showRecentThread(id){
   });
 }
 
-const nativeItems=new Map();let nativeCursor=0;let pendingDelivery=null;let admittedPrompt=null;let mishuChangingId=null;let mishuControls=null;let mishuCommands=null;let mishuMemory=null;let mishuEvidence=null;let mishuUsage=null;let mishuCollaboration=null;
-function closeMishuPanels(){mishuMemory?.close();mishuEvidence?.close();mishuUsage?.close();mishuCollaboration?.close();}
+const nativeItems=new Map();let nativeCursor=0;let pendingDelivery=null;let pendingPromptRequestId=null;let admittedPrompt=null;let mishuChangingId=null;let mishuControls=null;let mishuCommands=null;let mishuMemory=null;let mishuEvidence=null;let mishuUsage=null;let mishuCollaboration=null;
+function closeMishuPanels(){mishuRoster.close();mishuMemory?.close();mishuEvidence?.close();mishuUsage?.close();mishuCollaboration?.close();}
 // Unacknowledged requests stay in this tab, scoped to their owner and task.
 // Never infer acceptance from matching history text or resend automatically.
 const promptOutbox=new Map();
+const recoveryStatus=$('#recovery-status');
+let recoveringTask=null;
+function recoveryNotice(text=''){
+  recoveryStatus.textContent=text;
+  recoveryStatus.classList.toggle('hidden',!text);
+}
+function rememberDetachedExecution(){
+  if(opened&&activeId&&(streaming||pendingDelivery||admittedPrompt||pendingUiAnswers.size)){
+    recoveringTask={id:activeId,user:currentUser,selection:taskSelectionEpoch};
+    recoveryNotice('连接中断，原轮次状态待核实。未确认的操作不会自动重发。');
+  }
+  if(filesAwaitingTransfer.length){
+    draftFiles.push(...filesAwaitingTransfer);filesAwaitingTransfer=[];
+    renderAttachments();
+  }
+  if(uploads.length)restoreQueuedPrompt();
+}
+function recoverRunState(){
+  const task=recoveringTask;
+  if(!task || task.user!==currentUser || task.selection!==taskSelectionEpoch || task.id!==activeId)return;
+  const state=sessions.find(session=>session.id===activeId)?.runStatus;
+  const text={interrupted:'上次运行已中断，未自动续跑。',failed:'上次运行失败，请核对结果。',
+    settled:'上次运行已结束，正在核对对话记录。',running:'原任务仍在运行。'}[state];
+  if(text)recoveryNotice(text);
+  if(['interrupted','settled','failed'].includes(state))recoveringTask=null;
+}
+function clearRecovery(){
+  recoveringTask=null;recoveryNotice();
+}
+async function originalReceipt(kind,params){
+  const user=currentUser,task=activeId,epoch=connectionEpoch;
+  const url='/api/conversations/'+encodeURIComponent(task)+'/'+kind+'-receipt?'+new URLSearchParams(params);
+  const result=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(5000)});
+  if(!result.ok)return;
+  const row=await result.json();
+  if(epoch!==connectionEpoch||!opened||user!==currentUser||task!==activeId||
+    row.userScope!==user||row.conversationId!==task||Object.keys(params).some(key=>row[key]!==params[key]))return;
+  return row;
+}
 const firstPromptStorage='pi-coffee.first-prompts.v1';
 const firstPromptId=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,256}$/.test(value);
 function persistFirstPrompts(){
@@ -394,9 +468,10 @@ async function refreshNativePromptReceipt() {
 
 function abandonPromptDelivery(reason="连接已切换"){
   for(const item of promptOutbox.values())if(item.user===currentUser&&!item.uncertain){item.uncertain=true;item.reason=reason;item.checkReceipt=true;}
-  pendingDelivery=null;
+  pendingDelivery=null;pendingPromptRequestId=null;
 }
 function confirmPromptDelivery(id) {
+  if(pendingPromptRequestId===id)pendingPromptRequestId=null;
   if(latestCodexSubmission?.id===id&&matchesPromptScope(latestCodexSubmission)&&!latestCodexSubmission.phase){
     latestCodexSubmission.phase='host';
     renderPromptReceiptStatus();
@@ -430,6 +505,9 @@ function verifyUncertainPrompt(id,item) {
           // still match the original binding when the browser knows it.
           const receipt=await conversationRepository.commandReceipt(item.task,id,item.bindingEpoch||binding);
           if(!current())return;
+          if(receipt?.state==='cancelled'){
+            item.cancelled=true;item.reason='原请求已取消，请核对原任务。';item.card?.remove();return;
+          }
           if(receipt?.nativeRunId&&receipt.nativeAcceptedAt){
             confirmNativePrompt(id,receipt.bindingEpoch);
             return;
@@ -438,7 +516,7 @@ function verifyUncertainPrompt(id,item) {
             confirmPromptDelivery(id);
             return;
           }
-          if(receipt?.state==='uncertain'||receipt?.state==='cancelled')return;
+          if(receipt?.state==='uncertain')return;
         }catch(error){
           if(!current()||['unauthorized','stale_receipt','stale_scope','reset_required','not_found'].includes(error?.code))return;
         }
@@ -455,7 +533,7 @@ function renderUncertainPrompts(){
     if(item.user!==currentUser||item.task!==activeId||!item.uncertain)continue;
     if(item.checkReceipt&&!opened&&(connected||connectionAuthEpoch===connectionEpoch))continue;
     if(verifyUncertainPrompt(id,item)||item.card?.isConnected)continue;
-    const recovery=pushNote('请求交付状态尚不确定，不会自动重发。请核查历史后再决定是否重试。',true);recovery.cacheOmit=true;
+    const recovery=pushNote(item.cancelled?'原请求已取消，未自动重发。':'请求交付状态尚不确定，不会自动重发。请核查历史后再决定是否重试。',true);recovery.cacheOmit=true;
     const card=recovery.node;
     item.card=card;
     if(item.reason){const reason=document.createElement('p');reason.textContent=item.reason;card.append(reason);}
@@ -465,7 +543,8 @@ function renderUncertainPrompts(){
     recover.onclick=()=>{
       if(item.user!==currentUser||item.task!==activeId)return;
       if(ui.prompt.value.trim()||attachments.length||draftFiles.length||uploads.length){toast('请先处理输入框中现有的内容');return;}
-      ui.prompt.value=item.text;attachments=item.images.slice();renderAttachments();autoGrow();refreshComposer();ui.prompt.focus();
+      ui.prompt.value=id.startsWith('web-sshme-')&&!id.startsWith('web-sshme-continue-')?'/sshme '+splitUploadedFilesText(item.text).text:item.text;
+      attachments=item.images.slice();renderAttachments();autoGrow();refreshComposer();ui.prompt.focus();
     };
     const dismiss=document.createElement('button');dismiss.type='button';dismiss.textContent='已核查，移除此提示';
     dismiss.onclick=()=>{promptOutbox.delete(id);if(item.savedFirst)persistFirstPrompts();card.remove();};card.append(recover,dismiss);
@@ -475,11 +554,27 @@ const pendingRenames=new Map();
 function abandonRenames(){if(pendingRenames.size){pendingRenames.clear();toast("重命名结果尚未确认，请重新打开对话核对",5000);}}
 const queuedRequests = new Set(); // A rejected queued input does not end the active run.
 let mishuEnabled = false;
+let mishuRosterEnabled = false;
+let mishuSecretaryId, mishuBrainToken, mishuRevision = -1, mishuSelectedIds = new Set(), mishuWatchedIds = new Set();
+const isSecretary = () => Boolean(activeId && mishuRosterEnabled && mishuSecretaryId === activeId);
+const canSwitchBrain = () => Boolean(isSecretary() && mishuBrainToken && opened && !streaming && !compacting &&
+  !takeoverBusy() && !pendingDelivery && !modelControlsLocked());
+function setMishuSecretary(snapshot) {
+  if (snapshot && snapshot.revision < mishuRevision) return;
+  mishuRevision = snapshot?.revision ?? -1;
+  mishuSecretaryId = snapshot?.secretaryId;
+  mishuBrainToken = snapshot?.brainToken;
+  mishuSelectedIds = new Set(snapshot?.selectedIds);
+  mishuWatchedIds = new Set(snapshot?.watchedIds);
+  renderSessionList();
+  renderHeader();
+}
 let engine="pi", capabilities=null, engineAvailability=[],chatEngines=["pi"],takeoverAvailable=false,forkModes={},clearChatContextAvailable=false,contextResetEngines=["pi"],clearingContextId=null;
 const preparationRecovery=initPreparationRecovery({request:workspaceApi,scope:()=>currentUser??'',toast:message=>toast(message),complete:task=>{void loadWorkspace().then(()=>switchSession(task.id));}});
 const forkControls=initForkControls({durable:()=>Boolean(workspaceState?.capabilities?.taskPreparation),scope:()=>currentUser??'',task:id=>workspaceState?.conversations.find(c=>c.id===id),modes:engine=>forkModes[engine]??[],request:workspaceApi,refresh:()=>loadWorkspace(),changed:()=>{refreshComposer();renderHeader();},selection:()=>taskSelectionEpoch,complete:(id,epoch)=>{send({v:1,type:"list_sessions"});if(epoch===taskSelectionEpoch)switchSession(id);},toast:message=>toast(message)});
 const takeoverControls=initTakeoverControls({context:()=>currentTask(),request:value=>workspaceApi(value),refresh:()=>loadWorkspace(),changed:()=>{refreshComposer();renderHeader();},complete:id=>{clearPreviews();announceCacheClear('cache');if(id===activeId)connect();},toast:message=>toast(message)});
-const takeoverBusy=()=>Boolean(activeId&&(clearingContextId===activeId||takeoverControls.busy(activeId)||forkControls.busy(activeId)));
+let repositoryChangingId=null,repositoryControls;
+const takeoverBusy=()=>Boolean(activeId&&(repositoryChangingId===activeId||clearingContextId===activeId||takeoverControls.busy(activeId)||forkControls.busy(activeId)));
 function canTakeover(){const task=currentTask();return takeoverAvailable&&opened&&task?.workspaceKind==='project'&&!task.archived&&['pi','codex'].includes(task.engine||'pi')&&!streaming&&!compacting&&!takeoverBusy()&&!pendingDelivery;}
 // Only pre-directory Hosts need the static select as a compatibility catalog.
 const legacyAgents=[...$('#task-engine').options].map(option=>({id:option.value,name:option.textContent.split(' · ')[0]}));
@@ -507,11 +602,18 @@ const engineDirectory = createEngineDirectory({
     engineAvailability = rows;
     if (metadata !== undefined) {
       installAgentDirectory(metadata);
-      const previouslyEnabled = mishuEnabled;
-      mishuEnabled = metadata?.mishuEnabled === true;
+      const previouslyEnabled = mishuEnabled, previousRoster = mishuRosterEnabled;
+      mishuEnabled = metadata?.mishuEnabled === true && [undefined,1].includes(metadata.mishuRosterVersion);
+      mishuRosterEnabled = mishuEnabled && metadata.mishuRosterVersion === 1;
       $('.mishu-menu-wrap').classList.toggle('hidden', !mishuEnabled);
-      if (mishuEnabled && !previouslyEnabled) void mishuControls?.refresh();
-      if (!mishuEnabled && previouslyEnabled) closeMishuPanels();
+      $('#mishu-menu-btn').setAttribute('aria-haspopup', mishuRosterEnabled ? 'dialog' : 'menu');
+      $('#mishu-menu-btn').setAttribute('aria-controls', mishuRosterEnabled ? 'mishu-roster' : 'mishu-submenu');
+      $('#mishu-menu-btn span').hidden = mishuRosterEnabled;
+      if (previouslyEnabled && (!mishuEnabled || previousRoster !== mishuRosterEnabled)) closeMishuPanels();
+      setMishuSecretary(mishuRosterEnabled ? metadata.mishuRoster ?? {
+        secretaryId:metadata.mishuSecretaryId, revision:0
+      } : undefined);
+      if (mishuEnabled && !mishuRosterEnabled && !previouslyEnabled) void mishuControls?.refresh();
       chatEngines = Array.isArray(metadata?.chatEngines) ? metadata.chatEngines.filter(id=>agentMetadata.has(id)) : ['pi'];
       contextResetEngines = Array.isArray(metadata?.contextResetEngines) ? metadata.contextResetEngines.filter(id=>agentMetadata.has(id)) : ['pi'];
       takeoverAvailable = metadata?.takeover === true;
@@ -558,6 +660,7 @@ let projectCreating = false;
 // Code forges (ADR-0022): Gitea Projects (the default) and GitHub repositories added through the picker.
 const FORGE_NAMES = { gitea: 'Gitea', github: 'GitHub' };
 const ADD_GITHUB = '__add_github__', ADD_GITEA = '__add_gitea__';
+let repositoryPicked=null;
 let repositoryPickerForge = 'github', draftProjectForge = 'gitea';
 let lastProjectValue = '';            // restores the dropdown after the pseudo-option opens the picker
 let githubAccountId='',githubAccountRows=[];
@@ -594,6 +697,18 @@ function toast(text, ms = 1800) {
   toast.timer = setTimeout(() => ui.toast.classList.add('hidden'), ms);
 }
 function send(frame) {
+  if(maintenanceError)return false;
+  if(frame.type==='abort'){
+    // Until admission is acknowledged the displayed epoch can still be the
+    // previous turn's. Follow-ups do not take over the Stop button.
+    const target=pendingPromptRequestId?{promptRequestId:pendingPromptRequestId}
+      :activeControlEpoch?{controlEpoch:activeControlEpoch}:{};
+    frame={...frame,requestId:frame.requestId??requestId('stop'),...target};
+  }
+  if(frame.type==='queue_action'&&frame.action==='promote'){
+    frame={...frame,insertionState:streaming?'active':'idle',...(activeControlEpoch?{controlEpoch:activeControlEpoch}:{})};
+  }
+  if(frame.type==='prompt'&&frame.mode==='steer'&&activeControlEpoch)frame={...frame,controlEpoch:activeControlEpoch};
   if(frame.type==='queue_action'&&activeRecoveryGeneration)frame={...frame,recoveryGeneration:activeRecoveryGeneration};
   if(opened&&activeBindingEpoch&&activeId&&frame.type!=='open')frame={...frame,conversationId:activeId,bindingEpoch:activeBindingEpoch};
   if(takeoverBusy() && !['list_sessions','get_state','get_queue'].includes(frame.type))return false;
@@ -624,7 +739,7 @@ function closeBrandMenu() {
 function toggleBrandMenu() {
   const open = ui.brandMenu?.classList.contains('hidden');
   if (!open) { closeBrandMenu(); return; }
-  if (mishuEnabled) void mishuControls.refresh();
+  if (mishuEnabled && !mishuRosterEnabled) void mishuControls.refresh();
   void completionSpeech?.refresh();
   void loadReleaseStatus();
   ui.brandMenu.classList.remove('hidden');
@@ -633,6 +748,7 @@ function toggleBrandMenu() {
 
 let releaseStatusRequest=0;
 function resetReleaseStatus() {
+  releaseAccess(false);
   clearDesktopReceipt();
   releaseStatusRequest++;
   const target = $('#release-status');
@@ -658,6 +774,12 @@ async function loadReleaseStatus({discoveryOnly=false}={}){
       const row=document.createElement('div');row.textContent=name+' '+(typeof version==='string'&&/^(0|[1-9]\d{0,6})(?:\.\d{2}|(?:\.(?:0|[1-9]\d{0,6})){2})$/.test(version)?'v'+version:'未标记')+' · '+commit(sha);return row;
     }));
     target.title=versions.map(([name,,sha])=>name+' '+commit(sha)).join('\n');
+    const page=document.querySelector('meta[name="coffee-build"]')?.content;
+    if(/^[a-f0-9]{64}$/.test(page)&&/^[a-f0-9]{64}$/.test(data.pageBuild)){
+      const row=document.createElement('div');
+      row.textContent='本页 '+page.slice(0,10)+(page===data.pageBuild?' · 当前入口':' · 新入口 '+data.pageBuild.slice(0,10));
+      target.append(row);
+    }
     appendPluginVersions(target,data.hostPlugins,data.desktopPlugin);
     appendDiskBackupStatus(target,data.diskBackup);
   }catch{
@@ -765,7 +887,14 @@ function renderAgentPane(kind) {
   const pane=ui.agentPanes[kind];pane.replaceChildren();
   const draft=agentDraft, catalog=draft?.catalog||models;
   if(kind==='engine'){
-    if(activeId){
+    if(isSecretary()){
+      for (const value of ['pi','codex']) {
+        const observation=engineAvailability.find(e=>e.id===value);
+        appendEngineChoice(pane,{value,meta:value===engine?'当前 Agent':engineAvailabilityLabel(observation),
+          selected:(draft?.engine||engine)===value,
+          disabled:!canSwitchBrain()||!observation?.available||!observation.modelCatalog});
+      }
+    }else if(activeId){
       for(const value of new Set([currentTask()?.engine||engine,'pi','codex'])){
         const current=value===currentTask()?.engine, observation=engineAvailability.find(e=>e.id===value);
         appendEngineChoice(pane,{value,meta:current?'当前 Agent':engineAvailabilityLabel(observation)||'自动交接',
@@ -808,18 +937,20 @@ function renderAgentPane(kind) {
 let agentDraft=null,agentSaveBusy=false,agentSaveFailure=null;
 function beginAgentDraft(){
   agentDraft={changes:new Set(),id:activeId,user:currentUser,epoch:taskSelectionEpoch,connection:connectionEpoch,engine:agentMenuState().agent,kind:taskSource(),catalog:models,model:models?.current,thinking:models?.thinkingLevel,context:activeId?models?.context?.preset:draftContextPreset,speed:activeId?models?.speed?.mode:draftSpeed,display:displayMode};
+  if (isSecretary()) Object.assign(agentDraft,{brainToken:mishuBrainToken,revision:mishuRevision});
 }
 function stageAgentSetting(key,value){
   if(!agentDraft||agentSaveBusy)return;
   if(key==='engine'&&agentDraft.engine===value)return;
-  if(activeId&&key==='engine'&&value!==(currentTask()?.engine||engine)&&[...agentDraft.changes].some(field=>field!=='engine')){toast('Agent 交接需单独确认，请先保存或取消其他设置');return;}
+  if(activeId&&key==='engine'&&value!==agentMenuState().agent&&[...agentDraft.changes].some(field=>field!=='engine')){toast('Agent 交接需单独确认，请先保存或取消其他设置');return;}
   agentDraft.changes.add(key);
   agentDraft[key]=value;
   if(key==='kind'&&value==='chat'&&!chatEngines.includes(agentDraft.engine))stageAgentSetting('engine',chatEngines[0]??'pi');
   if(key==='engine'){
     agentDraft.catalog=null;agentDraft.model=null;agentDraft.thinking=null;agentDraft.speed='standard';
-    if(activeId&&value===currentTask()?.engine){agentDraft.catalog=models;agentDraft.model=models?.current;agentDraft.thinking=models?.thinkingLevel;agentDraft.speed=models?.speed?.mode;}
-    if(!activeId&&engineAvailability.find(e=>e.id===value)?.modelCatalog){
+    agentDraft.catalogRequest=null;
+    if(activeId&&value===agentMenuState().agent){agentDraft.catalog=models;agentDraft.model=models?.current;agentDraft.thinking=models?.thinkingLevel;agentDraft.speed=models?.speed?.mode;}
+    else if((!activeId||isSecretary())&&engineAvailability.find(e=>e.id===value)?.modelCatalog){
       const draft=agentDraft,request=requestId('menu-catalog');draft.catalogRequest=request;
       send({v:1,type:'get_model_catalog',engine:value,requestId:request});
       setTimeout(()=>{if(agentDraft===draft&&draft.catalogRequest===request){draft.catalogRequest=null;toast('模型列表暂不可用，可确认 Agent 后重新加载');renderAgentSettings();}},10000);
@@ -841,14 +972,34 @@ function renderAgentDraft(){
   const info=d.catalog?.models.find(m=>m.provider===d.model?.provider&&m.id===d.model?.id);
   const values={engine:engineName(d.engine),kind:d.kind==='chat'?'Chat':FORGE_NAMES[d.kind],model:d.model?.id||(d.catalogRequest?'加载中…':'—'),source:sourceLabel(info?.source),thinking:thinkingLabel(d.thinking||'—'),context:d.context==='maximum'?'500K':'272k',speed:d.speed==='fast'?'1.5x':'1x',display:d.display==='detailed'?'详细':'精简'};
   for(const [key,value] of Object.entries(values))ui.agentValues[key].textContent=value;
-  const changingEngine=activeId&&d.engine!==(currentTask()?.engine||engine);
+  const changingEngine=activeId&&d.engine!==agentMenuState().agent;
   for(const key of ['source','model','thinking'])ui.agentRows[key].disabled=agentSaveBusy||changingEngine||!d.catalog||(!activeId?false:modelControlsLocked());
   ui.agentRows.thinking.classList.toggle('hidden',sessionHasNoThinkingControls()||!(info?.thinkingLevels||d.catalog?.thinkingLevels||[]).length);
   renderModelControls(d.engine);
   if(!activeId){ui.agentRows.context.disabled=agentSaveBusy||!d.catalog?.context;ui.agentRows.speed.disabled=agentSaveBusy||!d.catalog;}
   if(!activeId&&d.catalog){ui.agentNote.classList.add('hidden');}
   if(changingEngine){ui.agentRows.display.disabled=true;ui.agentRows.speed.disabled=true;ui.agentRows.context.disabled=true;ui.agentNote.textContent='确认后进行 Agent 交接，完成后可调整新 Agent 的模型。';ui.agentNote.classList.remove('hidden');}
-  $('#agent-confirm').disabled=agentSaveBusy||Boolean(d.catalogRequest);
+  if(changingEngine&&isSecretary()){
+    ui.agentRows.model.disabled=agentSaveBusy||!canSwitchBrain()||!d.catalog?.models.length;
+    ui.agentNote.textContent=d.catalogRequest?'正在读取可用模型…':info?'仅切换 MISHU 的 Agent 和模型，保留关注名单。':'暂无可用模型，请重新选择 Agent。';
+  }
+  $('#agent-confirm').disabled=agentSaveBusy||Boolean(d.catalogRequest)||Boolean(changingEngine&&isSecretary()&&(!info||!canSwitchBrain()));
+}
+async function switchMishuBrain(d) {
+  if (!canSwitchBrain() || d.brainToken!==mishuBrainToken || !d.model) throw Error('当前秘书设置已改变，请重新选择。');
+  const operationId=requestId('brain');
+  const submission={action:'switchBrain',operationId,secretaryId:d.id,expectedRevision:d.revision,brainToken:d.brainToken,
+    engine:d.engine,provider:d.model.provider,model:d.model.id};
+  let result;
+  try {result=await mishuRequest(submission,AbortSignal.timeout(30000));}
+  catch(error) {
+    if(error.status>=400 && error.status<500)throw error;
+    result=await mishuRequest({action:'openRoster',operationId},AbortSignal.timeout(15000));
+    if(result.committedRevision!==d.revision+1)throw Error('无法确认切换结果，请重新打开 MISHU 核对。');
+  }
+  if(d.user!==currentUser||d.id!==activeId||d.epoch!==taskSelectionEpoch)return;
+  setMishuSecretary(result);
+  if (d.connection===connectionEpoch) connect();
 }
 async function confirmAgentSettings(){
   const d=agentDraft;if(!d||agentSaveBusy)return;
@@ -864,7 +1015,11 @@ async function confirmAgentSettings(){
     if(edited('speed')&&d.speed==='fast'&&oldSpeed!=='fast'&&!await askModal({title:'启用 1.5x 高速模式',text:'高速模式收费为普通模式的 2 倍（付费额度）；订阅内含额度按 2.5 倍消耗。实际速度取决于服务可用性。',okLabel:'确认启用'}))return;
     if(!valid())return;
     closeAgentMenu();renderAgentSettings();
-    if(activeId&&d.engine!==(currentTask()?.engine||engine)){if(!canTakeover())throw Error('当前任务无法进行 Agent 交接');takeoverControls.open(d.engine);return;}
+    if(activeId&&d.engine!==agentMenuState().agent){
+      if(isSecretary()){await switchMishuBrain(d);return;}
+      if(!canTakeover()||d.brainToken)throw Error('当前任务无法进行 Agent 交接');
+      takeoverControls.open(d.engine);return;
+    }
     if(!activeId){
       if(d.kind!==taskSource())chooseTaskSource(d.kind);
       if(d.engine!==$('#task-engine').value){$('#task-engine').value=d.engine;$('#task-engine').dispatchEvent(new Event('change'));}
@@ -958,7 +1113,7 @@ function renderModelControls(id){
 }
 function agentMenuState() {
   const task = currentTask();
-  const agent = task ? (task.engine || 'pi') : activeId ? engine : $('#task-engine').value;
+  const agent = isSecretary() ? engine : task ? (task.engine || 'pi') : activeId ? engine : $('#task-engine').value;
   const kind = task ? (task.workspaceKind === 'chat' ? 'chat' : 'project') : $('#task-kind').value;
   const choiceLocked = Boolean(task) || !!pendingOpenId;
   const modelLocked = modelControlsLocked() || !models;
@@ -987,7 +1142,7 @@ function renderAgentSettings() {
   ui.agentValues.engine.textContent = engineName(agent);
   ui.agentValues.kind.textContent = kind === 'chat' ? 'Chat' : FORGE_NAMES[taskSource()];
   // A legacy task (open without a workspace record) keeps its Agent; only its directory type is chosen.
-  ui.agentRows.engine.disabled = activeId ? !canTakeover() : choiceLocked;
+  ui.agentRows.engine.disabled = isSecretary() ? !canSwitchBrain() : activeId ? !canTakeover() : choiceLocked;
   ui.agentRows.kind.disabled = choiceLocked;
   const current = selectedModelInfo();
   const display=visibleModels();
@@ -1006,6 +1161,7 @@ function renderAgentSettings() {
   ui.agentRows.speed.disabled=modelLocked||streaming||compacting||Boolean(contextPending)||Boolean(activeId&&!models?.speed);
   ui.agentValues.speed.textContent=(activeId?display?.speed?.mode:draftSpeed)==='fast'?'1.5x':'1x';
   const note = sessionHasNoModelControls() ? '当前会话不支持在网页调整模型。'
+    : isSecretary() ? '选择为 MISHU 答复的 Agent 和模型。'
     : !models && !opened && !choiceLocked ? (agent === 'claude' ? 'Claude Code 使用 CLI 自己的模型设置。' : '模型在任务创建后可选。')
     : task && !pendingOpenId ? (task.workspaceKind==='project'&&['pi','codex'].includes(task.engine||'pi')?'来源固定；Pi／Codex 可通过交接切换。':'此任务的 Agent 和来源固定。') : '';
   ui.agentNote.textContent = note;
@@ -1014,7 +1170,7 @@ function renderAgentSettings() {
   else delete ui.agentBtn.dataset.state;
   renderAgentTrigger();
   ui.agentValues.display.textContent=displayMode==='detailed'?'详细':'精简';
-  ui.agentRows.display.disabled=displaySaving||!currentUser||Boolean(agentDraft&&activeId&&agentDraft.engine!==(currentTask()?.engine||engine));
+  ui.agentRows.display.disabled=displaySaving||!currentUser||Boolean(agentDraft&&activeId&&agentDraft.engine!==agent);
   renderAgentDraft();
   for (const pane of ['source', 'model', 'thinking', 'context', 'speed', 'display']) renderAgentPane(pane);
 }
@@ -1068,6 +1224,7 @@ function askModal({ title, text, input, okLabel = '确定', danger = false }) {
 // ---------- thread rendering ----------
 let recentContent;
 function resetThread({preserveQueue=false}={}) {
+  retainedStream=null;
   recentContent?.close();recentContent=undefined;
   lastUserText='';
   viewScheduler.setView(currentRenderView());
@@ -1295,7 +1452,7 @@ function renderHistory(frame) {
   const pageCurrent=()=>activeId===pageId&&currentUser===pageUser&&taskSelectionEpoch===pageSelection&&displayMode===pageMode;
   if(frame.recentPage){
     recentContent=createRecentContent({id:pageId,isCurrent:pageCurrent});
-    historyBatch.append(recentHistoryPanel({id:pageId,cursor:frame.recentPage.olderCursor,mode:pageMode,isCurrent:pageCurrent,renderEntry:renderOlderEntry,releaseEntry:recentContent.finish}));
+    historyBatch.append(recentHistoryPanel({id:pageId,cursor:frame.recentPage.olderCursor,mode:pageMode,isCurrent:pageCurrent,renderEntry:renderOlderEntry,releaseEntry:recentContent.finish,signal:recentContent.signal,userScope:pageUser}));
   }
   lastUserText='';
   for(let index=source.length-1;index>=0;index--)if(source[index].kind==='user'){lastUserText=source[index].contentToken?'':splitUploadedFilesText(source[index].text||'').text;break;}
@@ -1397,6 +1554,7 @@ function maybeReadCompletion(){
 }
 function syncCompletionReads(){void completionReads.sync(sessions,reads=>workspaceApi({action:'completion_read',reads})).catch(()=>{});}
 function sessionTitle(session) {
+  if (mishuSecretaryId && session?.id === mishuSecretaryId) return 'MISHU';
   const raw = (session && (session.name || session.preview)) || '';
   // The preview is the first prompt as sent; drop the attachment listing we append.
   const cut = raw.indexOf('[已上传到工作目录的文件]');
@@ -1457,7 +1615,9 @@ function renderSessionListContent() {
   }
 
   if(!showArchived){
-    const pins=workspaceState?.sidebar?.pinned||[],byId=new Map(known.map(session=>[session.id,session]));
+    const manualPins=workspaceState?.sidebar?.pinned||[];
+    const pins=mishuSecretaryId ? [mishuSecretaryId,...manualPins.filter(id=>id!==mishuSecretaryId)] : manualPins;
+    const byId=new Map(known.map(session=>[session.id,session]));
     const pinned=pins.map(id=>byId.get(id)).filter(Boolean);
     if(pinned.length){
       const section=el('li','pinned-conversations');section.dataset.sidebarPinned='';
@@ -1577,6 +1737,8 @@ function sessionRow(session) {
   const terminal = isTerminalSession(session);
   const item = el('li', 'session-item' + (session.id === activeId ? ' active' : '') + (attention ? ' ' + attention : '') + (terminal ? ' terminal' : ''));
   item.dataset.sessionId=session.id;
+  if (session.id === mishuSecretaryId) item.append(mishuSecretaryIcon());
+  else if (mishuSelectedIds.has(session.id)) item.append(mishuEyeIcon(mishuWatchedIds.has(session.id)));
   const failed=!attention&&['interrupted','failed'].includes(session.runStatus);
   if(failed)item.classList.add('failed');
   if(workspaceState){
@@ -1656,7 +1818,8 @@ function openSessionMenu(session, anchor) {
   if(fork.disabled)fork.title='需已就绪且空闲的任务，以及此 Agent 支持的 Fork 模式';
   fork.addEventListener('click',()=>{closeMenu();forkControls.open(session);});
   const pin=el('button','popitem',workspaceState?.sidebar?.pinned?.includes(session.id)?'取消置顶':'置顶');pin.type='button';pin.dataset.pinConversation=session.id;
-  pin.disabled=!workspaceState||archived||sidebarSaving;
+  if(session.id===mishuSecretaryId)pin.textContent='MISHU 已置顶';
+  pin.disabled=!workspaceState||archived||sidebarSaving||session.id===mishuSecretaryId;
   pin.addEventListener('click',()=>{const pinned=!workspaceState?.sidebar?.pinned?.includes(session.id);closeMenu();void saveSidebar({action:'sidebar_pin',id:session.id,pinned});});
   menuNode.append(pin,rename, fork, del);
   if(completionSpeech)menuNode.append(completionSpeech.taskAction({id:session.id,engine:taskEngine,archived}));
@@ -1678,6 +1841,11 @@ function openSessionMenu(session, anchor) {
 }
 ui.brandBtn?.addEventListener('click', toggleBrandMenu);
 $('#mishu-menu-btn').addEventListener('click',()=>{
+  if(mishuRosterEnabled){
+    closeBrandMenu();
+    void mishuRoster.open();
+    return;
+  }
   const menu=$('#mishu-submenu'),button=$('#mishu-menu-btn'),open=menu.classList.contains('hidden');
   menu.classList.toggle('hidden',!open);button.setAttribute('aria-expanded',String(open));
   if(open){
@@ -1759,15 +1927,15 @@ async function deleteSession(session) {
 
 function renderHeader() {
   const session = sessions.find((s) => s.id === activeId);
-  const title = activeId ? sessionTitle(session) : '新对话';
-  headerTitle.render(activeId,title);
+  const title = activeId ? sessionTitle(session || {id:activeId}) : '新对话';
+  ui.title.textContent=title;
   ui.title.disabled = takeoverBusy() || !activeId;
   ui.prompt.placeholder=activeId?'让 Agent 继续修改、解释或验证…':'描述一个任务，或者问一个问题…';
   ui.sessionMeta.textContent = activeId ? activeId.slice(0, 8) : '';
 
   const pending = attentionCount();
   document.title = (finishedWhileHidden ? '✅ ' : '') + (pending ? '(' + pending + ') ' : '') + (activeId && title !== '新对话' ? title + ' · ' : '') + 'PI Coffee';
-  const activity=takeoverBusy() ? (forkControls.busy(activeId)?'正在准备 Fork…':'正在交接 Agent…')
+  const activity=activeId&&repositoryChangingId===activeId?'正在准备仓库…':takeoverBusy() ? (forkControls.busy(activeId)?'正在准备 Fork…':'正在交接 Agent…')
     : streaming ? engineName()+' 正在工作…' : '';
   if(ui.topbarState.textContent!==activity){
     ui.topbarState.replaceChildren();
@@ -1939,6 +2107,7 @@ function setStreaming(active) {
   renderSessionList();
 }
 function refreshComposer() {
+  sshmePanel?.renderSession({activeId,user:currentUser});
   goalControls.availability(opened&&connected&&engine==='codex'&&!compacting&&!takeoverBusy());
   mishuControls?.updateAvailability();
   const clearChat=currentTask();
@@ -1955,7 +2124,7 @@ function refreshComposer() {
   const pendingNewTaskFiles = !opened && filesAwaitingTransfer.length > 0;
   const activeUploadsBusy = uploads.some((u) => u.state === 'uploading' || u.state === 'finishing') || (opened && filesAwaitingTransfer.length > 0);
   const hasText = ui.prompt.value.trim().length > 0 || draftFiles.length>0 || attachments.length > 0 || completedUploads().length > 0 || pendingNewTaskFiles;
-  ui.send.disabled = !isRestart(ui.prompt.value) && (agentSaveBusy || Boolean(mishuChangingId&&mishuChangingId===activeId) || Boolean(activeId && !historyReady) || takeoverBusy() || compacting || !connected || !hasText || imagesDecoding() || activeUploadsBusy || !!modelPending || !!thinkingPending || !!thinkingToApply || !!contextPending || !!speedPending || !!speedToApply || (streaming && !supports("followUp")));
+  ui.send.disabled = Boolean(maintenanceError) || uploads.some(u=>u.uncertain) || !isRestart(ui.prompt.value) && (agentSaveBusy || Boolean(mishuChangingId&&mishuChangingId===activeId) || Boolean(activeId && !historyReady) || takeoverBusy() || compacting || !connected || !hasText || imagesDecoding() || activeUploadsBusy || !!modelPending || !!thinkingPending || !!thinkingToApply || !!contextPending || !!speedPending || !!speedToApply || (streaming && !supports("followUp")));
   ui.model.disabled = ui.modelSource.disabled = compacting || modelControlsLocked();
   ui.thinking.disabled = ui.model.disabled || sessionHasNoThinkingControls();
   renderProjectContext();
@@ -1966,12 +2135,17 @@ function refreshComposer() {
   if(activeId && !historyReady)ui.hint.textContent='正在同步对话…';
   else if(activeId && opened && !models && modelPreview)ui.hint.textContent='模型同步中（可继续输入）';
   if(clearingContextId===activeId&&activeId)ui.hint.textContent='正在清空上下文…';
+  else if(activeId&&repositoryChangingId===activeId)ui.hint.textContent='正在准备仓库，已保留当前草稿。';
   else if(takeoverBusy())ui.hint.textContent=(forkControls.busy(activeId)?'正在准备 Fork…':'正在交接 Agent…')+' 当前对话操作已锁定，草稿已保留。';
   else if(compacting)ui.hint.textContent=['pi','codex'].includes(engine) ? '正在交接压缩…' : '正在压缩上下文…';
   ui.hint.classList.toggle('hidden', !streaming && !compacting && !switching && !(activeId && !historyReady) && !(activeId && opened && !models && modelPreview));
   ui.spCompact.disabled=takeoverBusy()||!opened || streaming || compacting || !supports('compact');
+  if(maintenanceError){
+    ui.hint.textContent='可以继续编辑，恢复后请手动发送。';
+    ui.hint.classList.remove('hidden');
+  }
   if (connected) {
-    ui.status.textContent = streaming ? engineName()+' 正在工作…' : '已连接';
+    ui.status.textContent = activeId&&!historyReady?'正在核对原对话…':streaming ? engineName()+' 正在工作…' : '已连接';
     ui.dot.className = 'dot ready';
   }
 }
@@ -1979,7 +2153,12 @@ function refreshComposer() {
 
 // Reconnect checks the Web session before opening a socket. An expired login
 // keeps this document open so the user can choose when to sign in again.
-async function whoAmI(epoch, signal) {
+function authenticatedScope(info) {
+  const user=typeof info.user==='string' ? info.user : info.user?.id ? 'gitea-'+info.user.id : null;
+  if(info.auth && !user)throw Error('Missing authenticated account');
+  return user;
+}
+async function whoAmI(epoch, signal, live=false) {
   try {
     const response = await fetch('/auth/me', { cache: 'no-store', signal });
     if(epoch!==connectionEpoch)return false;
@@ -1996,22 +2175,31 @@ async function whoAmI(epoch, signal) {
       await clearPreviews();
       return false;
     }
-    if (response.status === 503) {
-      clearConnectionDeadline();
-      setConnection('登录验证暂时不可用，正在重试…', 'error');
-      scheduleReconnect();
-      return false;
-    }
-    if (!response.ok) return !signInHref;
+    if (!response.ok) throw Error('Identity unavailable');
     const info = await response.json();
     if(epoch!==connectionEpoch)return false;
+    const verified=authenticatedScope(info);
+    maintenanceSupported=response.headers?.get?.('X-PI-Coffee-Maintenance')==='1';
+    if(live){
+      if(verified===currentUser)return true;
+      revokeCachedIdentity();connect();return false;
+    }
     signInHref=null;
     const previousUser=currentUser,previousId=activeId;
     backupControls.close();
-    currentUser = typeof info.user==='string' ? info.user : info.user?.id ? 'gitea-'+info.user.id : null;
-    if(previousUser!==currentUser){headerTitle.reset();workbench.reset();resetReleaseStatus();if(currentUser)void loadReleaseStatus({discoveryOnly:true});}
+    storageControls.close();
+    if(previousUser!==verified)serviceHealth.close();
+    currentUser = verified;
+    if(previousUser!==currentUser){
+      sshmePanel?.reset();
+      if(!ui.pluginsModal.classList.contains('hidden'))closePlugins();
+      clearRecovery();detachedAnswers.clear();maintenanceProgress.clear();
+      subagentBar.reset();workbench.reset();resetReleaseStatus();
+      if(currentUser)void loadReleaseStatus({discoveryOnly:true});
+    }
     if(previousUser!==currentUser && workspaceDetailOpen)closeWorkspaceDetail();
-    if(previousUser!==currentUser){goalControls.reset();completionSpeech?.scopeChanged();displayMode="compact";conversationRepository.setDisplayMode(displayMode);displaySaving=false;models=null;modelPreview=null;capabilities=null;sidebarOrder.clear();if(previousUser!==null){clearPreviews();clearAttachmentDrafts();ui.prompt.value='';workspaceRequestSeq++;workspaceState=null;sessions=[];closeMenu();sidebarDragId=null;ui.sessionList.replaceChildren();renderSessionList();}else recentConversations.clear();clearExtensionUi();uiDrafts.clear();promptOutbox.clear();clearPromptReceiptStatus();resetThread();}
+    if(previousUser!==currentUser){closeGitHubPicker();githubAccountManager.close();}
+    if(previousUser!==currentUser){repositoryControls?.resetOwner();repositoryChangingId=null;if(repositoryPicked)closeGitHubPicker();goalControls.reset();completionSpeech?.scopeChanged();displayMode="compact";conversationRepository.setDisplayMode(displayMode);displaySaving=false;models=null;modelPreview=null;capabilities=null;sidebarOrder.clear();if(previousUser!==null){clearPreviews();clearAttachmentDrafts();ui.prompt.value='';workspaceRequestSeq++;workspaceState=null;sessions=[];closeMenu();sidebarDragId=null;ui.sessionList.replaceChildren();renderSessionList();}else recentConversations.clear();clearExtensionUi();uiDrafts.clear();promptOutbox.clear();clearPromptReceiptStatus();resetThread();}
     if(previousUser!==currentUser)restoreFirstPrompts();
     engineDirectory.setScope(currentUser ?? 'local');
     completionReads.setScope(currentUser);conversationRepository.setScope(currentUser);conversationModels.setScope(currentUser);
@@ -2039,11 +2227,17 @@ async function whoAmI(epoch, signal) {
     }
     return true;
   } catch {
-    return !signInHref; // A confirmed expiry still requires authorization before a socket.
+    if(epoch!==connectionEpoch)return false;
+    if(live)disconnectExecution();else clearConnectionDeadline();
+    setConnection('登录验证暂时不可用，正在重试…', 'error');
+    scheduleReconnect();
+    return false;
   }
 }
 function revokeCachedIdentity({discardDrafts=false}={}){
-  headerTitle.reset();workbench.reset();
+  clearTimeout(maintenanceTimer);clearTimeout(openHistoryTimer);pendingHistoryRead=null;maintenanceError=null;maintenanceProgress.clear();clearRecovery();detachedAnswers.clear();
+  repositoryControls?.resetOwner();repositoryChangingId=null;
+  subagentBar.reset();workbench.reset();
   if(discardDrafts){textDrafts.clear();try{sessionStorage.removeItem(firstPromptStorage);}catch{ /* Optional storage. */ }}
   else flushTextDraft();
   textDrafts.setScope(null);
@@ -2058,6 +2252,8 @@ function revokeCachedIdentity({discardDrafts=false}={}){
   if(socket){socket.onopen=socket.onmessage=socket.onclose=socket.onerror=null;socket.close();socket=null;}
   loginCoffee.reset();sidebarOrder.clear();completionReads.setScope(null);conversationRepository.setScope(null);conversationDisplay.dispose();navigation.reset();syncedView.clear();syncStatus.select(null);clearAttachmentDrafts();ui.prompt.value='';
   backupControls.close();
+  storageControls.close();serviceHealth.close();
+  sshmePanel?.reset();
   opened=false;historyReady=false;connected=false;activeBindingEpoch=null;currentUser=null;completionSpeech?.scopeChanged();activeId=null;workspaceState=null;sessions=[];workspaceRequestSeq++;
   if (!ui.modal.classList.contains('hidden')) ui.modalCancel.click();
   ui.userBtn.classList.add('hidden');ui.userBtn.disabled=true;ui.userName.textContent='';
@@ -2066,9 +2262,6 @@ function revokeCachedIdentity({discardDrafts=false}={}){
   skillPanel.close();setWorkspaceOpen(false);closeDiffDialog();closeTaskDetails();closeAgentMenu();
   closeProjectCreateMenu();closeGitHubPicker();closePlugins();closeNativeCommandResult?.();
   githubAccountManager.close();
-  githubAccountId='';githubAccountRows=[];githubRepos=null;
-  $('#github-account-select').replaceChildren();
-  $('#github-search').value='';$('#github-list').replaceChildren();
   ui.projectSelect.replaceChildren(new Option('选择仓库',''));
   ui.startBranch.value='';ui.startBranch.placeholder='默认项目分支';$('#remote-branches').replaceChildren();
   sidebarDragId=null;closeMenu();ui.search.value='';renderSearchResults();setSearchOpen(false);
@@ -2091,9 +2284,13 @@ ui.userBtn.addEventListener('click', async () => {
   localStorage.removeItem(ACTIVE_KEY);
   revokeCachedIdentity({discardDrafts:true});
   await clearPreviews();
-  await fetch('/auth/logout', { method: 'POST' }).catch(() => undefined);
+  const result = await fetch('/auth/logout', { method: 'POST' }).catch(() => undefined);
   // Other tabs revoke their sockets after logout has reached the server.
   announceCacheClear();
+  if (!result?.ok) {
+    toast('未能确认退出。此页已清空，文件和远程协助权限可能仍有效，请检查连接后刷新重试。',15000);
+    return;
+  }
   location.href = identityLogin ? '/auth/login' : '/login';
 });
 
@@ -2165,11 +2362,12 @@ function renderProjectContext() {
   const projectLink=$('#task-project');
   const showProject=lockedToConversation && projectWorkspace && Boolean(projectLabel);
   projectLink.classList.toggle('hidden',!showProject);
+  repositoryControls?.sync();
   projectLink.textContent=projectLabel || '';projectLink.title=activeProject?.webUrl ? `在 ${forgeName(activeProject)} 打开 ${projectLabel}` : (projectLabel || '');
   if(activeProject?.webUrl)projectLink.href=activeProject.webUrl;else projectLink.removeAttribute('href');
   const taskBranch=lockedToConversation && projectWorkspace ? (workspaceSync?.branch || conversation.branch || '') : '';
   $('#task-branch-field').classList.toggle('hidden',!taskBranch);
-  $('#task-branch').textContent=taskBranch;$('#task-branch').title=taskBranch ? `任务分支 ${taskBranch}` : '';
+  $('#task-branch').textContent=taskBranch;$('#task-branch').title=taskBranch ? `任务分支 ${taskBranch} · 基线 ${repositoryBase(conversation)}` : '';
   $('.context-sep').classList.toggle('hidden',!projectWorkspace || (lockedToConversation && !(showProject && taskBranch)));
   renderStripActions(conversation);
   const detailsEmpty=$('#task-details-empty');detailsEmpty.classList.toggle('hidden',lockedToConversation);
@@ -2250,24 +2448,100 @@ function armHeartbeat(ws) {
   if(document.visibilityState==='visible')heartbeat.start();
 }
 function resumeLiveSubscription() {
+  if(!ui.thread.isConnected)return;
   if(document.visibilityState!=='visible')return;
   // Focus/pageshow/resume can arrive together while /auth/me is still pending.
   // Keep one recovery attempt; navigation can still replace it via connect().
   if(connectionExpiresAt && Date.now()>=connectionExpiresAt){expireConnectionAttempt(connectionEpoch);connect();return;}
   if(connectionAuthEpoch===connectionEpoch)return;
+  if(maintenanceError){void refreshMaintenance();return;}
   if(socket?.readyState===WebSocket.CONNECTING)return;
   if (!socket || socket.readyState !== WebSocket.OPEN || !connected) { connect(); return; }
   heartbeat?.start();heartbeat?.probe();
   const now=Date.now();
   if(resumeMetadataEpoch===connectionEpoch && now-resumeMetadataAt<1000)return;
   resumeMetadataEpoch=connectionEpoch;resumeMetadataAt=now;
-  send({ v: 1, type: 'list_sessions' });
-  if (activeId && !takeoverBusy()) void conversationRepository.sync(activeId, { priority: 0 }).catch(() => {});
+  // A healthy WS still has its original cookie. Recheck the tab's current
+  // HTTP account before combining any new metadata with the retained view.
+  const epoch=connectionEpoch;
+  connectionAuthEpoch=epoch;
+  void whoAmI(epoch,AbortSignal.timeout(10000),true).then(ok=>{
+    if(!ok || epoch!==connectionEpoch || !connected)return;
+    if(maintenanceSupported)void refreshMaintenance();
+    send({ v: 1, type: 'list_sessions' });
+    if (activeId && !takeoverBusy()) void conversationRepository.sync(activeId, { priority: 0 }).catch(() => {});
+  }).finally(()=>{if(connectionAuthEpoch===epoch)connectionAuthEpoch=null;});
+}
+// This status belongs to the resident Web entry. Keep the existing document,
+// transcript and original Files. A maintenance decision is never a prompt ACK.
+function pauseForMaintenance(error){
+  const entering=!maintenanceError;
+  maintenanceError=error;
+  if(filesAwaitingTransfer.length){
+    draftFiles.push(...filesAwaitingTransfer);filesAwaitingTransfer=[];
+  }
+  if(entering){
+    restoreQueuedPrompt();
+    flushTextDraft();
+    disconnectExecution();
+    renderAttachments();
+  }else clearConnectionDeadline();
+  const message=error==='host_unavailable'
+    ? 'Web 已连接，Host 暂未就绪。已保留当前对话和草稿，恢复后将核对原会话。'
+    : error==='host_maintenance'
+    ? 'Host 维护中，已暂停发送。可继续阅读和编辑草稿，未加载的历史暂不可用。'
+    : 'Host 状态等待核实，已暂停发送。可继续阅读和编辑草稿。';
+  setConnection(message,'error');
+  syncStatus.update({conversationId:activeId,state:'offline',message});
+  clearTimeout(maintenanceTimer);
+  maintenanceTimer=setTimeout(refreshMaintenance,2000);
+}
+async function readMaintenance(epoch){
+  if(!maintenanceSupported&&!maintenanceError)return true;
+  const serial=++maintenanceRead;
+  let status;
+  try{
+    const response=await fetch('/api/maintenance',{cache:'no-store',headers:!connected?{'x-coffee-resume':'1'}:{},signal:AbortSignal.timeout(4000)});
+    if(epoch!==connectionEpoch||serial!==maintenanceRead)return false;
+    if(response.status===401){revokeCachedIdentity();connect();return false;}
+    if(!response.ok)throw Error('Maintenance status unavailable');
+    status=await response.json();
+    if(typeof status?.blocked!=='boolean')throw Error('Invalid maintenance status');
+    if(epoch===connectionEpoch&&serial===maintenanceRead&&status.userScope===currentUser)
+      releaseAccess(response.headers?.get?.('X-PI-Coffee-Operator')==='1');
+  }catch{
+    status={blocked:true,error:'maintenance_unknown'};
+  }
+  if(epoch!==connectionEpoch||serial!==maintenanceRead)return false;
+  if('userScope' in status && status.userScope!==currentUser){
+    revokeCachedIdentity();connect();return false;
+  }
+  if(!maintenanceProgress.update(status)){
+    clearTimeout(maintenanceTimer);
+    maintenanceTimer=setTimeout(refreshMaintenance,2000);
+    return false;
+  }
+  if(status.blocked){
+    pauseForMaintenance(['host_maintenance','host_unavailable'].includes(status.error)?status.error:'maintenance_unknown');
+    return false;
+  }
+  maintenanceError=null;
+  return true;
+}
+async function refreshMaintenance(){
+  const epoch=connectionEpoch;
+  clearTimeout(maintenanceTimer);
+  if(maintenanceError && !await whoAmI(epoch,AbortSignal.timeout(5000),true))return;
+  if(epoch!==connectionEpoch || !await readMaintenance(epoch) || epoch!==connectionEpoch)return;
+  if(!connected){connect();return;}
+  maintenanceTimer=setTimeout(refreshMaintenance,5000);
 }
 function disconnectExecution() {
+  rememberDetachedExecution();
+  clearTimeout(maintenanceTimer);
   clearDesktopReceipt();
-  headerTitle.reset();
-  clearTimeout(openHistoryTimer);admittedPrompt=null;
+  subagentBar.reset();
+  clearTimeout(openHistoryTimer);pendingHistoryRead=null;admittedPrompt=null;
   goalControls.connection(false);
   clearConnectionDeadline();
   abandonPendingSettings();clearHeartbeat();clearModelsSyncTimer();clearTimeout(reconnectTimer);abandonRenames();unconfirmedUiAnswers();abandonPromptDelivery();
@@ -2283,7 +2557,9 @@ function connect() {
   connectionExpiresAt=Date.now()+10000;
   connectionDeadline=setTimeout(()=>expireConnectionAttempt(epoch),10000);
   setConnection('连接中…');
-  whoAmI(epoch,connectionAbort.signal).then((ok) => { if (ok && epoch===connectionEpoch) connectSocket(); }).finally(()=>{
+  whoAmI(epoch,connectionAbort.signal).then(async ok=>{
+    if(ok && epoch===connectionEpoch && await readMaintenance(epoch) && epoch===connectionEpoch)connectSocket();
+  }).finally(()=>{
     if(connectionAuthEpoch===epoch)connectionAuthEpoch=null;
   });
 }
@@ -2301,7 +2577,8 @@ function connectSocket() {
     if (socket !== ws) return;
     clearConnectionDeadline();
     armHeartbeat(ws);
-    setConnection('已连接', 'ready');
+    if(maintenanceSupported)maintenanceTimer=setTimeout(refreshMaintenance,5000);
+    setConnection(activeId?'正在核对原对话…':'已连接', 'ready');
     void loadRuntimeStatus();
     // Host handles frames sequentially: open the selected task before the full sidebar scan.
     if (activeId) openSession(activeId).catch(e=>toast(e.message));
@@ -2321,7 +2598,9 @@ function connectSocket() {
 }
 function socketDisconnected(ws,event) {
     if (socket !== ws) return;
-    headerTitle.reset();goalControls.connection(false);
+    clearTimeout(maintenanceTimer);
+    rememberDetachedExecution();
+    subagentBar.reset();goalControls.connection(false);
     clearConnectionDeadline();
     clearHeartbeat();clearModelsSyncTimer();
     abandonRenames();unconfirmedUiAnswers();
@@ -2333,13 +2612,14 @@ function socketDisconnected(ws,event) {
     opened = false;
     workspaceSync={...workspaceSync,state:'unknown',error:'VM 连接断开；显示上次已知值'};renderSyncState();renderProjectContext();
     syncStatus.update({conversationId:activeId,state:'offline',message:'连接中断，仍可阅读本地内容'});
-    setConnection('连接断开，重连中…（Host 上的任务不会被打断）', 'error');
+    setConnection('连接断开，重连中…（恢复后核对原任务状态）', 'error');
     scheduleReconnect();
 }
 
 function restoreQueuedPrompt() {
   if (queuedPrompt === null) return;
-  ui.prompt.value = [queuedPrompt.text,ui.prompt.value!==queuedPrompt.text?ui.prompt.value:''].filter(Boolean).join('\n\n');
+  const draft=queuedDraft();
+  ui.prompt.value = [draft,ui.prompt.value!==draft?ui.prompt.value:''].filter(Boolean).join('\n\n');
   attachments = [...new Set([...(queuedPrompt.images || []),...attachments])];
   queuedPrompt = null;
   renderAttachments();
@@ -2380,7 +2660,7 @@ async function openSession(id) {
       // HTTP preparation belongs to this selection and may outlive its socket.
       isCurrent=()=>selectedPreparation()===preparation;
       Object.assign(creationRequest,{owner:currentUser,engine:selectedEngine,settings});
-      if(queuedPrompt?.text){textDrafts.set(preparation.id,queuedPrompt.text);textDrafts.flush();}
+      if(queuedPrompt?.text){textDrafts.set(preparation.id,queuedDraft());textDrafts.flush();}
     }
     saveCreation();pendingOpenId='creating';refreshComposer();$('#create-task').disabled=true;$('#create-task').textContent='创建中…';
     try {
@@ -2415,6 +2695,13 @@ async function openSession(id) {
   pendingOpenId = id || 'new';
   const frame = { v: 1, type: 'open', nativeProtocol:1, recentHistory:true, displayMode, ...(preferDurableSync?{syncProtocol:2}:{}) };
   if (id) frame.sessionId = id;
+  requestedResume=null;
+  if (id && retainedStream?.id===id && retainedStream.user===currentUser &&
+      retainedStream.mode===displayMode && retainedStream.selection===taskSelectionEpoch &&
+      retainedStream.after>0 && conversationDisplay.mode==='native') {
+    requestedResume=retainedStream;
+    frame.resume={eventEpoch:retainedStream.eventEpoch,after:retainedStream.after};
+  }
   if (!send(frame)) {
     pendingOpenId=null;
     if(selectedPreparation())forceReconnect('未能打开新任务');else restoreQueuedPrompt();
@@ -2422,6 +2709,7 @@ async function openSession(id) {
   }
   if (id) {
     const ws=socket, selection=taskSelectionEpoch, user=currentUser;
+    pendingHistoryRead={ws,selection,user,id,frame,attempt:0,manual:false};
     clearTimeout(openHistoryTimer);
     openHistoryTimer=setTimeout(()=>{
       if(socket!==ws || !connected || id!==activeId || user!==currentUser || selection!==taskSelectionEpoch || historyReady || (!opened && pendingOpenId!==id))return;
@@ -2433,6 +2721,51 @@ async function openSession(id) {
       connect();
     },20000);
   }
+}
+// Reissue only a known existing task's display open on the same bridge.
+// There is no new-task preparation, user input or execution control here.
+function currentHistoryRead(read){
+  return read&&read===pendingHistoryRead&&read.ws===socket&&read.selection===taskSelectionEpoch&&
+    read.user===currentUser&&read.id===activeId&&read.id===pendingOpenId&&
+    read.frame.displayMode===displayMode&&connected&&!opened&&!maintenanceError;
+}
+async function retryHistoryOpen(read){
+  if(!currentHistoryRead(read))return;
+  clearTimeout(openHistoryTimer);read.manual=false;
+  if(document.visibilityState!=='hidden'&&await whoAmI(connectionEpoch,AbortSignal.timeout(5000),true)&&
+      currentHistoryRead(read)&&send(read.frame)){
+    syncStatus.update({conversationId:read.id,state:'syncing',message:'正在重新读取历史…'});
+    openHistoryTimer=setTimeout(()=>{
+      if(currentHistoryRead(read)){
+        read.manual=true;
+        syncStatus.update({conversationId:read.id,state:'timeout',message:'读取尚未确认，可手动重试。'});
+      }
+    },10000);
+    return;
+  }
+  if(currentHistoryRead(read)){
+    read.manual=true;syncStatus.update({conversationId:read.id,state:'error',message:'请手动重试历史读取。'});
+  }
+}
+function historyBusy(frame){
+  const read=pendingHistoryRead;
+  if(!currentHistoryRead(read)||frame.requestId)return false;
+  const retry=historyRetry(frame,read.attempt);
+  if(!retry)return false;
+  clearTimeout(openHistoryTimer);
+  restoreQueuedPrompt();
+  if(filesAwaitingTransfer.length){
+    draftFiles.push(...filesAwaitingTransfer);filesAwaitingTransfer=[];renderAttachments();
+  }
+  refreshComposer();
+  read.manual=!retry.delay||document.visibilityState==='hidden';
+  syncStatus.update({conversationId:read.id,state:read.manual?'error':'syncing',
+    message:retry.message+(read.manual?'，草稿已保留，请手动重试。':'，已保留当前内容，稍后自动重试…')});
+  if(!read.manual){
+    read.attempt++;
+    openHistoryTimer=setTimeout(()=>void retryHistoryOpen(read),retry.delay);
+  }
+  return true;
 }
 function afterOpened() {
   refreshComposer();
@@ -2449,7 +2782,6 @@ function afterOpened() {
   }
   if(supports('commands')){beginCommandRead();send({ v: 1, type: 'get_commands' });}
   if(supports('stats'))send({ v: 1, type: 'get_stats' });
-  if (pluginsWaiting && supports('extensions')) send({ v: 1, type: 'get_extensions' });
 }
 
 function handleFrame(frame, ws) {
@@ -2461,8 +2793,10 @@ function handleFrame(frame, ws) {
   if(activeBindingEpoch&&frame.bindingEpoch&&frame.bindingEpoch!==activeBindingEpoch&&!['opened','history','sync_changed'].includes(frame.type))return;
   switch (frame.type) {
     case 'sessions':
+      if (mishuRosterEnabled && frame.mishuRoster) setMishuSecretary(frame.mishuRoster);
       void loadWorkspace();
       sessions = Array.isArray(frame.sessions) ? frame.sessions : [];
+      recoverRunState();
       void completionSpeech?.refresh();
       syncCompletionReads();
       maybeReadCompletion();
@@ -2471,36 +2805,47 @@ function handleFrame(frame, ws) {
       return;
     case 'opened':
       void loadRuntimeStatus();
-      if(pendingOpenId && pendingOpenId!=="new" && frame.sessionId!==pendingOpenId)return;
+      if((pendingOpenId && pendingOpenId!=="new" && frame.sessionId!==pendingOpenId) ||
+         (!pendingOpenId && activeId && frame.sessionId!==activeId) ||
+         (frame.conversationId && frame.conversationId!==frame.sessionId))return;
       engine=frame.engine || workspaceState?.conversations.find(c=>c.id===frame.sessionId)?.engine || "pi";capabilities=frame.capabilities || null;models=null;resetSlashCommands();skillReloadScope=null;
       const sameTransfer=(transfer?.sessionId || transfer?.scope)===frame.sessionId;
-      // The Host cursor belongs to this attachment. Indexed history can survive a Host restart.
-      nativeCursor=0;
-      openedEventCursor=Number.isSafeInteger(frame.cursor)?frame.cursor:0;receivedEventCursor=0;
+      streamEpoch=frame.syncProtocol!==2 && typeof frame.eventEpoch==='string'?frame.eventEpoch:null;
+      openedEventCursor=Number.isSafeInteger(frame.cursor)?frame.cursor:0;
+      retainOnHistory=Boolean(streamEpoch && requestedResume && requestedResume===retainedStream &&
+        requestedResume.eventEpoch===streamEpoch && requestedResume.after===frame.resumedAfter &&
+        requestedResume.engine===engine && requestedResume.id===frame.sessionId &&
+        requestedResume.recovery===(frame.recoveryGeneration||null) && frame.resumedAfter<=openedEventCursor);
+      receivedEventCursor=retainOnHistory?frame.resumedAfter:0;
+      nativeCursor=receivedEventCursor;
+      requestedResume=null;
       openCompletionKey=completionKey(sessions.find(s=>s.id===frame.sessionId));
       liveCompletionStart=sessions.find(s=>s.id===frame.sessionId)?.completionId||openCompletionKey;
       opened = true;
       pendingOpenId = null;
       activeId = frame.sessionId;
       void refreshDesktopReceipt();
-      headerTitle.opened(frame);
       if(creationRequest?.id===activeId&&creationRequest.owner===currentUser&&creationRequest.engine===engine&&creationRequest.settings){
         applyCreationSettings(creationRequest.settings,engine);
       }
       if(selectedPreparation()?.id===activeId)preparingCreation=null;
+      activeControlEpoch=frame.controlEpoch||null;
       activeRecoveryGeneration=frame.recoveryGeneration||null;
       if(activeRecoveryGeneration){restoreQueuedPrompt();abandonPromptDelivery('任务已恢复；旧请求只保留为草稿，请核查历史后重新明确发送');}
-      if (mishuEnabled) void mishuControls?.refresh().then(refreshComposer);
+      if (mishuEnabled && !mishuRosterEnabled) void mishuControls?.refresh().then(refreshComposer);
       restoreModelPreview();
       if(modelPreview&&modelPreview.engine!==engine){conversationModels.delete(activeId);modelPreview=null;}
       if(syncedView.active!==activeId){resetThread();selectConversationView(activeId);}
+      subagentBar.opened(frame);
       activeBindingEpoch=frame.syncProtocol===2?frame.bindingEpoch:null;conversationDisplay.protocol(frame);
       renderPromptReceiptStatus();
       void refreshNativePromptReceipt();
       queuedRequests.clear();
       rememberTask(activeId);
       statsCache = null;
-      if(!previewVisible&&!conversationDisplay.hasIndex)resetThread();
+      // Keep the current view through the opened/history gap, even when
+      // a fresh Host cannot acknowledge the cursor. History replaces it.
+      if(!retainOnHistory && !previewVisible && !conversationDisplay.hasIndex && conversationDisplay.mode!=='native')resetThread();
       clearExtensionUi();
       if(!sameTransfer)resetTransfers();
       void loadWorkspace();
@@ -2538,18 +2883,34 @@ function handleFrame(frame, ws) {
       return;
     case 'sync_changed':
       if(frame.sessionId===activeId)requestConversationSync();return;
+    case 'mishu_report':
+      if (frame.sessionId !== activeId || !historyReady) return;
+      if (conversationDisplay.indexed) {requestConversationSync();return;}
+      if (!nativeItems.has(frame.entry.id))
+        nativeItems.set(frame.entry.id,pushAssistant(frame.entry.text,frame.entry));
+      return;
     case 'mishu_watch':
       // Tier-1 MISHU watch notice: deterministic text, shown as a transient toast only.
       if(frame.notice&&typeof frame.notice.text==='string')toast(frame.notice.text.slice(0,300),6000);
       return;
     case 'history': {
       if (frame.sessionId !== activeId) return;
+      if(activeBindingEpoch && frame.bindingEpoch && activeBindingEpoch!==frame.bindingEpoch)return;
       if(frame.displayMode && frame.displayMode!==displayMode){
         if(!historyReady && !displayRequest)requestDisplaySync();
         return;
       }
-      if(!conversationDisplay.history(frame))return;
-      clearTimeout(openHistoryTimer);retriedSelection=null;historyReady=true;
+      if(retainOnHistory)queueControls.reset();
+      if(!conversationDisplay.history(frame,{retainNative:retainOnHistory}))return;
+      retainOnHistory=false;
+      retainedStream=streamEpoch && !conversationDisplay.indexed
+        ? {user:currentUser,id:activeId,mode:displayMode,selection:taskSelectionEpoch,engine,
+           recovery:activeRecoveryGeneration,eventEpoch:streamEpoch,after:receivedEventCursor}
+        : null;
+      clearTimeout(openHistoryTimer);pendingHistoryRead=null;retriedSelection=null;historyReady=true;
+      if(connected&&!maintenanceError)setConnection(streaming?engineName()+' 正在工作…':'已连接','ready');
+      reconcileAnswers();
+      for(const upload of uploads)if(upload.uncertain)void reconcileUpload(upload);
       bindWorkspaceArtifacts();
       if(!conversationDisplay.indexed){completionProof=frame.completionId||(openCompletionKey?.startsWith('legacy:')?openCompletionKey:null);if(!streaming)liveCompletionStart=completionProof;maybeReadCompletion();}
       renderUncertainPrompts();if(!conversationDisplay.indexed)rememberRecentThread();refreshComposer();flushFirstPrompt();
@@ -2650,7 +3011,7 @@ function handleFrame(frame, ws) {
     case 'ack':
       if(frame.operation==='set_display_mode'&&frame.requestId===displayRequest){clearTimeout(displayTimer);displayRequest=null;return;}
       // Acceptance is known even if the connection drops before the turn ends.
-      if(frame.operation==='prompt')admittedPrompt=frame.requestId;
+      if(frame.operation==='prompt'){admittedPrompt=frame.requestId;if(frame.controlEpoch)activeControlEpoch=frame.controlEpoch;}
       if(['prompt','steer','follow_up'].includes(frame.operation))confirmPromptDelivery(frame.requestId);
       if(frame.operation==='ui_response'){confirmUiAnswer(frame.requestId);return;}
       if(frame.operation==='rename_session' && pendingRenames.has(frame.requestId)){
@@ -2675,6 +3036,8 @@ function handleFrame(frame, ws) {
       if(frame.sessionId===activeId){refreshSettledFiles();answerDeliveries.refresh(true);}
       return;
     case 'resync_required':
+      if(frame.sessionId!==activeId)return;
+      retainedStream=null;
       pushNote('正在运行的这一段输出有部分未能补放；已完成的消息以上方历史为准。');
       return;
     case 'event': {
@@ -2683,18 +3046,31 @@ function handleFrame(frame, ws) {
       if(frame.displayMode&&frame.displayMode!==displayMode&&isProcessEvent(frame.event)){
         return;
       }
-      if(Number.isSafeInteger(frame.cursor))receivedEventCursor=Math.max(receivedEventCursor,frame.cursor);
+      if(Number.isSafeInteger(frame.cursor)){
+        if(frame.controlEpoch&&frame.cursor>=receivedEventCursor)activeControlEpoch=frame.controlEpoch;
+        // Pending questions can legitimately predate the retained replay window.
+        if(retainedStream && frame.cursor<=retainedStream.after &&
+           !['native_request','extension_ui_request'].includes(frame.event?.type))return;
+        receivedEventCursor=Math.max(receivedEventCursor,frame.cursor);
+        if(retainedStream)retainedStream.after=receivedEventCursor;
+      }
       if(engine!=="pi" && frame.cursor){if(frame.cursor<=nativeCursor && frame.event?.type!=="native_request")return;nativeCursor=Math.max(nativeCursor,frame.cursor);}
-      if(frame.event?.type==='subagent_count'){headerTitle.update(frame);return;}
+      if(frame.event?.type==='subagent_count'){subagentBar.update(frame);return;}
       if(conversationDisplay.indexed){
         requestConversationSync();
         if(isTranscriptEvent(frame.event))return;
       }
-      handleEvent(frame.event || {},{replayed:Number.isSafeInteger(frame.cursor)&&frame.cursor<=openedEventCursor});
+      const observed=['native_request','extension_ui_request'].includes(frame.event?.type)
+        ? {...frame.event,controlEpoch:frame.controlEpoch,dialogCursor:frame.cursor}:frame.event;
+      handleEvent(observed || {},{replayed:Number.isSafeInteger(frame.cursor)&&frame.cursor<=openedEventCursor});
       maybeReadCompletion();scheduleRecentThread();
       return;
     }
     case 'error':
+      if(frame.code==='host_maintenance'||frame.code==='maintenance_unknown'){
+        pauseForMaintenance(frame.code);return;
+      }
+      if(historyBusy(frame))return;
       if(goalControls.receive(frame))return;
       if(agentSaveBusy&&frame.requestId&&[modelPending,thinkingPending,contextPending,speedPending?.id].includes(frame.requestId))agentSaveFailure=frame.message;
       if(nativeCommandRequests.has(frame.requestId)){const pending=nativeCommandRequests.get(frame.requestId);nativeCommandRequests.delete(frame.requestId);clearTimeout(pending.timer);if(pending.id===activeId&&pending.user===currentUser&&pending.epoch===taskSelectionEpoch)toast(frame.message);return;}
@@ -2717,6 +3093,7 @@ function handleFrame(frame, ws) {
       if(commandRequest&&frame.requestId===commandRequest){failCommandRead('读取命令失败：'+frame.message);return;}
       const rejectedQueuedInput = queuedRequests.delete(frame.requestId);
       if (pendingDelivery === frame.requestId) pendingDelivery = null;
+      if (pendingPromptRequestId === frame.requestId) pendingPromptRequestId = null;
       if(latestCodexSubmission&&latestCodexSubmission.id===frame.requestId&&latestCodexSubmission.phase!=='native')clearPromptReceiptStatus();
       const rejectedPrompt=promptOutbox.get(frame.requestId);
       if(rejectedPrompt){rejectedPrompt.uncertain=true;rejectedPrompt.reason='请求返回错误：'+frame.code;renderUncertainPrompts();}
@@ -2724,9 +3101,9 @@ function handleFrame(frame, ws) {
       // A transient native-open failure does not make the cached transcript invalid.
       // Identity, binding and lifecycle changes still invalidate it at their own boundaries.
       if(!opened&&pendingOpenId&&activeId&&frame.code!=='operation_failed')invalidatePreview(activeId);
-      pushNote('错误（' + frame.code + '）：' + frame.message, true);
+      pushNote(launchFailureText(frame) || ('错误（' + frame.code + '）：' + frame.message), true);
       if (!rejectedQueuedInput && (rejectedPrompt || (frame.requestId && frame.requestId===admittedPrompt))) {
-        admittedPrompt=null;setStreaming(frame.code === 'busy');
+        admittedPrompt=null;setStreaming(frame.code === 'busy' && frame.runActive === true);
       }
       if (!opened || frame.code === 'not_open' || frame.code === 'already_open') {pendingOpenId = null;syncStatus.update({conversationId:activeId,state:'error',message:'同步失败，可重试'});}
       if (queuedPrompt !== null && frame.code !== 'busy') {restoreQueuedPrompt();refreshComposer();}
@@ -2858,6 +3235,9 @@ function handleEvent(event,{replayed=false}={}) {
   if(type==='native_request'){handleExtensionUi(event);return;}
   if(type==='background_state'){ui.status.textContent=event.known?(event.active?`后台任务：${event.active}`:'后台任务已结束'):'后台任务状态未知';return;}
   if(type==='run_completed'){
+    if(recoveringTask&&event.status==='interrupted'){
+      recoveryNotice('上次运行已中断，未自动续跑。');recoveringTask=null;
+    }
     liveCompletionSettled=true;
     refreshSettledFiles();
     queuedRequests.clear();
@@ -2986,7 +3366,29 @@ const uiQueue = [];              // pending dialog requests, shown one at a time
 const uiSeen = new Set();        // request ids already shown or answered
 let uiCurrent = null;
 const pendingUiAnswers=new Map(),uiDrafts=new Map();
-const uiDraftKey=req=>JSON.stringify([currentUser,activeId,req.id]);
+// Only opaque identities survive a lost acknowledgement. Never retain an
+// approval value, secret answer or a replayable command in the lookup table.
+const detachedAnswers=new Map();
+function rememberAnswer(requestId,pending){
+  detachedAnswers.set(pending.key,{requestId,user:currentUser,task:pending.sessionId,
+    controlEpoch:pending.question.controlEpoch,dialogCursor:pending.question.dialogCursor});
+  while(detachedAnswers.size>64)detachedAnswers.delete(detachedAnswers.keys().next().value);
+}
+function reconcileAnswers(){
+  for(const [key,answer] of detachedAnswers){
+    if(answer.task!==activeId||answer.user!==currentUser)continue;
+    void originalReceipt('control',{requestId:answer.requestId}).then(receipt=>{
+      if(!receipt||detachedAnswers.get(key)!==answer||receipt.operation!=='ui_response'||
+        receipt.state!=='confirmed'||receipt.controlEpoch!==answer.controlEpoch||
+        receipt.dialogCursor!==answer.dialogCursor)return;
+      detachedAnswers.delete(key);
+      uiDrafts.delete(key);
+      if(uiCurrent&&uiDraftKey(uiCurrent)===key){closeUiDialog();showNextUiDialog();}
+      toast('原问题的回答已确认。');
+    }).catch(()=>{});
+  }
+}
+const uiDraftKey=req=>JSON.stringify([currentUser,activeId,req.id,req.controlEpoch,req.controlEpoch?req.dialogCursor:null]);
 function rememberUiDraft(){
   if(!uiCurrent||uiCurrent.secret)return;
   const value=uiCurrent.method==='input'?ui.uiInput.value:uiCurrent.method==='editor'?ui.uiEditor.value:undefined;
@@ -3000,8 +3402,12 @@ function uiSending(value){
 }
 function unconfirmedUiAnswers(){
   if(!pendingUiAnswers.size)return;
-  pendingUiAnswers.clear();uiSending(false);
-  if(uiCurrent)ui.uiMeta.textContent='连接已断开，回答尚未确认；重新连接后请核对。';
+  for(const [id,pending] of pendingUiAnswers)rememberAnswer(id,pending);
+  pendingUiAnswers.clear();
+  if(uiCurrent){
+    uiCurrent.deliveryUncertain=true;uiSending(true);
+    ui.uiMeta.textContent='连接已断开，回答尚未确认，重新连接后请核对。';
+  }
 }
 ui.uiInput.addEventListener('input',rememberUiDraft);ui.uiEditor.addEventListener('input',rememberUiDraft);
 
@@ -3033,8 +3439,8 @@ function handleExtensionUi(event) {
     case 'confirm':
     case 'input':
     case 'editor':
-      if (!event.id || uiSeen.has(event.id)) return;
-      uiSeen.add(event.id);
+      if (!event.id || uiSeen.has(uiDraftKey(event))) return;
+      uiSeen.add(uiDraftKey(event));
       uiQueue.push(event);
       pushNote((event.type==='native_request'?'Agent 请求你的输入：':'扩展请求你的输入：') + (event.title || event.method));
       showNextUiDialog();
@@ -3111,6 +3517,10 @@ function showNextUiDialog() {
   }
   if (req.method === 'input') { ui.uiInput.type=req.secret?'password':'text'; ui.uiInput.value = req.secret?'':uiDrafts.get(uiDraftKey(req))||''; ui.uiInput.placeholder = req.placeholder || ''; }
   if (req.method === 'editor') ui.uiEditor.value = uiDrafts.get(uiDraftKey(req))??req.prefill??'';
+  if(detachedAnswers.has(uiDraftKey(req))){
+    req.deliveryUncertain=true;uiSending(true);
+    ui.uiMeta.textContent='回答尚未确认，请核对原轮次，勿重复提交。';
+  }
   openUiDialog();
 }
 function openUiDialog() {
@@ -3127,13 +3537,13 @@ ui.uiMinimize?.addEventListener('click', () => {
 });
 ui.uiReopen?.addEventListener('click', openUiDialog);
 function answerUi(answer) {
-  if (!uiCurrent || [...pendingUiAnswers.values()].some(p=>p.question.id===uiCurrent.id)) return;
+  if (!uiCurrent || uiCurrent.deliveryUncertain || [...pendingUiAnswers.values()].some(p=>p.question.id===uiCurrent.id)) return;
   if(uiCurrent.required&&!answer.cancelled&&(typeof answer.value!=='string'||!answer.value.trim())){ui.uiMeta.textContent='请选择一个选项或输入回答，再点击确定。';return;}
   rememberUiDraft();
-  const request=requestId('ui');
+  const request='ui-'+randomId();
   const pending={question:{...uiCurrent},answer,sessionId:activeId,key:uiDraftKey(uiCurrent)};
   pendingUiAnswers.set(request,pending);
-  if(!send({v:1,type:'ui_response',requestId:request,id:uiCurrent.id,...answer})){
+  if(!send({v:1,type:'ui_response',requestId:request,id:uiCurrent.id,controlEpoch:uiCurrent.controlEpoch,dialogCursor:uiCurrent.dialogCursor,...answer})){
     pendingUiAnswers.delete(request);ui.uiMeta.textContent='连接未就绪，回答未发送；输入已保留。';return;
   }
   uiSending(true);ui.uiMeta.textContent='正在发送回答，等待确认…';
@@ -3145,12 +3555,20 @@ function confirmUiAnswer(request){
   const {question,answer}=pending;
   const summary=question.secret?'已回答':answer.cancelled?'已取消':answer.confirmed!==undefined?(answer.confirmed?'已确认':'已拒绝'):'已回答：'+String(answer.value).slice(0,80);
   pushNote(summary+'（'+(question.title||question.method)+'）');
-  if(uiCurrent?.id===question.id){closeUiDialog();showNextUiDialog();}
+  if(uiCurrent&&uiDraftKey(uiCurrent)===pending.key){closeUiDialog();showNextUiDialog();}
 }
 function rejectUiAnswer(frame){
   const pending=pendingUiAnswers.get(frame.requestId);if(!pending)return false;
   pendingUiAnswers.delete(frame.requestId);uiSending(false);
   if(pending.sessionId!==activeId)return true;
+  if(frame.code==='control_uncertain'){
+    rememberAnswer(frame.requestId,pending);
+    const note='回答尚未确认，请核对原轮次，不要重复提交。';
+    if(uiCurrent&&uiDraftKey(uiCurrent)===pending.key){
+      uiCurrent.deliveryUncertain=true;uiSending(true);ui.uiMeta.textContent=note;
+    }else toast(note,5000);
+    return true;
+  }
   const message='回答未被接收：'+frame.message;
   if(frame.code==='unknown_ui_request'){
     if(!pending.question.secret&&typeof pending.answer.value==='string'){
@@ -3179,32 +3597,56 @@ ui.uiNo.addEventListener('click', () => answerUi({ confirmed: false }));
 ui.uiCancel.addEventListener('click', () => answerUi({ cancelled: true }));
 ui.uiInput.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode===229) return; if (e.key === 'Enter') { e.preventDefault(); ui.uiOk.click(); } });
 
-// ---------- plugins panel (what the User VM's Pi has loaded) ----------
-let pluginsWaiting = false;
-function openPlugins() {
+// A Host inventory read must not create or open a conversation.
+let pluginsWaiting=null,pluginRequest=0;
+const hostPlugins=$('#host-plugins'),sessionExtensions=$('#session-extensions');
+async function openPlugins() {
+  const epoch=++pluginRequest,owner=currentUser;
   dialogs.show(ui.pluginsModal,closePlugins,ui.pluginsClose);
-  ui.pluginsSub.textContent = '';
-  ui.pluginsBody.innerHTML = '<div class="plugins-empty">正在向 User VM 查询…</div>';
-  pluginsWaiting = true;
-  if (opened) send({ v: 1, type: 'get_extensions' });
-  else if (!pendingOpenId && connected) { openSession(null); }
-  else if (!connected) ui.pluginsBody.innerHTML = '<div class="plugins-empty">未连接到 Host</div>';
+  ui.pluginsSub.textContent='';
+  hostPlugins.textContent='正在读取 Host 清单…';
+  pluginsWaiting=null;
+  if(opened&&connected&&activeId&&supports('extensions')&&send({v:1,type:'get_extensions'})){
+    pluginsWaiting={owner,task:activeId,connection:connectionEpoch};
+    sessionExtensions.textContent='正在查询当前会话…';
+    setTimeout(()=>{
+      if(epoch===pluginRequest&&pluginsWaiting){
+        sessionExtensions.textContent='会话加载状态暂时未知。';
+      }
+    },10000);
+  }else sessionExtensions.textContent=opened?'当前 Agent 未提供会话扩展信息。':'未打开会话，仅显示 Host 清单。';
+  try{
+    const response=await fetch('/api/plugins',{cache:'no-store',signal:AbortSignal.timeout(6000)});
+    const inventory=await response.json();
+    if(owner!==currentUser||epoch!==pluginRequest)return;
+    if(!response.ok||inventory.userScope!==owner||!Array.isArray(inventory.plugins))throw Error('Unavailable');
+    renderPluginInventory(hostPlugins,inventory);
+    renderPluginSelection($('#plugin-actions'),inventory,()=>epoch===pluginRequest&&owner===currentUser,
+      fresh=>renderPluginInventory(hostPlugins,fresh));
+  }catch{
+    if(owner===currentUser&&epoch===pluginRequest)hostPlugins.textContent='Host 清单暂不可用，安装与选用状态未知。';
+  }
 }
-function closePlugins() { dialogs.hide(ui.pluginsModal); pluginsWaiting = false; }
+function closePlugins(){
+  pluginRequest++;pluginsWaiting=null;
+  hostPlugins.replaceChildren();sessionExtensions.replaceChildren();$('#plugin-actions').replaceChildren();
+  dialogs.hide(ui.pluginsModal);
+}
 const ORIGIN_LABEL = { configured: 'PI Coffee 加载', cli: '命令行加载', auto: '自动发现', inline: 'Pi 内置', package: '安装包', settings: '设置' };
 const SCOPE_LABEL = { user: '用户级', project: '项目级', temporary: '本次进程' };
 function renderPlugins(list) {
-  if (!pluginsWaiting && ui.pluginsModal.classList.contains('hidden')) return;
-  pluginsWaiting = false;
+  if(!pluginsWaiting||pluginsWaiting.owner!==currentUser||pluginsWaiting.task!==activeId||
+    pluginsWaiting.connection!==connectionEpoch||ui.pluginsModal.classList.contains('hidden'))return;
+  pluginsWaiting = null;
   const groups = [['extension', '扩展'], ['skill', '技能'], ['prompt', '提示模板']];
   const counts = groups.map(([kind, label]) => `${list.filter((e) => e.kind === kind).length} ${label}`);
   ui.pluginsSub.textContent = counts.join(' · ');
-  ui.pluginsBody.innerHTML = '';
-  if (list.length === 0) { ui.pluginsBody.appendChild(el('div', 'plugins-empty', '这个 Pi 进程没有加载任何扩展、技能或提示模板。')); return; }
+  sessionExtensions.innerHTML = '';
+  if (list.length === 0) { sessionExtensions.appendChild(el('div', 'plugins-empty', '当前会话未报告扩展、技能或提示模板。')); return; }
   for (const [kind, label] of groups) {
     const items = list.filter((e) => e.kind === kind);
     if (items.length === 0) continue;
-    ui.pluginsBody.appendChild(el('div', 'side-label', label));
+    sessionExtensions.appendChild(el('div', 'side-label', label));
     for (const item of items) {
       const row = el('div', 'plugin');
       const head = el('div', 'plugin-head');
@@ -3228,7 +3670,7 @@ function renderPlugins(list) {
       } else if (kind === 'extension') {
         row.appendChild(el('div', 'plugin-cmd-desc', '未注册斜杠命令（通过事件 / 工具生效）'));
       }
-      ui.pluginsBody.appendChild(row);
+      sessionExtensions.appendChild(row);
     }
   }
 }
@@ -3314,13 +3756,20 @@ function chooseThinking(level){
 ui.thinking.addEventListener('change',()=>chooseThinking(ui.thinking.value));
 
 const nativeCommandRequests=new Map();
-const goalControls=initGoalControls({root:$('#goal-status'),send,requestId,details:text=>showNativeCommandResult('goal',text)});
+let promptEditRevision=0;
+const goalControls=initGoalControls({root:$('#goal-status'),send,requestId,details:()=>showNativeCommandResult('goal','')});
 function showNativeCommandResult(name,text){
  closeNativeCommandResult?.();
- try{const value=JSON.parse(text);if(name==='goal'){const goal=value.goal;text=goal?`目标：${goal.objective}\n状态：${({active:'进行中',paused:'已暂停',blocked:'遇到阻碍',usageLimited:'用量受限',budgetLimited:'预算受限',complete:'已完成'})[goal.status]||goal.status}${typeof goal.tokensUsed==='number'?'\n已用 Token：'+goal.tokensUsed:''}${goal.tokenBudget!=null?'\nToken 预算：'+goal.tokenBudget:''}\n\n修改：/goal edit 新目标\n暂停：/goal pause\n继续：/goal resume\n清除：/goal clear`:'当前没有设置目标。输入 /goal 目标内容 即可设置。';}else if(name==='plan')text=value.mode==='plan'?'原生规划模式已开启，后续消息将使用 Plan mode；重启后保留。\n输入 /plan off 返回默认模式。':'当前使用默认模式。输入 /plan 开启原生规划模式。';else if(name==='pwd')text=value.cwd;}catch{}
+ if(text)try{const value=JSON.parse(text);if(name==='goal')text=goalSummary(value.goal);else if(name==='plan')text=value.mode==='plan'?'原生规划模式已开启，后续消息将使用 Plan mode；重启后保留。\n输入 /plan off 返回默认模式。':'当前使用默认模式。输入 /plan 开启原生规划模式。';else if(name==='pwd')text=value.cwd;}catch{}
  const backdrop=el('div','modal-backdrop'),panel=el('div','modal'),title=el('h2','','Codex /'+name),body=el('pre','',text),button=el('button','btn primary','关闭');
  backdrop.id='native-command-result';panel.setAttribute('role','dialog');panel.setAttribute('aria-label','Codex 命令结果');body.style.cssText='max-height:60vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere';button.type='button';panel.append(title,body,button);backdrop.append(panel);document.body.append(backdrop);
- const close=()=>{dialogs.hide(backdrop);backdrop.remove();if(closeNativeCommandResult===close)closeNativeCommandResult=null;};closeNativeCommandResult=close;button.onclick=close;dialogs.show(backdrop,close,button,{nonModal:true});
+ let unbind;
+ if(name==='goal'&&goalControls.owns(activeId)){
+  const actions=el('div','modal-actions goal-actions');
+  unbind=goalControls.mount(actions,{body});
+  actions.append(button);panel.append(actions);
+ }
+ const close=()=>{unbind?.();dialogs.hide(backdrop);backdrop.remove();if(closeNativeCommandResult===close)closeNativeCommandResult=null;};closeNativeCommandResult=close;button.onclick=close;dialogs.show(backdrop,close,button,{nonModal:true});
 }
 function codexCommandAvailable({name,route}){
   if(!opened)return true;
@@ -3348,6 +3797,19 @@ function handleCodexSlash(text){
  if(entry.route==='native'){
   if(!opened||!activeId){toast('请先打开已有 Codex 对话，再使用原生命令');return true;}
   if([...nativeCommandRequests.values()].some(p=>p.id===activeId)){toast('上一条原生命令尚未确认，请勿重复提交');return true;}
+  if(name==='goal'&&goalControls.owns(activeId)){
+   const current=captureSelection(),submittedRevision=promptEditRevision;
+   const accepted=goalControls.command(args,{
+    done(){
+     if(!current())return;
+     if(submittedRevision===promptEditRevision&&ui.prompt.value.trim()===text){ui.prompt.value='';ui.slash.classList.add('hidden');autoGrow();refreshComposer();}
+     showNativeCommandResult('goal','');
+    },
+    error(message){if(current())toast(message);}
+   });
+   if(!accepted)toast('目标暂不可操作，请等待确认或刷新状态');
+   return true;
+  }
   const id=requestId('native'),pending={id:activeId,user:currentUser,epoch:taskSelectionEpoch,text};
   pending.timer=setTimeout(()=>{if(nativeCommandRequests.get(id)!==pending)return;nativeCommandRequests.delete(id);if(pending.id===activeId&&pending.user===currentUser)toast('原生命令结果未确认；请先查询状态，不要重复执行');},30000);
   nativeCommandRequests.set(id,pending);if(!send({v:1,type:'agent_command',requestId:id,name,args})){clearTimeout(pending.timer);nativeCommandRequests.delete(id);toast('未连接，命令未发送');}return true;
@@ -3447,11 +3909,15 @@ function slashItems() {
   const value = ui.prompt.value;
   if (!value.startsWith('/') || /\s/.test(value)) return [];
   const query = value.slice(1).toLowerCase();
-  const mishuItems=mishuEnabled && currentTask()?.engine==='codex'?[{name:'mishu-setup',invocation:'/mishu-setup',description:'配置 MISHU 联系对象与权限',source:'web'},{name:'mishu-tasks',invocation:'/mishu-tasks',description:'查看 MISHU 跟踪事实',source:'web'},{name:'mishu',invocation:'/mishu',description:'查看秘书身份和当前状态',source:'web'},{name:'mishu-disable',invocation:'/mishu-disable',description:'停用秘书协调',source:'web'}]:[];
+  const mishuItems=mishuEnabled && !mishuRosterEnabled && currentTask()?.engine==='codex'?[{name:'mishu-setup',invocation:'/mishu-setup',description:'配置 MISHU 联系对象与权限',source:'web'},{name:'mishu-tasks',invocation:'/mishu-tasks',description:'查看 MISHU 跟踪事实',source:'web'},{name:'mishu',invocation:'/mishu',description:'查看秘书身份和当前状态',source:'web'},{name:'mishu-disable',invocation:'/mishu-disable',description:'停用秘书协调',source:'web'}]:[];
   const native=(opened?engine:draftModelEngine())==='codex'?CODEX_COMMANDS.filter(codexCommandAvailable):[];
+  if (mishuRosterEnabled && activeId) mishuItems.push({name:'setup-mishu',invocation:'/setup-mishu',
+    description:mishuSecretaryId ? '编辑 MISHU 的关注名单' : '将当前对话设为 MISHU',source:'web'});
   return [RESTART_COMMAND,SSHME_COMMAND,...mishuItems,...native,...commands.filter(c=>!['sshme','restart',...native.map(n=>n.name)].includes(c.name.toLowerCase()))].filter((c) => c.name.toLowerCase().startsWith(query) || (c.source==='skill' && c.name.replace(/^.*:/,'').toLowerCase().startsWith(query)));
 }
+let releaseGoalPicker;
 function renderSlash() {
+  releaseGoalPicker?.();releaseGoalPicker=undefined;
   const items = slashItems();
   ui.slash.innerHTML = '';
   const querying=ui.prompt.value.startsWith('/')&&!/\s/.test(ui.prompt.value);
@@ -3479,6 +3945,17 @@ function renderSlash() {
     row.querySelector('.slash-src').textContent = c.route ? (c.route==='unavailable'?'不可用':'原生') : c.source === 'web' ? '网页' : c.source === 'extension' ? '扩展' : c.source === 'skill' ? '技能' : '模板';
     row.addEventListener('mousedown', (e) => { e.preventDefault(); applySlash(c); });
     ui.slash.appendChild(row);
+    if(c.route==='native'&&c.name==='goal'&&goalControls.owns(activeId)){
+      const actions=el('div','goal-actions slash-goal-actions');
+      actions.setAttribute('role','group');actions.setAttribute('aria-label','持续目标操作');
+      actions.addEventListener('mousedown',event=>event.preventDefault());
+      const query=ui.prompt.value;
+      releaseGoalPicker=goalControls.mount(actions,{onSent(){
+        if(ui.prompt.value===query){ui.prompt.value='';ui.slash.classList.add('hidden');autoGrow();refreshComposer();}
+        ui.prompt.focus();
+      }});
+      ui.slash.append(actions);
+    }
   });
 }
 function applySlash(command) {
@@ -3556,6 +4033,7 @@ function currentUpload(u){return u.epoch===taskSelectionEpoch && u.user===curren
 // Files go straight from the browser to the User VM over the LocalSend v2 API
 // the Host advertises, with same-origin Web gateway fallback (ADR-0009 / ADR-0010).
 async function uploadFiles(files) {
+  if(maintenanceError){draftFiles.push(...files);restoreQueuedPrompt();renderAttachments();refreshComposer();return;}
   if (!transfer) {
     filesAwaitingTransfer.push(...files);
     renderAttachments();
@@ -3585,7 +4063,7 @@ async function uploadFiles(files) {
     return;
   }
   let grant=transfer;
-  const targetSessionId = grant.sessionId || grant.scope;
+  const active=captureSelection();
   const maxFileBytes = grant.maxFileBytes ?? 256 * 1024 * 1024;
   const maxBatchBytes = grant.maxBatchBytes ?? 1024 * 1024 * 1024;
   const tooBig = files.filter((f) => f.size > maxFileBytes);
@@ -3617,27 +4095,27 @@ async function uploadFiles(files) {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: prepareBody, signal:AbortSignal.timeout(30000),
   });
   const prepareWithFallback = async (g) => {
-    try {
-      return await requestPrepare(g);
-    } catch (networkError) {
-      if(!entries.some(currentUpload))throw networkError;
-      if (g.url !== location.origin) {
-        preferSameOriginTransfer = true;
-        g.url = location.origin;
-        if (transfer && (transfer.sessionId || transfer.scope) === targetSessionId) transfer = g;
-        for (const u of entries) u.url = g.url;
-        return await requestPrepare(g);
+    // Resolve connectivity with a read. A lost prepare response may already
+    // have allocated a session, so it cannot justify another POST.
+    if(g.url!==location.origin){
+      const direct=await fetch(g.url+'/api/localsend/v2/info',{cache:'no-store',
+        redirect:'error',signal:AbortSignal.timeout(3000)}).catch(()=>undefined);
+      if(!active())throw Error('连接已切换');
+      if(!direct?.ok){
+        preferSameOriginTransfer=true;g.url=location.origin;
+        for(const u of entries)u.url=g.url;
       }
-      throw networkError;
     }
+    if(!active()||maintenanceError||!entries.some(currentUpload))throw Error('附件已保留');
+    return requestPrepare(g);
   };
   let prepared;
   try {
     let response = await prepareWithFallback(grant);
-    if ((response.status === 401 || response.status === 403) && workspaceState && entries.some(currentUpload)) {
+    if ((response.status === 401 || response.status === 403) && active() && workspaceState && entries.some(currentUpload)) {
       const usedSameOrigin = grant.url === location.origin;
       const fresh = await workspaceFileGrant(activeId).catch(() => null);
-      if (fresh && entries.some(currentUpload)) {
+      if (fresh && active() && entries.some(currentUpload)) {
         grant = normalizeTransferGrant(fresh, activeId);
         if (usedSameOrigin) grant.url = location.origin;
         transfer = grant;
@@ -3647,6 +4125,7 @@ async function uploadFiles(files) {
     }
     if (!response.ok) throw new Error((await response.json().catch(() => ({}))).message || ('HTTP ' + response.status));
     prepared = await response.json();
+    if(!active()||maintenanceError)throw Error('连接已切换，文件尚未发送');
   } catch (error) {
     if(!entries.some(currentUpload))return;
     for (const u of entries.filter(currentUpload)) {
@@ -3670,6 +4149,23 @@ async function uploadFiles(files) {
   renderAttachments();
 }
 
+function markUploadUnknown(u){
+  if(!currentUpload(u)||u.state==='done')return;
+  u.state='failed';u.uncertain=true;
+  u.error='保存结果未知，请核对附件。';
+  restoreQueuedPrompt();renderAttachments();refreshComposer();
+  if(opened)void reconcileUpload(u);
+}
+async function reconcileUpload(u){
+  if(!currentUpload(u)||!u.uncertain||!u.sessionId||!opened)return;
+  const receipt=await originalReceipt('upload',{uploadId:u.sessionId,fileId:u.id}).catch(()=>undefined);
+  if(!currentUpload(u)||!u.uncertain||receipt?.state!=='published'||
+     receipt.size!==u.size||typeof receipt.path!=='string'||!receipt.path||
+     !/^[0-9a-f]{64}$/.test(receipt.sha256))return;
+  u.path=receipt.path;u.sha256=receipt.sha256;u.received=u.size;
+  u.state='done';u.uncertain=false;u.error=null;
+  renderAttachments();refreshComposer();
+}
 function sendFile(u) {
   return new Promise((resolve) => {
     if(!currentUpload(u)){resolve();return;}
@@ -3679,23 +4175,16 @@ function sendFile(u) {
     xhr.open('POST', `${u.url}/api/localsend/v2/upload?sessionId=${encodeURIComponent(u.sessionId)}&fileId=${encodeURIComponent(u.id)}&token=${encodeURIComponent(u.token)}`);
     xhr.upload.onprogress = (e) => { if (e.lengthComputable && u.state === 'uploading') { u.received = Math.max(u.received, e.loaded); renderAttachmentProgress(u); } };
     xhr.onload = () => {
-      if(!currentUpload(u)){resolve();return;}
+      if(!currentUpload(u)||u.state==='done'){resolve();return;}
+      if(xhr.status>=500){markUploadUnknown(u);resolve();return;}
       if (xhr.status === 200) { if (u.state === 'uploading') { try{const result=JSON.parse(xhr.responseText);u.path=result.path;u.sha256=result.sha256;}catch{} u.received = u.size; u.state = u.path ? 'done' : 'finishing'; } }
       else { u.state = 'failed'; u.error = xhr.status === 422 ? '校验失败（SHA-256 不匹配）' : xhr.status === 403 ? '令牌无效' : 'HTTP ' + xhr.status; }
-      if(u.state==='finishing')u.confirmTimer=setTimeout(()=>{if(currentUpload(u)&&u.state==='finishing'){u.state='failed';u.error='文件保存确认超时，请重试';restoreQueuedPrompt();renderAttachments();refreshComposer();}},30000);
+      if(u.state==='finishing')u.confirmTimer=setTimeout(()=>{if(currentUpload(u)&&u.state==='finishing')markUploadUnknown(u);},30000);
       renderAttachments(); refreshComposer();
       if (u.state === 'failed') restoreQueuedPrompt(); else flushFirstPrompt();
       resolve();
     };
-    xhr.onerror = xhr.ontimeout = () => {
-      if(!currentUpload(u)){resolve();return;}
-      if (u.state !== 'cancelled') {
-        { u.state = 'failed'; u.error = '网络错误'; }
-      }
-      renderAttachments(); refreshComposer();
-      if (u.state === 'failed') restoreQueuedPrompt(); else flushFirstPrompt();
-      resolve();
-    };
+    xhr.onerror = xhr.ontimeout = () => {markUploadUnknown(u);resolve();};
     xhr.onabort = () => {const current=currentUpload(u);u.state='cancelled';if(current){restoreQueuedPrompt();renderAttachments();refreshComposer();}resolve();};
     xhr.send(u.file);
   });
@@ -3708,11 +4197,11 @@ async function sha256Hex(file) {
 
 function handleTransferEvent(event) {
   const u = uploads.find((x) => x.id === event.fileId);
-  if (!u || !currentUpload(u)) return;
+  if (!u || !currentUpload(u) || u.sessionId!==event.sessionId) return;
   if(event.type==='transfer_complete' || event.type==='transfer_failed')clearTimeout(u.confirmTimer);
   if (event.type === 'transfer_progress') { u.received = Math.max(u.received, event.received || 0); renderAttachmentProgress(u); return; }
   if (event.type === 'transfer_complete') {
-    u.path = event.path; u.name = event.fileName || u.name; u.sha256 = event.sha256; u.received = u.size;
+    u.uncertain=false;u.path = event.path; u.name = event.fileName || u.name; u.sha256 = event.sha256; u.received = u.size;
     if (u.state !== 'cancelled') u.state = 'done';
     renderAttachments(); refreshComposer();
     flushFirstPrompt();
@@ -3721,7 +4210,7 @@ function handleTransferEvent(event) {
     return;
   }
   if (event.type === 'transfer_failed' && u.state !== 'cancelled') {
-    { u.state = 'failed'; u.error = event.message || '传输失败'; }
+    { u.uncertain=false;u.state = 'failed'; u.error = event.message || '传输失败'; }
     renderAttachments(); refreshComposer();
     if (u.state === 'failed') restoreQueuedPrompt(); else flushFirstPrompt();
   }
@@ -3866,8 +4355,8 @@ function renderAttachments() {
     });
     chip.appendChild(remove);
     if(u.state==='failed'){
-      const retry=el('button','upload-retry','重试');retry.type='button';
-      retry.onclick=()=>{if(!currentUpload(u))return;uploads=uploads.filter(item=>item!==u);void uploadFiles([u.file]);};
+      const retry=el('button','upload-retry',u.uncertain?'核对回执':'重试');retry.type='button';
+      retry.onclick=()=>{if(!currentUpload(u))return;if(u.uncertain){void reconcileUpload(u);return;}uploads=uploads.filter(item=>item!==u);void uploadFiles([u.file]);};
       chip.append(retry);
     }
     ui.attachments.appendChild(chip);
@@ -3918,6 +4407,7 @@ function syncToBottomPosition() {
 }
 if (globalThis.ResizeObserver && ui.composerWrap) new ResizeObserver(syncToBottomPosition).observe(ui.composerWrap);
 ui.prompt.addEventListener('input', () => {
+  promptEditRevision++;
   pendingSkillSend=null;
   autoGrow();
   refreshComposer();
@@ -3941,23 +4431,44 @@ ui.prompt.addEventListener('keydown', (event) => {
 });
 $('#composer').addEventListener('submit', (event) => {
   event.preventDefault();
-  if(!sshmeRequestId&&restartControls.handle(ui.prompt.value))return;
+  if(maintenanceError){toast('发送已暂停，草稿已保留。');return;}
+  if(uploads.some(u=>u.uncertain)){toast('请核对保存结果未知的附件，或移除后继续。');return;}
+  const assistance=sshmeSubmission,sshmeRequestId=assistance?.requestId;
+  if(!assistance&&restartControls.handle(ui.prompt.value))return;
   if(takeoverBusy()||(mishuChangingId&&mishuChangingId===activeId))return;
   if(queuedPrompt!==null){toast('首条消息正在准备；新输入保留为草稿');return;}
+  if(!assistance&&parseSshme(ui.prompt.value)===''){
+    if(streaming||compacting||pendingOpenId){toast('请等待当前任务就绪后使用 /sshme');return;}
+    openAssistance('',ui.prompt.value.trim(),attachments);return;
+  }
+  if(assistance&&((streaming&&!assistance.followUp)||compacting||pendingOpenId||draftFiles.length||filesAwaitingTransfer.length))return;
   if(imagesDecoding()){toast('正在读取图片，请稍后发送');return;}
   if(!opened && draftModelEngine() && !models){toast('正在加载模型和思考强度，请稍后发送');return;}
-  const entered = ui.prompt.value.trim();
+  const entered = assistance?.prompt??ui.prompt.value.trim();
   pendingSkillSend=null;
-  if(!sshmeRequestId&&handleCodexSlash(entered))return;
-  const text = sshmeRequestId?entered:codexSkillPrompt(entered);
+  if (/^\/setup-mishu(?:\s|$)/i.test(entered)) {
+    if (!mishuRosterEnabled) return toast('当前 Host 未启用新版 MISHU');
+    if (!activeId || !opened || !historyReady) return toast('请先打开已有对话。');
+    if (!/^\/setup-mishu$/i.test(entered) || sshmeRequestId || attachments.length || draftFiles.length || uploads.length)
+      return toast('请单独输入 /setup-mishu，不带参数或附件。');
+    ui.prompt.value='';rememberTextDraft();autoGrow();refreshComposer();renderSlash();
+    closeBrandMenu();closeSidebarOnMobile();
+    void mishuRoster.open(activeId);
+    return;
+  }
+  if (mishuRosterEnabled && /^\/mishu(?:-|\s|$)/i.test(entered)) {
+    toast('请从左上角的 MISHU 菜单选择关注的对话。');
+    return;
+  }
+  if(!assistance&&handleCodexSlash(entered))return;
+  const text = assistance?entered:codexSkillPrompt(entered);
   if(text===null)return;
   const files = completedUploads();
   const pendingNewTaskFiles = !opened && filesAwaitingTransfer.length > 0;
   if ((!text && draftFiles.length===0 && attachments.length === 0 && files.length === 0 && !pendingNewTaskFiles) || !socket || socket.readyState !== WebSocket.OPEN) return;
   if(agentSaveBusy||modelPending||thinkingPending||thinkingToApply||contextPending||speedPending||speedToApply){toast('等待模型、上下文或速度设置确认');return;}
-  const sshmeRequest=sshmeRequestId?null:parseSshme(text);
+  const sshmeRequest=assistance?null:parseSshme(text);
   if(sshmeRequest!==null){
-    if(!sshmeRequest){toast('请在 /sshme 后输入需要协助的内容');return;}
     if(streaming||compacting||pendingOpenId){toast('请等待当前任务就绪后使用 /sshme');return;}
     if(uploads.some(u=>['uploading','finishing','failed'].includes(u.state))||filesAwaitingTransfer.length){toast('请先完成附件上传');return;}
     if(!draftFiles.length){openAssistance(sshmeRequest,text,attachments);return;}
@@ -3965,6 +4476,12 @@ $('#composer').addEventListener('submit', (event) => {
   const activeUploadsBusy = uploads.some((u) => u.state === 'uploading' || u.state === 'finishing') || (opened && filesAwaitingTransfer.length > 0);
   if (activeUploadsBusy || uploads.some(u=>u.state==='failed')) { toast('请等待原始附件上传成功，或移除失败附件'); return; }
   const images = attachments.slice();
+  if(!assistance&&activeId&&!entered.startsWith('/')&&sshmePanel.hasSession({activeId,user:currentUser})){
+    if(!opened||draftFiles.length||!historyReady){toast('请等待附件上传或对话同步完成');return;}
+    void sshmePanel.follow({activeId,user:currentUser,epoch:taskSelectionEpoch,connection:connectionEpoch,
+      text:entered,request:text||(files.length?'（附件）':'（图片）'),followUp:true,proof:assistanceProof(images)});
+    return;
+  }
   if(draftFiles.length){
     queuedPrompt={text,images,sshmeId:sshmeRequestId};
     const pending=draftFiles;draftFiles=[];
@@ -3976,7 +4493,8 @@ $('#composer').addEventListener('submit', (event) => {
   if (!opened) {
     // First message of a brand-new conversation: (re)use the in-flight open
     // and send once `history` confirms the Session.
-    queuedPrompt = { text, images,sshmeId:sshmeRequestId };
+    queuedPrompt = { text, images,sshmeId:sshmeRequestId,sshmeDraft:assistance?.draft };
+    if(assistance)assistance.accepted=true;
     attachments = [];
     renderAttachments();
     ui.prompt.value = '';
@@ -3986,9 +4504,14 @@ $('#composer').addEventListener('submit', (event) => {
     if (!pendingOpenId) openSession(null);
     return;
   }
-  submitPrompt(text || (files.length ? '（附件）' : '（图片）'), images,sshmeRequestId);
+  const accepted=submitPrompt(text || (files.length ? '（附件）' : '（图片）'), images,sshmeRequestId);
+  if(assistance)assistance.accepted=accepted===true;
 });
-const restartControls=createRestartController({notify:toast,accepted:text=>{if(ui.prompt.value===text){ui.prompt.value='';ui.slash.classList.add('hidden');autoGrow();refreshComposer();}}});
+const restartControls=createRestartController({notify:toast,scope:()=>currentUser,accepted:text=>{if(ui.prompt.value===text){ui.prompt.value='';ui.slash.classList.add('hidden');autoGrow();refreshComposer();}}});
+$('#restart-btn')?.addEventListener('click',()=>{
+  closeBrandMenu();closeSidebarOnMobile();
+  restartControls.fromMenu();
+});
 void restartControls.restore();
 function assistanceProof(images){
   const inline=opened&&supports('images');
@@ -3999,9 +4522,11 @@ function assistanceProof(images){
 }
 function openAssistance(request,text,images){
   const conversationId=activeId || creationRequest?.id || sshmeDraftId || randomId();if(!activeId)sshmeDraftId=conversationId;
-  void sshmePanel.open({request,conversationId,context:{activeId,user:currentUser,epoch:taskSelectionEpoch,text,proof:assistanceProof(images)}});
+  const workspaceKind=currentTask()?.workspaceKind??(!activeId?$('#task-kind').value:undefined);
+  void sshmePanel.open({request,conversationId,context:{activeId,workspaceKind,user:currentUser,epoch:taskSelectionEpoch,text,proof:assistanceProof(images)}});
 }
 function submitPrompt(text, images,sshmeId) {
+  if(maintenanceError)return false;
   const assistance=sshmeId?null:parseSshme(text);
   if(assistance!==null){openAssistance(assistance,text,images);return false;}
   if (!mishuEnabled && /^\/mishu(?:-|\s|$)/i.test(text.trim())) {
@@ -4025,6 +4550,10 @@ function submitPrompt(text, images,sshmeId) {
   // Files are already on the User VM's disk; the model gets their paths, not their bytes.
   const wireText = text + uploadManifest(files);
   const frame = { v: 1, type: 'prompt', requestId: sshmeId??'web-'+randomId(), text: wireText,...(activeRecoveryGeneration?{recoveryGeneration:activeRecoveryGeneration}:{}) };
+  // Only the secretary's direct text prompts can establish a timed watch.
+  // The browser supplies the local time zone. The plugin interprets the text.
+  if (isSecretary() && !sshmeId && !images?.length && !files.length && !text.trimStart().startsWith('/'))
+    frame.timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   if (images?.length && inlineImages) frame.images = images;
   if (mode !== 'prompt') frame.mode = mode;
   const bytes=new TextEncoder().encode(JSON.stringify(frame)).byteLength;
@@ -4042,13 +4571,15 @@ function submitPrompt(text, images,sshmeId) {
       recoveryGeneration:activeRecoveryGeneration,bindingEpoch:activeBindingEpoch,phase:null};
     renderPromptReceiptStatus();
   }
+  clearRecovery();
   if (mode !== 'prompt') queuedRequests.add(frame.requestId);
   if (mode === 'prompt') {
     if(!conversationDisplay.indexed){const optimistic=pushUser(text, images, undefined, files);optimistic.pendingRequestId=frame.requestId;promptOutbox.get(frame.requestId).optimistic=optimistic;}
-    lastUserText = text;
+    lastUserText = sshmeId&&!sshmeId.startsWith('web-sshme-continue-')?'/sshme '+text:text;
     setStreaming(true);
     showThinking(true);
   }
+  if(mode==='prompt')pendingPromptRequestId=frame.requestId;
   pendingDelivery=frame.requestId;
   setTimeout(()=>{
     const item=promptOutbox.get(frame.requestId);
@@ -4056,7 +4587,7 @@ function submitPrompt(text, images,sshmeId) {
     item.uncertain=true;item.reason='20 秒内未收到发送确认';item.checkReceipt=true;
     if(item.user===currentUser&&item.task===activeId)renderUncertainPrompts();
   },20000);
-  if(!send(frame)){promptOutbox.get(frame.requestId).uncertain=true;pendingDelivery=null;if(mode==='prompt')setStreaming(false);renderUncertainPrompts();}
+  if(!send(frame)){promptOutbox.get(frame.requestId).uncertain=true;promptOutbox.get(frame.requestId).checkReceipt=true;pendingDelivery=null;if(mode==='prompt'){pendingPromptRequestId=null;setStreaming(false);}renderUncertainPrompts();}
   attachments = [];
   uploads = uploads.filter((u) => u.state === 'uploading' || u.state === 'finishing');
   renderAttachments();
@@ -4084,7 +4615,23 @@ mountOptionalSpeech({
  onReady:instance=>{completionSpeech=instance;void instance.refresh();},
  onError:error=>{const button=$('#speech-master');button.disabled=true;button.hidden=false;button.textContent=error.kind==='compatibility'?'完成播报（组件不兼容，请更新页面）':'完成播报（组件暂不可用，自动重试中）';}
 });
-const mishuRequest=async(body,signal)=>{const response=await fetch('/api/mishu',{method:'POST',signal,headers:{'content-type':'application/json'},body:JSON.stringify(body)});const value=await response.json();if(!response.ok)throw Error(value.error||'MISHU 设置失败');return value;};
+async function mishuRequest(body,signal) {
+  const response=await fetch('/api/mishu',{method:'POST',signal,headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+  const value=await response.json();
+  if(!response.ok)throw Object.assign(Error(value.error||'MISHU 设置失败'), {status:response.status});
+  return value;
+}
+const mishuRoster=initMishuRoster({
+  overlay:$('#mishu-roster'), dialogs, request:mishuRequest, onRead:setMishuSecretary,
+  onSaved(snapshot, attached) {
+    showArchived=false;
+    setMishuSecretary(snapshot);
+    closeSidebarOnMobile();
+    if (attached && snapshot.secretaryId === activeId) connect();
+    else if (snapshot.secretaryId !== activeId) switchSession(snapshot.secretaryId);
+    void loadWorkspace();
+  }
+});
 const mishuCollaborationButton=document.createElement('button');mishuCollaborationButton.type='button';mishuCollaborationButton.className='brand-menu-item';mishuCollaborationButton.textContent='MISHU 协作与待决定事项';mishuCollaborationButton.id='mishu-collaboration';$('#mishu-toggle')?.after(mishuCollaborationButton);
 mishuCollaborationButton.addEventListener('click',()=>{closeBrandMenu();closeSidebarOnMobile();});
 mishuCollaboration=initMishuCollaboration({button:mishuCollaborationButton,context:()=>({...currentTask(),user:currentUser,epoch:taskSelectionEpoch}),request:mishuRequest,dialogs,toast});
@@ -4099,20 +4646,44 @@ mishuControls=initMishuControls({button:$('#mishu-toggle'),configureButton:$('#m
   request:mishuRequest,
   busyChanged:(busy,id)=>{if(busy)mishuChangingId=id;else if(mishuChangingId===id)mishuChangingId=null;refreshComposer();},
   changed:id=>{closeBrandMenu();if(activeId===id)connect();},toast:message=>toast(message)});
-const githubAccountManager=initGitHubAccounts({onOpen:()=>{closeBrandMenu();closeSidebarOnMobile();},projects:()=>workspaceState?.projects??[],task:()=>{
+const githubAccountManager=initGitHubAccounts({scope:()=>currentUser,onOpen:()=>{closeBrandMenu();closeSidebarOnMobile();},projects:()=>workspaceState?.projects??[],task:()=>{
   const task=currentTask(),project=workspaceState?.projects.find(p=>p.id===task?.projectId);
   return workspaceState?.capabilities?.taskGitHubAccounts&&task?.workspaceKind==='project'&&!task.archived&&project&&projectForge(project)==='gitea'?{id:task.id,name:sessionTitle(sessions.find(s=>s.id===task.id)||{id:task.id}),githubAccountId:task.githubAccountId}:null;
 },bindTask:async(id,accountId)=>{if(activeId!==id)throw Error('当前对话已切换，请刷新后再操作');await workspaceApi({action:'github_task_bind',id,accountId});await loadWorkspace();},bind:async(projectId,accountId)=>{await workspaceApi({action:'github_bind',projectId,accountId});await loadWorkspace();}});
 initRunners({onOpen:()=>{closeBrandMenu();closeSidebarOnMobile();}});
-function sendAssistance(prompt,id){
-  sshmeRequestId=id;
-  try{ui.prompt.value=prompt;ui.composer.requestSubmit();}
-  finally{sshmeRequestId=undefined;}
+function sendAssistance(prompt,context,requestId){
+  const ordinary=context.followUp===true&&requestId===undefined&&!context.proof?.manifest&&!context.proof?.images?.length;
+  if(sshmeSubmission||!ordinary&&(typeof requestId!=='string'||!requestId.startsWith('web-sshme-'))||typeof prompt!=='string'||!prompt.trim())return false;
+  // Only the synchronous submit receives the prepared body. A blocked submit
+  // leaves the original /sshme command in the composer, never plain text.
+  const submission={prompt,requestId,draft:context.text,followUp:context.followUp===true,accepted:false};
+  sshmeSubmission=submission;
+  try{ui.composer.requestSubmit();return submission.accepted;}
+  finally{sshmeSubmission=undefined;}
 }
-const sshmePanel=initSshme({
+sshmePanel=initSshme({
+  notify:toast,
   onOpen:()=>{closeBrandMenu();closeAgentMenu();closeSidebarOnMobile();ui.slash.classList.add('hidden');},
-  isCurrent:context=>context.activeId===activeId&&context.user===currentUser&&context.epoch===taskSelectionEpoch&&context.text===ui.prompt.value.trim()&&JSON.stringify(context.proof)===JSON.stringify(assistanceProof(attachments))&&connected&&!streaming&&!compacting&&!pendingOpenId&&!modelPending&&!contextPending,
-  onReady:(prompt,_ctx,id)=>sendAssistance(prompt,id),
+  isCurrent:context=>context.activeId===activeId&&context.user===currentUser&&context.epoch===taskSelectionEpoch&&context.text===ui.prompt.value.trim()&&JSON.stringify(context.proof)===JSON.stringify(assistanceProof(attachments))&&connected&&(context.followUp?opened&&historyReady&&context.connection===connectionEpoch:!streaming)&&!compacting&&!pendingOpenId&&!modelPending&&!contextPending,
+  beforeSend:(context,request)=>{
+    // Only the original, still-current composer may adopt an edited request.
+    // Keep the slash prefix if preparation fails or the first prompt is restored.
+    if(parseSshme(context.text)!==request){
+      ui.prompt.value='/sshme '+request;
+      context.text=ui.prompt.value.trim();
+      autoGrow();refreshComposer();
+    }
+    if(draftFiles.length)return '协助要求已保留，请关闭此窗口并从输入框发送，以便先上传附件。';
+    if(imagesDecoding()||filesAwaitingTransfer.length||uploads.some(u=>['uploading','finishing','failed'].includes(u.state)))
+      return '请先完成附件上传或移除失败附件，再确认发送。';
+  },
+  onReady:sendAssistance,
+  onResumed:context=>{
+    if(parseSshme(context.text)===''&&ui.prompt.value.trim()===context.text){
+      ui.prompt.value='';autoGrow();refreshComposer();
+    }
+    toast('仅本对话从下一轮起切回测试机。');
+  },
 });
 
 const skillPanel=initSkills({
@@ -4132,8 +4703,10 @@ function applyConversationSelection(id) {
     if(workspaceState?.conversations.find(c=>c.id===id)?.archived || workspaceState?.legacyArchived?.includes(id)){toast("请从对话菜单恢复后再打开");return false;}
     if(id===activeId&&opened){if(searchOpen)setSearchOpen(false);return false;}
   }
+  repositoryControls?.close();if(repositoryPicked)closeGitHubPicker();
   closeMenu();sshmeDraftId=null;
-  saveComposerDraft();disconnectExecution();clearPromptReceiptStatus();
+  if(!ui.pluginsModal.classList.contains('hidden'))closePlugins();
+  saveComposerDraft();disconnectExecution();clearPromptReceiptStatus();clearRecovery();
   preparingCreation=null;
   skillPanel.close();resetSlashCommands();skillReloadScope=null;
   setSearchOpen(false);closeTaskDetails();setWorkspaceOpen(false);closeDiffDialog();clearExtensionUi();
@@ -4227,6 +4800,7 @@ document.addEventListener('keydown', (event) => {
   if(event.isComposing || event.keyCode===229 || event.defaultPrevented)return;
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); newSession(); return; }
   if (event.key === 'Escape') {
+    if($('#github-accounts-dialog').open)return; // Native dialog handles Escape. Never stop the active turn here.
     if (!ui.pluginsModal.classList.contains('hidden')) { closePlugins(); return; }
     if (!ui.modal.classList.contains('hidden')) { ui.modalCancel.click(); return; }
     if (!$('#github-modal').classList.contains('hidden')) { closeGitHubPicker(); return; }
@@ -4237,6 +4811,7 @@ document.addEventListener('keydown', (event) => {
     if (!ui.taskDetails.classList.contains('hidden')) { closeTaskDetails(); ui.taskDetailsBtn.focus(); return; }
     if (!ui.slash.classList.contains('hidden')) { ui.slash.classList.add('hidden'); return; }
     if ($('#diff-dialog').open) { closeDiffDialog(true); return; }
+    if(document.querySelector('dialog[open]'))return; // Escape belongs to the open dialog, including queue and SSHME forms.
     if (workspaceDetailOpen) { closeWorkspaceDetail(); return; }
     if(skillPanel.isOpen()){skillPanel.close();return;}
     if(searchOpen){setSearchOpen(false);$('#search-open').focus();return;}
@@ -4271,8 +4846,41 @@ connect();
 
 
 // Project metadata stays on the VM. This panel extends the existing shell rather than replacing it.
+// Freeze the repository revision for every operation, including confirmations
+// and lazy per-file Diff reads. Older Hosts have no revision contract.
+function boundRepository(){
+  return repositoryRequest(()=>({
+    id:activeId,user:currentUser,epoch:taskSelectionEpoch,
+    revision:workspaceState?.capabilities?.taskRepositories?(currentTask()?.repositoryRevision??0):undefined,
+  }),workspaceApi);
+}
+function repositoryContext(){
+  const task=currentTask();
+  const enabled=workspaceState?.capabilities?.taskRepositories===true&&Boolean(task?.taskRoot&&task.projectId&&
+    task.workspaceKind==='project'&&!task.archived&&!task.workspaceRemoved&&!task.cleanupStarted&&task.creationState==='ready');
+  let blocked='';
+  if(enabled){
+    if(!connected||!opened||!historyReady)blocked='请等待对话连接完成';
+    else if(streaming||compacting||takeoverBusy()||task.runState==='running'||prBusy||uploadsBusy()||modelPending||thinkingPending||contextPending||speedPending)blocked='请等待当前操作结束';
+    else if(queuedPrompt||pendingDelivery||queueControls.hasPending||queuedRequests.size||sessions.find(s=>s.id===task.id)?.queued)blocked='还有待发消息，请先处理队列';
+  }
+  return {task,enabled,blocked,epoch:taskSelectionEpoch,user:currentUser,projects:workspaceState?.projects??[],forges:forgeCapabilities()};
+}
+repositoryControls=initTaskRepositories({
+  context:repositoryContext,request:workspaceApi,dialogs,confirm:askModal,copy:copyText,toast,
+  refresh:()=>loadWorkspace(),pick:(forge,onPicked)=>openGitHubPicker(forge,onPicked),
+  busy:id=>{
+    const previous=repositoryChangingId;
+    repositoryChangingId=id;refreshComposer();renderHeader();
+    // The Host retires the old socket. If it reconnected while the mutation
+    // was still pending, its normal open frame may have been held back.
+    if(!id&&previous===activeId&&connected&&!opened&&!pendingOpenId)void openSession(activeId).catch(e=>toast(e.message));
+  },
+  diff:()=>void showDiffDialog(null,{scope:'branch'}),
+});
 async function workspaceApi(value,{signal}={}) {
-  const r=await fetch('/api/workspace',{...(value ? {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(value)} : {}),...(signal?{signal}:{})});
+  const expectedScope=value?.action?.startsWith('github_')?{'x-coffee-expected-scope':encodeURIComponent(currentUser??'')}:{};
+  const r=await fetch('/api/workspace',{...(value ? {method:'POST',headers:{'content-type':'application/json',...expectedScope},body:JSON.stringify(value)} : {}),...(signal?{signal}:{})});
   const data=await r.json();if(!r.ok)throw Object.assign(new Error(data.error || '工作区请求失败'),{status:r.status});
   if(value&&['archive','delete'].includes(value.action)){invalidatePreview(value.id);if(value.id===activeId)historyReady=false;announceCacheClear('cache');}
   return data;
@@ -4296,7 +4904,13 @@ async function loadWorkspace() {
   try {
     const data=await workspaceApi();if(seq!==workspaceRequestSeq)return;
     applyDisplayMode(data.displayMode==='detailed'?'detailed':'compact');
-    const previous=workspaceState;workspaceState=data;takeoverControls.sync(currentTask());forkControls.sync();
+    const previous=workspaceState,before=currentTask();workspaceState=data;takeoverControls.sync(currentTask());forkControls.sync();
+    // Applies equally to mutations from another tab. A new attachment invalidates
+    // stale file grants, pending Diff requests, PR state and workspace details.
+    if(before&&currentTask()&&(before.repositoryRevision??0)!==(currentTask().repositoryRevision??0)){
+      closeDiffDialog();diffScope='branch';changeCardChecked='';changeCardEpoch++;
+      opened=false;navigation.select(activeId,{replace:true});return;
+    }
     if(opened)void refreshDesktopReceipt();
     for(const task of previous?.conversations||[])if(!data.conversations.some(c=>c.id===task.id))invalidatePreview(task.id);
     for(const task of data.conversations||[]){const saved=recentConversations.get(previewKey(task.id));if(saved&&saved.fingerprint!==previewFingerprint(task.id))invalidatePreview(task.id);}
@@ -4383,8 +4997,8 @@ $('#project-create-menu').addEventListener('keydown',event=>{
   const index=items.indexOf(document.activeElement);items[(index+(event.key==='ArrowDown'?1:items.length-1))%items.length]?.focus();
 });
 function closeProjectCreateMenu(){$('#project-create-menu')?.classList.add('hidden');$('#project-create')?.setAttribute('aria-expanded','false');}
-async function createGiteaProject(){
-  if(projectCreating || activeId || pendingOpenId)return;
+async function createGiteaProject(onPicked){
+  if(projectCreating || (activeId&&!onPicked) || pendingOpenId)return;
   projectCreating=true;renderProjectContext();
   const previousProject=ui.projectSelect.value,epoch=taskSelectionEpoch;
   try {
@@ -4392,7 +5006,9 @@ async function createGiteaProject(){
     if(!name || epoch!==taskSelectionEpoch)return;
     const project=await workspaceApi({action:'project',name});
     await loadWorkspace();
-    if(epoch===taskSelectionEpoch && !activeId && !pendingOpenId && $('#task-kind').value==='project' && ui.projectSelect.value===previousProject){
+    if(epoch!==taskSelectionEpoch)return;
+    if(onPicked)onPicked(project.id);
+    else if(epoch===taskSelectionEpoch && !activeId && !pendingOpenId && $('#task-kind').value==='project' && ui.projectSelect.value===previousProject){
       ui.projectSelect.value=project.id;
       ui.projectSelect.dispatchEvent(new Event('change'));
     }
@@ -4418,40 +5034,63 @@ function parseGitHubInput(text) {
   const match=/^(?:https?:\/\/[^/\s]+\/|git@[^:\s]+:)?([A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9._-]+?)(?:\.git)?(?:\/.*)?$/.exec(text.trim());
   return match ? match[1] : null;
 }
-async function openGitHubPicker(forge='github') {
+async function openGitHubPicker(forge='github',onPicked=null,{choice,query=''}={}) {
   closeProjectCreateMenu();
-  if(activeId || pendingOpenId || githubAdding)return;
+  if((activeId&&!onPicked) || pendingOpenId || githubAdding)return;
+  repositoryPicked=onPicked;
   repositoryPickerForge=forge;
-  const seq=++githubSeq,search=$('#github-search');
+  const seq=++githubSeq,search=$('#github-search'),select=$('#github-account-select');
+  const managed=forge==='github'&&workspaceState?.capabilities?.forges?.githubAccounts;
+  githubAccountId='';githubAccountRows=[];select.replaceChildren();
+  $('#github-account-row').hidden=!managed;
   $('#repository-create-gitea').classList.toggle('hidden',forge!=='gitea');
   $('#repository-create-gitea').disabled=projectCreating;
   $('#github-title').textContent=forge==='gitea'?'选择已有 Gitea 仓库':'添加 GitHub 仓库';
   search.placeholder=forge==='gitea'?'搜索仓库，或输入 owner/repo':'搜索仓库，或粘贴 owner/repo、仓库 URL';
   search.setAttribute('aria-label','搜索 '+FORGE_NAMES[forge]+' 仓库');
   $('#github-list').setAttribute('aria-label',FORGE_NAMES[forge]+' 仓库');
-  dialogs.show($('#github-modal'),closeGitHubPicker,search);search.value='';githubRepos=null;githubError='';renderGitHubPicker();
-  setTimeout(()=>search.focus(),0);
+  dialogs.show($('#github-modal'),closeGitHubPicker,search);search.value=query;githubRepos=null;githubError='';renderGitHubPicker();
   try{
-    const managed=forge==='github'&&workspaceState?.capabilities?.forges?.githubAccounts;
-    $('#github-account-row').hidden=!managed;
     if(managed){
-      const data=await githubAccountRequest({action:'list'});if(seq!==githubSeq)return;
-      githubAccountRows=data.accounts;const select=$('#github-account-select');select.replaceChildren();
-      const placeholder=document.createElement('option');placeholder.value='';placeholder.textContent='请选择 GitHub 账号';select.append(placeholder);
+      const data=await githubAccountRequest({action:'list'},currentUser);if(seq!==githubSeq)return;
+      githubAccountRows=data.accounts;
+      const placeholder=document.createElement('option');placeholder.value='';placeholder.textContent=data.accounts.length?'请选择 GitHub 账号':'尚未连接账号';select.append(placeholder);
       for(const account of data.accounts){const option=document.createElement('option');option.value=account.id;option.textContent=account.login;select.append(option);}
-      if(!data.accounts.some(a=>a.id===githubAccountId))githubAccountId='';select.value=githubAccountId;
-      if(!githubAccountId){githubRepos=[];githubError=data.accounts.length?'请先选择 GitHub 账号':'请先在「代码托管账号」中连接 GitHub';renderGitHubPicker();return;}
+      // A fresh picker can display the only account immediately. A disappeared
+      // choice must never silently switch a pending operation to another login.
+      if(choice===undefined&&data.accounts.length===1)githubAccountId=data.accounts[0].id;
+      else if(data.accounts.some(a=>a.id===choice))githubAccountId=choice;
+      select.value=githubAccountId;
+      if(!githubAccountId){
+        githubRepos=[];renderGitHubPicker();
+        (data.accounts.length?select:$('#github-account-manage')).focus();
+        return;
+      }
+      renderGitHubPicker();
     }
     const repos=await workspaceApi({action:forge+'_repos',...(managed?{accountId:githubAccountId}:{})});if(seq===githubSeq)githubRepos=Array.isArray(repos)?repos:[];
   }catch(e){if(seq===githubSeq){githubRepos=[];githubError=e.message;}}
   if(seq===githubSeq)renderGitHubPicker();
 }
-function closeGitHubPicker() { githubSeq++;dialogs.hide($('#github-modal')); }
+function closeGitHubPicker() {
+  githubSeq++;repositoryPicked=null;dialogs.hide($('#github-modal'));
+  githubAccountId='';githubAccountRows=[];githubRepos=null;githubError='';
+  $('#github-account-select').replaceChildren();$('#github-list').replaceChildren();$('#github-search').value='';
+}
 function renderGitHubPicker() {
   const list=$('#github-list'),query=$('#github-search').value.trim(),lower=query.toLowerCase(),repos=githubRepos || [];
+  // A successful add closes the picker while controls are disabled. Always
+  // reset the controls here, including the empty-list and account-choice paths.
+  $('#github-account-select').disabled=Boolean(githubAdding)||!githubAccountRows.length;
+  $('#github-account-manage').disabled=Boolean(githubAdding);
   $('#github-sub').textContent=githubRepos ? `${repos.length} 个可访问仓库` : '正在读取…';
   list.replaceChildren();
   if(!githubRepos){list.append(el('div','github-empty','正在读取所选账号可访问的 '+FORGE_NAMES[repositoryPickerForge]+' 仓库…'));return;}
+  if(!$('#github-account-row').hidden&&!githubAccountId&&!githubError){
+    $('#github-sub').textContent=githubAccountRows.length?'等待选择账号':'未连接';
+    list.append(el('div','github-empty',githubAccountRows.length?'请选择上方的 GitHub 账号以查看仓库。':'请点击「管理账号」连接 GitHub，授权后关闭账号管理即可继续。'));
+    return;
+  }
   const typed=repositoryPickerForge==='github'?(workspaceState?.capabilities?.forges?.githubAccounts&&!githubAccountId?null:parseGitHubInput(query)):(/^[A-Za-z0-9_][A-Za-z0-9_.-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(query)?query:null);
   if(typed && !repos.some(r=>r.fullName.toLowerCase()===typed.toLowerCase()))list.append(githubRow({fullName:typed,typed:true}));
   const matches=repos.filter(r=>!lower || r.fullName.toLowerCase().includes(lower) || (r.description || '').toLowerCase().includes(lower));
@@ -4473,25 +5112,26 @@ function githubRow(repo) {
     : [repo.defaultBranch ? '默认分支 '+repo.defaultBranch : '',repo.description || ''].filter(Boolean).join(' · ');
   row.append(title,badges,el('span','github-row-meta',meta));
   row.disabled=Boolean(githubAdding) || blocked;
-  $('#github-account-select').disabled=Boolean(githubAdding);
   row.title=blocked ? (repo.archived ? '仓库已归档' : '所选账号没有这个仓库的写权限，任务分支无法推送') : repo.fullName;
-  row.addEventListener('click',()=>void chooseGitHubRepo(repo));
+  const seq=githubSeq;
+  row.addEventListener('click',()=>{if(seq===githubSeq&&row.isConnected)void chooseGitHubRepo(repo);});
   return row;
 }
 async function chooseGitHubRepo(repo) {
   if(githubAdding)return;
-  if(repo.projectId){closeGitHubPicker();selectNewTaskProject(repo.projectId);return;}
-  const forge=repositoryPickerForge,seq=githubSeq,epoch=taskSelectionEpoch,previousProject=ui.projectSelect.value;
+  const picked=repositoryPicked??selectNewTaskProject;
+  if(repo.projectId){closeGitHubPicker();picked(repo.projectId);return;}
+  const forge=repositoryPickerForge,seq=githubSeq,epoch=taskSelectionEpoch,user=currentUser,previousProject=ui.projectSelect.value;
   githubAdding=repo.fullName;renderGitHubPicker();
   try {
     const project=await workspaceApi({action:forge+'_project',...(forge==='github'&&workspaceState?.capabilities?.forges?.githubAccounts?{accountId:githubAccountId}:{}),repository:repo.typed ? $('#github-search').value.trim() : repo.fullName});
-    githubAdding='';
+    if(currentUser!==user)return;
     const pickerUnchanged=seq===githubSeq;
     if(pickerUnchanged)closeGitHubPicker();
     await loadWorkspace();
-    if(pickerUnchanged && epoch===taskSelectionEpoch && ui.projectSelect.value===previousProject)selectNewTaskProject(project.id);
-    toast(FORGE_NAMES[forge]+' 仓库已添加：'+project.name);
-  }catch(e){toast(e.message);}
+    if(pickerUnchanged && currentUser===user && epoch===taskSelectionEpoch && ui.projectSelect.value===previousProject)picked(project.id);
+    if(currentUser===user)toast(FORGE_NAMES[forge]+' 仓库已添加：'+project.name);
+  }catch(e){if(currentUser===user)toast(e.message);}
   finally{githubAdding='';if(!$('#github-modal').classList.contains('hidden'))renderGitHubPicker();}
 }
 function selectNewTaskProject(id) {
@@ -4500,10 +5140,24 @@ function selectNewTaskProject(id) {
 }
 $('#repository-create-gitea').addEventListener('click',()=>{
   if(repositoryPickerForge!=='gitea' || githubAdding || projectCreating)return;
-  closeGitHubPicker();void createGiteaProject();
+  const picked=repositoryPicked;closeGitHubPicker();void createGiteaProject(picked);
 });
-$('#github-account-select').addEventListener('change',()=>{if(githubAdding)return;githubAccountId=$('#github-account-select').value;void openGitHubPicker('github');});
-$('#github-account-manage').addEventListener('click',()=>{closeGitHubPicker();githubAccountManager.open();});
+$('#github-account-select').addEventListener('change',event=>{
+  if(githubAdding||event.target.disabled||$('#github-account-row').hidden)return;
+  void openGitHubPicker('github',repositoryPicked,{choice:event.target.value,query:$('#github-search').value});
+});
+$('#github-account-manage').addEventListener('click',()=>{
+  if(githubAdding||$('#github-account-row').hidden)return;
+  const picked=repositoryPicked,user=currentUser,epoch=taskSelectionEpoch;
+  const options={choice:githubAccountId||undefined,query:$('#github-search').value};
+  closeGitHubPicker();
+  const seq=githubSeq,dialog=$('#github-accounts-dialog');
+  const resume=()=>{
+    if(seq===githubSeq&&user===currentUser&&epoch===taskSelectionEpoch)void openGitHubPicker('github',picked,options);
+  };
+  githubAccountManager.open();
+  if(dialog.open)dialog.addEventListener('close',resume,{once:true});else resume();
+});
 $('#github-search').addEventListener('input',renderGitHubPicker);
 $('#github-search').addEventListener('keydown',event=>{
   if(event.key==='Enter'){event.preventDefault();$('#github-list').querySelector('.github-row:not(:disabled)')?.click();}
@@ -4536,10 +5190,10 @@ function renderSyncState() {
 async function refreshWorkspaceStatus() {
   if(!activeId)return;
   if(statusRequest?.isCurrent())return statusRequest.promise;
-  const id=activeId,isCurrent=captureSelection();
+  const repo=boundRepository(),selected=captureSelection(),isCurrent=()=>selected()&&repo.current();
   const request={isCurrent,promise:null};
   request.promise=(async()=>{
-    try{const value=await workspaceApi({action:'status',id});if(!isCurrent())return;workspaceSync=value;}
+    try{const value=await repo.call({action:'status'});if(!isCurrent())return;workspaceSync=value;}
     catch(e){if(!isCurrent())return;workspaceSync={...workspaceSync,state:'unknown',error:e.message};}
     renderSyncState();renderProjectContext();
   })();
@@ -4547,16 +5201,16 @@ async function refreshWorkspaceStatus() {
   try{return await request.promise;}finally{if(statusRequest===request)statusRequest=null;}
 }
 $('#checkpoint-workspace').addEventListener('click',async()=>{
-  const id=activeId;if(!id)return toast('请先打开代码对话');
+  const id=activeId,repo=boundRepository();if(!id)return toast('请先打开代码对话');
   try {
-    const changes=await workspaceApi({action:'changes',id}),paths=changes?.checkpointPaths || [];
+    const changes=await repo.call({action:'changes'}),paths=changes?.checkpointPaths || [];
     if(id!==activeId)return;
     let result;
-    if(!paths.length)result=await workspaceApi({action:'sync',id});
+    if(!paths.length)result=await repo.call({action:'sync'});
     else{
       const message=await askModal({title:'创建并推送 Checkpoint',text:`将提交当前任务 ${id} 的 ${paths.length} 个文件；私密路径不会包含。`,input:'checkpoint: work in progress',okLabel:'提交并推送'});
-      if(!message || id!==activeId)return;
-      result=await workspaceApi({action:'checkpoint',id,paths,message});
+      if(!message || !repo.current())return;
+      result=await repo.call({action:'checkpoint',paths,message});
     }
     if(id!==activeId)return;workspaceSync=result;renderSyncState();await refreshWorkspaceChanges(false);toast('提交已由远端 SHA 确认');
   }catch(e){if(id===activeId){await refreshWorkspaceStatus();toast(e.message);}}
@@ -4567,14 +5221,14 @@ function defaultPullRequestTitle() {
   return title && title!=='新对话' ? title.slice(0,120) : 'PI Coffee Conversation changes';
 }
 async function createPullRequest() {
-  const id=activeId,task=currentTask();
+  const id=activeId,task=currentTask(),repo=boundRepository();
   if(!id || !task || task.workspaceKind==='chat')return toast('请先打开代码任务');
   if(task.pullRequest?.url){window.open(task.pullRequest.url,'_blank','noopener,noreferrer');return;}
   if(prBusy)return;
   if(streaming)return toast('请等待当前轮次结束，再创建 PR');
   prBusy='检查改动…';renderStripActions();
   try {
-    const [changes,status]=await Promise.all([workspaceApi({action:'changes',id}),workspaceApi({action:'status',id})]);
+    const [changes,status]=await Promise.all([repo.call({action:'changes'}),repo.call({action:'status'})]);
     if(id!==activeId)return;
     const blocked={behind:'远端分支比本地新，请先在 VM 同步后再创建 PR',diverged:'本地与远端分支已分叉，请先在 VM 处理后再创建 PR',branch_mismatch:'Checkout 不在任务分支上，已暂停推送'}[status.state];
     if(blocked)throw new Error(blocked);
@@ -4582,15 +5236,15 @@ async function createPullRequest() {
     const text=paths.length ? `将先提交并推送 ${paths.length} 个文件（Checkpoint），再创建 ${forge} PR。私密路径不会包含。`
       : unpushed ? `将先推送任务分支，再创建 ${forge} PR。` : `为当前任务分支创建 ${forge} PR；合并在 ${forge} 中完成。`;
     prBusy='';renderStripActions();
-    const title=await askModal({title:'创建 PR',text,input:defaultPullRequestTitle(),okLabel:'创建 PR'});
-    if(!title || id!==activeId)return;
+    const title=await askModal({title:'创建 PR',text:[taskProject(task)?.name,task.branch].filter(Boolean).join(' · ')+' → '+repositoryBase(task)+'\n'+text,input:defaultPullRequestTitle(),okLabel:'创建 PR'});
+    if(!title || !repo.current())return;
     if(streaming)return toast('Agent 正在运行，已取消创建 PR');
     prBusy=paths.length ? '提交中…' : unpushed ? '推送中…' : '创建中…';renderStripActions();
-    if(paths.length)workspaceSync=await workspaceApi({action:'checkpoint',id,paths,message:title});
-    else if(unpushed)workspaceSync=await workspaceApi({action:'sync',id});
+    if(paths.length)workspaceSync=await repo.call({action:'checkpoint',paths,message:title});
+    else if(unpushed)workspaceSync=await repo.call({action:'sync'});
     if(id===activeId)renderSyncState();
     prBusy='创建中…';renderStripActions();
-    const pr=await workspaceApi({action:'pull_request',id,title});
+    const pr=await repo.call({action:'pull_request',title});
     await loadWorkspace();
     toast(`PR #${pr.number} 已创建 · 点「PR #${pr.number}」在 ${forge} 打开`);
   }catch(e){toast(e.message);if(id===activeId)await refreshWorkspaceStatus();}
@@ -4617,6 +5271,7 @@ function fileEndpoint(route,path,version) {
   const u=new URL('/api/localsend/v2/'+route,transfer.url);u.search=new URLSearchParams({scope:transfer.scope,token:transfer.token,...(path===undefined?{}:{path}),...(version?{version}:{})});return u.href;
 }
 function currentTask() { return workspaceState?.conversations.find(c=>c.id===activeId) || null; }
+function repositoryBase(task){return task?.repositoryBaseBranch||taskProject(task)?.branch||'默认分支';}
 function taskProject(task) { return workspaceState?.projects.find(p=>p.id===task?.projectId) || null; }
 // Strip right side: "+A −D ›" (task branch vs base) opens the Diff; 创建 PR / PR #N ↗.
 function renderStripActions(task=currentTask()) {
@@ -4631,7 +5286,7 @@ function renderStripActions(task=currentTask()) {
     const del=files.reduce((sum,file)=>sum+(typeof file.deletions==='number' ? file.deletions : 0),0);
     $('#branch-diff-add').textContent=add ? '+'+add : '';$('#branch-diff-del').textContent=del ? '−'+del : '';
     $('#branch-diff-files').textContent=add || del ? '' : files.length+' 个文件';
-    diff.title='查看改动（任务分支 vs 基线分支）';
+    diff.title='查看改动（任务分支 vs '+repositoryBase(task)+'）';
     diff.setAttribute('aria-label',`查看改动：${files.length} 个文件，新增 ${add} 行，删除 ${del} 行`);
   }else{
     $('#branch-diff-add').textContent=$('#branch-diff-del').textContent='';
@@ -4664,10 +5319,11 @@ async function refreshWorkspaceChanges(announce=true) {
   if(announce)toast('正在读取改动与检查结果…');
   if(workspaceState.conversations.find(c=>c.id===activeId)?.workspaceKind==='chat'){workspaceChanges=null;selectedChangedPath=null;renderWorkspaceSummary();renderWorkspaceList();return null;}
   if(changesRequest?.isCurrent())return changesRequest.promise;
-  const id=activeId,isCurrent=captureSelection();
+  const repo=boundRepository(),selected=captureSelection(),isCurrent=()=>selected()&&repo.current();
   const request={isCurrent,promise:null};
   request.promise=(async()=>{
-    const changes=await workspaceApi({action:'changes',id});if(!isCurrent())return null;workspaceChanges=changes;
+    let changes;try{changes=await repo.call({action:'changes'});}catch(error){if(!isCurrent())return null;throw error;}
+    if(!isCurrent())return null;workspaceChanges=changes;
     if(selectedChangedPath && !workspaceChanges.files.some(file=>file.path===selectedChangedPath))selectedChangedPath=null;
     renderWorkspaceSummary();renderWorkspaceList();return workspaceChanges;
   })();
@@ -4726,7 +5382,7 @@ async function maybeRenderChangesCard(force=false) {
   if(!force && checked===changeCardChecked)return;
   const epoch=++changeCardEpoch;
   let data;
-  try{data=await workspaceApi({action:'changes',id,scope:'turn'});}catch{data=null;}
+  try{data=await boundRepository().call({action:'changes',scope:'turn'});}catch{data=null;}
   if(id!==activeId || selection!==taskSelectionEpoch || epoch!==changeCardEpoch || streaming)return;
   // A settlement message can arrive just before the Host seals the new trees.
   changeCardChecked=force && data?.running?'':checked;
@@ -4845,7 +5501,7 @@ function diffScopeInfo(data) {
     const target=data.source==='last' || data.source==='legacy'?shortSha(data.target):'当前工作区';
     return `${turnStatus(data)}\n快照 ${shortSha(data.base)} → ${target}`;
   }
-  return `${data.branch}\n基线 ${shortSha(data.base)} · 目标 ${shortSha(data.target)}\n${data.stale?'远端刷新失败 · 基线可能陈旧':'刷新 '+clockTime(data.refreshedAt)}`;
+  return `${data.branch} → ${repositoryBase(currentTask())}\n基线 ${shortSha(data.base)} · 目标 ${shortSha(data.target)}\n${data.stale?'远端刷新失败 · 基线可能陈旧':'刷新 '+clockTime(data.refreshedAt)}`;
 }
 function renderDiffScope() {
   const turn=turnScopeState();
@@ -4888,8 +5544,9 @@ function renderWorkspaceDiff(data, focusPath=null, {preserve=false}={}) {
   const id=activeId,scope=data.scope,base=data.base;
   // Only send coordinates from the Host response that supplied this file list.
   const revision=scope==='turn'?{repositoryId:data.repositoryId,target:data.target}:{};
-  const loadFile=(path,extra={})=>workspaceApi({action:'change_file',id,scope,base,...revision,path,...extra});
-  getDiffView().render(data,{taskId:JSON.stringify([currentUser,id]),layout:reviewLayout,theme:document.documentElement.dataset.theme==='dark' ? 'dark' : 'light',loadFile,focusPath,preserve});
+  const repo=boundRepository();
+  const loadFile=(path,extra={})=>repo.call({action:'change_file',scope,base,...revision,path,...extra});
+  getDiffView().render(data,{taskId:JSON.stringify([currentUser,id,currentTask()?.repositoryKey??'primary']),layout:reviewLayout,theme:document.documentElement.dataset.theme==='dark' ? 'dark' : 'light',loadFile,focusPath,preserve});
   syncCollapseToggle();
 }
 function showDiffMessage(node) {
@@ -4898,14 +5555,14 @@ function showDiffMessage(node) {
   $('#diff-content').replaceChildren(node);
 }
 async function readTurnDiff(id,repositoryId,signal) {
-  const params={action:'changes',id,scope:'turn'};
-  try{return await workspaceApi({...params,repositoryId},{signal});}
+  const params={action:'changes',scope:'turn'},repo=boundRepository();
+  try{return await repo.call({...params,repositoryId},{signal});}
   catch(error){
     // A newer turn may no longer include the selected repository. Only the
     // list can be reselected. A file read must never silently cross repos.
     if(!repositoryId || signal.aborted || error.status!==409 ||
        error.message!=='Review repository unavailable; refresh the Diff')throw error;
-    const current=await workspaceApi(params,{signal});
+    const current=await repo.call(params,{signal});
     return {...current,notice:['此前选中的仓库已不可用，已重新读取最近改动。',current.notice].filter(Boolean).join(' ')};
   }
 }

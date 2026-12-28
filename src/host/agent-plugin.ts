@@ -16,6 +16,7 @@ export interface AgentContext {
   codexFactory(task:Conversation,cwd:string):Promise<AgentSessionFactory|undefined>;
 }
 export interface AgentOpen {
+  selectedPi?:AgentSessionFactory;
   task:Conversation;
   sessionId:string;
   cwd:string;

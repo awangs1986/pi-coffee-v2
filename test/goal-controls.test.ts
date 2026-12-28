@@ -26,3 +26,43 @@ it('does not replay an uncertain goal mutation and refreshes only the current co
  reply(frames.at(-1),null,'b');expect(root.hidden).toBe(true);
  controls.reset();expect(root.textContent).not.toContain(goal.objective);
 });
+
+it.each(['active','paused','blocked','usageLimited','budgetLimited','complete'])('cancels only the confirmed %s goal, without abort or replay',state=>{
+ document.documentElement.innerHTML=readFileSync('public/index.html','utf8');
+ const frames:any[]=[];
+ const root=document.querySelector<HTMLElement>('#goal-status')!;
+ const controls=initGoalControls({root,send:(frame:any)=>{frames.push(frame);return true;},requestId:()=>String(frames.length),details:()=>{}});
+ controls.opened('a');
+ controls.receive({type:'agent_command_result',name:'goal',requestId:'0',sessionId:'a',text:JSON.stringify({goal:{objective:'release',status:state}})});
+ const clear=root.querySelector<HTMLButtonElement>('#goal-clear')!;
+ const toggle=root.querySelector<HTMLButtonElement>('#goal-toggle')!;
+ expect(toggle.hidden).toBe(['budgetLimited','complete'].includes(state));
+ expect(clear.hidden).toBe(false);
+ controls.availability(false);clear.click();expect(frames).toHaveLength(1);
+ controls.availability(true);clear.click();clear.click();toggle.click();
+ expect(frames.map(frame=>[frame.type,frame.args])).toEqual([['agent_command',''],['agent_command','clear']]);
+ expect(root.hidden).toBe(false);
+ controls.receive({type:'agent_command_result',name:'goal',requestId:'1',sessionId:'a',text:'{"goal":null}'});
+ expect(root.hidden).toBe(true);
+ expect(clear.hidden).toBe(true);
+ controls.reset();
+});
+
+it('retires old menu actions with their conversation, including when the next goal has the same text',()=>{
+ document.documentElement.innerHTML=readFileSync('public/index.html','utf8');
+ const frames:any[]=[];
+ const root=document.querySelector<HTMLElement>('#goal-status')!;
+ const controls=initGoalControls({root,send:(frame:any)=>{frames.push(frame);return true;},requestId:()=>String(frames.length),details:()=>{}});
+ const open=(id:string)=>{
+  controls.opened(id);
+  controls.event({type:'goal_updated',goal:{objective:'release',status:'active'}});
+ };
+ open('a');
+ const menu=document.createElement('div');
+ const dispose=controls.mount(menu);
+ const stale=menu.querySelector<HTMLButtonElement>('[data-goal-action=clear]')!;
+ controls.reset();open('b');
+ stale.click();
+ expect(frames.map(f=>f.args)).toEqual(['','']);
+ dispose();controls.reset();
+});

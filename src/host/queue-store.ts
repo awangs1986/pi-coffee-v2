@@ -3,7 +3,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {mkdir,open,readFile,rename,stat,unlink} from 'node:fs/promises';
 import {join} from 'node:path';
 import type {ImageInput,QueueItem} from '../shared/protocol.js';
-export type StoredInput=QueueItem&{target?:string;images?:ImageInput[];requestId?:string};
+export type StoredInput=QueueItem&{delivery?:"unsent"|"unknown";target?:string;images?:ImageInput[];requestId?:string};
 export class QueueStore {
  constructor(private readonly root:string,private readonly writerFence?:WriterAdmissionFence,private readonly generation?:(id:string)=>Promise<string|undefined>){}
  private path(id:string){return join(this.root,createHash('sha256').update(id).digest('hex')+'.json');}
@@ -16,6 +16,9 @@ export class QueueStore {
   const ids=new Set<string>();let textBytes=0,imageBytes=0;
   for(const row of data.rows){
    if(!row||typeof row.id!=='string'||ids.has(row.id)||typeof row.text!=='string'||!Number.isSafeInteger(row.revision)||row.revision<1||!['pending','sending','failed'].includes(row.status)||row.readOnly||row.requestId!==undefined&&typeof row.requestId!=='string')throw Error('Invalid recovered queue row');
+   if(row.delivery!==undefined&&!['unsent','unknown'].includes(row.delivery)||
+      row.held!==undefined&&(row.held!==true||row.status!=='failed'||row.delivery==='unknown')||
+      row.target!==undefined&&typeof row.target!=='string'||row.error!==undefined&&typeof row.error!=='string')throw Error('Invalid recovered queue delivery');
    ids.add(row.id);textBytes+=Buffer.byteLength(row.text);
    if(row.images!==undefined){if(!Array.isArray(row.images))throw Error('Invalid recovered images');for(const image of row.images){if(image.type!=='image'||typeof image.data!=='string'||typeof image.mimeType!=='string'||!image.mimeType.startsWith('image/'))throw Error('Invalid recovered image');imageBytes+=image.data.length;}}
   }

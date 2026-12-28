@@ -1,5 +1,6 @@
 import {existsSync} from 'node:fs';
-import {mkdtemp,mkdir,rm} from 'node:fs/promises';
+import {remoteResult} from './lib/remote-p0.mjs';
+import {mkdtemp,mkdir,rm,readFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
 import {spawn,execFile} from 'node:child_process';
@@ -33,7 +34,8 @@ try {
   if(process.platform!=='win32')throw Error('R10 acceptance requires native Windows');
   console.log('R10 native Windows integration only. The full release matrix remains separate.');
   const cases=['coffee-tools','desktop-r10','r10-delivery','runner-native','runner-only','runner-desktop-permission',
-    'coffee-projections','runners-ui','sshme-ui','composer-diff'];
+    'coffee-projections','runners-ui','sshme-ui','composer-diff','sshme-desktop-grant',
+    'sshme-assist-cli','sshme-desktop-integration','desktop-sshme-provider','desktop-artifacts','codex-sshme-mode'];
   // Node 26 provides storage globals without a backing store. Use jsdom's
   // storage inside the browser tests, without touching the system settings.
   const env=Number(process.versions.node.split('.')[0])>=26
@@ -51,7 +53,11 @@ try {
    excludedTests.push('--exclude','test/**/*mishu*.test.ts');
   }
   const retryTests=process.argv.includes('--retry-transient-tests')?['--retry','2']:[];
-  if(!code)code=await run(['node_modules/vitest/vitest.mjs','run',...excludedTests,...retryTests]);
+  const receipt=join(root,'suite.json');
+  const report=process.env.PI_COFFEE_REMOTE_P0==='1'?
+    ['--reporter=default','--reporter=json','--outputFile.json='+receipt]:[];
+  if(!code)code=await run(['node_modules/vitest/vitest.mjs','run',...excludedTests,...retryTests,...report]);
+  if(!code&&report.length)console.log('COFFEE_REMOTE_P0 '+JSON.stringify(remoteResult(JSON.parse(await readFile(receipt,'utf8')))));
   if(!code&&isolatedTemp)code=await run([...isolation,process.execPath,'node_modules/vitest/vitest.mjs','run','test/runtime-temp.test.ts','--maxWorkers','1'],'/usr/bin/unshare');
   if(!code)code=await run(['scripts/check-browser.mjs']);
  }

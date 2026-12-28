@@ -1,7 +1,5 @@
 import {createHash} from 'node:crypto';
-import {constants} from 'node:fs';
-import {mkdir,lstat,open,realpath} from 'node:fs/promises';
-import {join,resolve} from 'node:path';
+import {openReceiptStore} from './receipt-store.js';
 import type {DatabaseSync} from 'node:sqlite';
 import type {Withdrawal} from '@pi-coffee/desktop-provider';
 import type {DesktopBinding,DesktopReply} from './desktop-provider.js';
@@ -69,19 +67,7 @@ const snapshot=(state:State):DesktopSnapshot=>{const {turn:_,...rest}=state;retu
 export class DesktopJournal {
  private constructor(private db:DatabaseSync){}
  static async open(root:string){
-  const dir=resolve(root,'host-receipts');
-  await mkdir(dir,{recursive:true,mode:0o700});
-  const info=await lstat(dir);
-  if(!info.isDirectory()||await realpath(dir)!==dir||
-    process.platform!=='win32'&&(info.uid!==process.getuid?.()||info.mode&0o077))throw Error('unsafe_receipt_directory');
-  const file=join(dir,'desktop.sqlite');
-  const fd=await open(file,constants.O_CREAT|constants.O_RDWR|(constants.O_NOFOLLOW??0),0o600);
-  try{
-   const s=await fd.stat();
-   if(!s.isFile()||s.nlink!==1||process.platform!=='win32'&&(s.uid!==process.getuid?.()||s.mode&0o077))throw Error('unsafe_receipt_file');
-  }finally{await fd.close();}
-  const {DatabaseSync}=await import('node:sqlite');
-  const db=new DatabaseSync(file);
+  const db=await openReceiptStore(root,'desktop');
   try{
    db.exec(`PRAGMA synchronous=FULL;
     CREATE TABLE IF NOT EXISTS device (target TEXT PRIMARY KEY, state TEXT NOT NULL);

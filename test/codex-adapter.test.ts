@@ -3,13 +3,14 @@ import {HostSessionRegistry} from '../src/host/session.js';
 import { HostServer } from '../src/host/server.js';
 import { WebSocket } from 'ws';
 import { once } from 'node:events';
-import { mkdirSync, chmodSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, chmodSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodexSessionFactory, projectTurns } from "../src/host/codex-adapter.js";
 import type { PiSession } from "../src/host/pi-adapter.js";
+import { DeliveryCancelledError } from "../src/host/agent-adapter.js";
 
 const fixture = fileURLToPath(new URL("./fixtures/fake-codex-app-server.mjs", import.meta.url));
 
@@ -241,6 +242,17 @@ describe("Codex app-server adapter", () => {
     const requests=readFileSync(join(b.codexHome,'history-requests.jsonl'),'utf8').trim().split('\n').map(x=>JSON.parse(x));expect(requests).toEqual([expect.objectContaining({limit:5,sortDirection:'desc',itemsView:'full'})]);
     const older=await resumed.getHistoryPage!(recent.olderCursor!);expect(older.entries.filter(e=>e.kind==='assistant').map(e=>e.id)).toEqual(['m-110','m-111','m-112','m-113','m-114']);
     expect((await resumed.getHistory()).entries.filter(e=>e.kind==='assistant')).toHaveLength(120);
+  });
+
+  it('detaches an in-flight recent-page reply without losing the next history read or its native binding',async()=>{
+    const session=await setup().factory().create({sessionId:'cancel-page'});
+    const binding=session.getHistoryBinding!();
+    const controller=new AbortController();
+    const stale=session.getHistoryPage!(undefined,controller.signal);
+    controller.abort(Error('history_page_expired'));
+    await expect(stale).rejects.toThrow('history_page_expired');
+    expect(await session.getHistoryPage!()).toMatchObject({entries:[],olderCursor:null,coverage:'recent'});
+    expect(session.getHistoryBinding!()).toBe(binding);
   });
 
   it("bounds a silent native model lookup without killing the live conversation",async()=>{
@@ -853,6 +865,100 @@ describe("Codex app-server adapter", () => {
     await session.respondUi({ id: String(ask2.id), confirmed: true });
     await rec2.until(settled);
     expect(rec2.events.find((event) => event.type === "tool_execution_end")).toMatchObject({ isError: false });
+  });
+
+  it('cancels before any native input when Stop arrives during asynchronous preparation',async()=>{
+    const b=setup(),session=await b.factory().create({sessionId:'stop-before-send'}),events=recorder(session);
+    const prompt=expect(session.prompt('must not start')).rejects.toBeInstanceOf(DeliveryCancelledError);
+    await session.abort();
+    await prompt;
+    expect(existsSync(join(b.codexHome,'fake-input.json'))).toBe(false);
+    expect(events.events.filter(e=>e.type==='agent_start'||settled(e))).toHaveLength(0);
+    await session.prompt('explicit next turn');await events.until(settled);
+    expect(text(events.events)).toBe('echo: explicit next turn');
+  });
+
+  it('never borrows an unrelated same-thread turn that starts before local dispatch',async()=>{
+    const b=setup(),session=await b.factory().create({sessionId:'stop-unrelated-turn'}),events=recorder(session);
+    writeFileSync(join(b.codexHome,'fake-skills.json'),JSON.stringify([{cwd:b.cwd,skills:[]}]));
+    writeFileSync(join(b.codexHome,'hold-skills'),'1');
+    writeFileSync(join(b.codexHome,'external-during-skills'),'1');
+    const prompt=expect(session.prompt('$example pending')).rejects.toBeInstanceOf(DeliveryCancelledError);
+    await events.until(e=>e.type==='agent_start');
+    await expect(session.steer('do not redirect')).rejects.toBeInstanceOf(DeliveryCancelledError);
+    await expect(session.abort()).rejects.toThrow(/unconfirmed/i);
+    writeFileSync(join(b.codexHome,'allow-skills'),'1');await prompt;
+    expect(existsSync(join(b.codexHome,'fake-input.json'))).toBe(false);
+    expect(existsSync(join(b.codexHome,'interrupt-log'))).toBe(false);
+    expect(existsSync(join(b.codexHome,'steer-log'))).toBe(false);
+  });
+
+  it.each(['receipt','notification'])('stops the original parent exactly once when its first identity arrives by %s',async order=>{
+    const b=setup(),session=await b.factory().create({sessionId:'stop-in-flight'}),events=recorder(session);
+    const path=(name:string)=>join(b.codexHome,name);
+    const prompt=session.prompt('fixture:stop-before-'+order);
+    await expect.poll(()=>existsSync(path('start-waiting'))).toBe(true);
+    const target=JSON.parse(readFileSync(path('start-waiting'),'utf8'));
+    let confirmed=false;
+    const aborted=Promise.all([session.abort(),session.abort()]).then(()=>{confirmed=true;});
+    await session.getModels(); // Fence child notifications and premature interrupts.
+    expect(confirmed).toBe(false);
+    expect(existsSync(path('interrupt-log'))).toBe(false);
+    expect(events.events.some(e=>e.type==='subagent_count')).toBe(true);
+    writeFileSync(path('allow-start-id'),'1');
+    await aborted;
+    await session.abort();
+    expect(readFileSync(path('interrupt-log'),'utf8').trim().split('\n').map(s=>JSON.parse(s))).toEqual([target]);
+    expect(events.events.filter(settled)).toHaveLength(0);
+    writeFileSync(path('allow-start-other'),'1');
+    expect(await prompt).toEqual({nativeRunId:target.turnId});
+    await expect(events.until(settled)).resolves.toMatchObject({aborted:true});
+    expect(text(events.events)).toBe('');
+    const next=recorder(session);await session.prompt('another turn');await next.until(settled);
+    expect(text(next.events)).toBe('echo: another turn');
+  });
+
+  it('does not acknowledge Stop on an unidentified native start or carry that Stop into a later turn',async()=>{
+    const b=setup(),session=await b.factory().create({sessionId:'unknown-start'}),events=recorder(session);
+    const prompt=expect(session.prompt('fixture:stop-before-unknown')).rejects.toThrow(/unconfirmed/i);
+    await expect.poll(()=>existsSync(join(b.codexHome,'start-waiting'))).toBe(true);
+    const stop=expect(session.abort()).rejects.toThrow(/unconfirmed/i);
+    writeFileSync(join(b.codexHome,'allow-start-id'),'1');
+    await stop;await prompt;
+    expect(events.events.filter(settled)).toHaveLength(0);
+    await session.prompt('manual next turn');await events.until(settled);
+    expect(text(events.events)).toBe('echo: manual next turn');
+    expect(existsSync(join(b.codexHome,'interrupt-log'))).toBe(false);
+  });
+
+  it('does not settle or replay an interrupt when its receipt identifies another turn',async()=>{
+    const b=setup(),session=await b.factory().create({sessionId:'mismatched-stop'}),events=recorder(session);
+    await session.prompt('fixture:late-completion');await events.until(e=>e.type==='agent_start');
+    writeFileSync(join(b.codexHome,'mismatched-stop'),'1');
+    await expect(session.abort()).rejects.toThrow(/unconfirmed/i);
+    await expect(session.abort()).rejects.toThrow(/unconfirmed/i);
+    expect(readFileSync(join(b.codexHome,'interrupt-log'),'utf8').trim().split('\n')).toHaveLength(1);
+    expect(events.events.filter(settled)).toHaveLength(0);
+    writeFileSync(join(b.codexHome,'release-current-turn'),'1');await events.until(settled);
+  });
+
+  it('never converts a stale steer into a prompt or delivers it to a replacement turn after skill discovery',async()=>{
+    const b=setup(),session=await b.factory().create({sessionId:'steer-generation'}),events=recorder(session);
+    await expect(session.steer('no parent')).rejects.toBeInstanceOf(DeliveryCancelledError);
+    expect(existsSync(join(b.codexHome,'fake-input.json'))).toBe(false);
+    await session.prompt('fixture:late-completion');await events.until(e=>e.type==='agent_start');
+    writeFileSync(join(b.codexHome,'fake-skills.json'),JSON.stringify([{cwd:b.cwd,skills:[]}]));
+    writeFileSync(join(b.codexHome,'hold-skills'),'1');
+    const steer=expect(session.steer('$example late')).rejects.toBeInstanceOf(DeliveryCancelledError);
+    await expect.poll(()=>existsSync(join(b.codexHome,'skills-waiting'))).toBe(true);
+    writeFileSync(join(b.codexHome,'release-current-turn'),'1');await events.until(settled);
+    const next=recorder(session);await session.prompt('run delayed final tracking');await next.until(e=>e.type==='agent_start');
+    writeFileSync(join(b.codexHome,'allow-skills'),'1');await steer;
+    expect(existsSync(join(b.codexHome,'steer-log'))).toBe(false);
+    await expect(session.steer('fixture:wrong-steer-receipt')).rejects.toThrow(/unconfirmed/i);
+    expect(next.events.some(e=>e.type==='queue_update')).toBe(false);
+    writeFileSync(join(b.codexHome,'allow-final'),'1');writeFileSync(join(b.codexHome,'allow-terminal'),'1');
+    await next.until(settled);
   });
 
   it("aborts a running turn and flushes follow-ups after the turn ends", async () => {

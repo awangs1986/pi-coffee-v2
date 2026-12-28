@@ -136,3 +136,38 @@ it('forwards fresh disk-backup health and the last completed date only to the au
     await rm(root,{recursive:true,force:true});
   }
 });
+
+it('lists installed and selected plugins on Web without loading a user slot, model or device',async()=>{
+ let starts=0;
+ const factory={list:async()=>[],delete:async()=>false,create:async()=>{starts++;throw Error('No model');}};
+ const host=new HostServer({port:0,token:'fixture',factory,requireUser:true,
+  scopeForUser:()=>{starts++;throw Error('No task scope');},
+  pluginProvenance:async()=>[
+    {name:'pi-coffee-lsp',state:'override',installedVersion:'1.0.0',effectiveVersion:'2.0.0',privatePath:'/private/root'},
+    {name:'pi-coffee-mishu',state:'conditional',installedVersion:'0.4.0-experience.3',effectiveVersion:'0.4.0-experience.3'},
+  ],desktopProvider:{id:'desktop-runner',version:'0.13.2',capabilities:[],open:async()=>{starts++;throw Error('No device');}}});
+ await host.start();
+ const web=new WebServer({port:0,hostUrl:'ws://127.0.0.1:'+host.address().port+'/host',
+   hostToken:'fixture',allowUnauthenticated:true,defaultUser:'alice'});
+ try{
+  await web.start();
+  const url='http://127.0.0.1:'+web.address().port+'/api/plugins';
+  const response=await fetch(url,{headers:{'x-pi-coffee-user':'someone-else'}});
+  expect(response.status).toBe(200);
+  expect(response.headers.get('cache-control')).toBe('no-store');
+  const body=await response.json();
+  expect(body.userScope).toBe('alice');
+  expect(body.plugins).toEqual(expect.arrayContaining([
+    expect.objectContaining({id:'pi-coffee-lsp',source:'override',scope:'host',installedVersion:'1.0.0',effectiveVersion:'2.0.0',dependencies:['pi']}),
+    expect.objectContaining({id:'desktop-runner',state:'selected',effectiveVersion:'0.13.2',management:'maintenance'}),
+    expect.objectContaining({id:'runner.inspect',source:'builtin'}),
+    expect.objectContaining({id:'context-handoff',state:'unknown'}),
+  ]));
+  const mishu=body.plugins.find((item:{id:string})=>item.id==='pi-coffee-mishu');
+  expect(mishu.state).toBe('disabled');
+  expect(mishu).not.toHaveProperty('effectiveVersion');
+  expect(JSON.stringify(body)).not.toContain('/private/');
+  expect((await fetch(url,{method:'POST'})).status).toBe(405);
+  expect(starts).toBe(0);
+ }finally{await web.close();await host.close();}
+});

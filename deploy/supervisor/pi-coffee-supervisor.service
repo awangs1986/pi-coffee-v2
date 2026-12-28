@@ -1,0 +1,38 @@
+[Unit]
+Description=PI Coffee independent site supervisor
+After=local-fs.target dbus.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=root
+Group=pi-coffee-operators
+RuntimeDirectory=pi-coffee-supervisor
+RuntimeDirectoryMode=0750
+StateDirectory=pi-coffee-supervisor
+StateDirectoryMode=0700
+ReadWritePaths=-/var/lib/pi-coffee-startup
+WorkingDirectory=/opt/pi-coffee-supervisor
+ExecStart=/usr/bin/node /opt/pi-coffee-supervisor/scripts/coffee-supervisor.mjs /etc/pi-coffee-supervisor/site.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+LockPersonality=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

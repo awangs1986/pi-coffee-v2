@@ -8,6 +8,7 @@ import type {NativeBinding} from '../../../src/host/workspaces.js';
 import {NativeProcess,NativeRequestError,type NativeCommand} from '../../../src/host/native/process.js';
 import {NativeQuestions} from '../../../src/host/native/questions.js';
 import {NativeSettingsStore} from '../../../src/host/native/settings.js';
+import type {CoffeeEndpoint} from '../../../src/host/tool-registry/client.js';
 
 export type AcpEngine='cursor'|'grok'|'antigravity';
 export function isAcpEngine(engine:AgentEngine):engine is AcpEngine {
@@ -51,12 +52,12 @@ export class AcpSession implements AgentSession {
   private thought?:AcpSelection;
   private images=true;
   private commands:CommandInfo[]=[];
-  constructor(private engine:AcpEngine,private command:NativeCommand,private cwd:string,private binding:NativeBinding|undefined,private save:(binding:NativeBinding)=>Promise<void>,private settings=new NativeSettingsStore(),private instructions?:string){
+  constructor(private engine:AcpEngine,private command:NativeCommand,private cwd:string,private binding:NativeBinding|undefined,private save:(binding:NativeBinding)=>Promise<void>,private settings=new NativeSettingsStore(),private instructions?:string,private tools?:CoffeeEndpoint){
     this.tracking=new LiveRunEvidence(engine,()=>this.nativeId);
     this.process=new NativeProcess(command,acpArguments(engine),cwd,true);
     this.nativeId=binding?.id;
     this.process.onMessage=m=>this.handle(m);
-    this.process.onExit=()=>{this.stopped=true;this.streaming=false;this.requests.clear();this.questions.clear();this.emit({type:'run_interrupted'});};
+    this.process.onExit=()=>{this.tools?.dispose?.();this.tools=undefined;this.stopped=true;this.streaming=false;this.requests.clear();this.questions.clear();this.emit({type:'run_interrupted'});};
   }
   async start(){
     const initialized=await initializeAcp(this.process).catch(error=>{
@@ -72,6 +73,13 @@ export class AcpSession implements AgentSession {
       this.images=initialized.agentCapabilities.promptCapabilities?.image===true;
     }else await this.process.call('authenticate',acpAuthentication(this.engine,initialized,this.command));
     const mcpServers:unknown[]=[];
+    if(this.tools){
+      const {url,token}=this.tools;
+      if(this.engine!=='antigravity'||initialized.agentCapabilities?.mcpCapabilities?.http!==true||
+        !/^http:\/\/127\.0\.0\.1:\d{1,5}\/mcp$/.test(url)||!/^[A-Za-z0-9_-]{32,128}$/.test(token))
+        throw Error('Task MCP transport unavailable');
+      mcpServers.push({type:'http',name:'coffee_tools',url,headers:[{name:'Authorization',value:'Bearer '+token}]});
+    }
     let result:any;
     if(this.nativeId){
       if(!initialized.agentCapabilities?.loadSession)throw new Error('Native ACP cannot resume the bound session');
@@ -215,5 +223,9 @@ export class AcpSession implements AgentSession {
     this.answer(r.id,result);this.requests.delete(response.id);
   }
   onEvent(listener:(event:unknown)=>void){this.listeners.add(listener);return ()=>this.listeners.delete(listener);}
-  async stop(){this.stopped=true;await this.process.stop();this.requests.clear();this.questions.clear();}
+  async stop(){
+    this.stopped=true;
+    this.tools?.dispose?.();this.tools=undefined;
+    await this.process.stop();this.requests.clear();this.questions.clear();
+  }
 }

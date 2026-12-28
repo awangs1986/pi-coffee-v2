@@ -1,33 +1,54 @@
+import {releasing,requireIdleExecution, type ExecutorRelease, type ExecutorReplacement, type HandoffContext, type HandoffResult} from './executor-handoff.js';
+import type {BusinessLease} from './business-controller.js';
+import {BackgroundRuns} from './background-runs.js';
 import {automatedConversationRequest} from '../shared/conversation-relay.js';
 import {RecentHistoryPager} from './recent-history.js';
 import {QueueStore} from './queue-store.js';
 import {runLifecycle} from '../shared/run-lifecycle.js';
 import {InputQueue} from "./input-queue.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { subagentThinkingLevel } from "../shared/protocol.js";
+import {DeliveryCancelledError,type GoalCapability,type NativeGoal} from './agent-adapter.js';
 import type {
+  ClientFrame,
   CommandInfo,
   ExtensionInfo,
+  EventResume,
   ImageInput,
   JsonValue,
   ServerFrame,
   SessionState,
+  SubagentDetail,
   SessionStats,
   SessionSummary,
   UiResponse,
 } from "../shared/protocol.js";
 import type { AgentSessionListing as PiSessionListing, AgentHistory as PiHistory, AgentModels as PiModels, AgentSessionFactory as PiSessionFactory, AgentSession as PiSession } from "./agent-adapter.js";
 
+export class ControlUncertainError extends Error {}
+
+interface ControlReceipt {
+  operation:'ui_response'|'abort';
+  controlEpoch:string;
+  dialogCursor?:number;
+  state:'pending'|'confirmed'|'uncertain';
+}
+
 export interface SessionSink {
   send(frame: ServerFrame): void;
 }
 
 export interface HostSessionOptions {
+  writesBlocked?:()=>boolean;
+  acquireBusiness?:(id:string,imageCount:number)=>Promise<BusinessLease>;
+  historyReadScope?:symbol;
   queueStore?:QueueStore;
   completionForHistory?:(id:string)=>Promise<string|null>;
   turnInstructions?:(id:string)=>Promise<string|undefined>;
   endDelivery?:(id:string)=>void;
+  confirmDelivery?:(id:string,requestId:string,queuedTarget?:string)=>Promise<void>;
   queueTarget?:(id:string,requestId?:string)=>Promise<string|undefined>;
-  beforeDelivery?:(id:string,text:string,requestId?:string,images?:ImageInput[],steer?:boolean,queuedTarget?:string)=>Promise<unknown>;
+  beforeDelivery?:(id:string,text:string,requestId?:string,images?:ImageInput[],steer?:boolean,queuedTarget?:string)=>Promise<boolean|void|NativeGoal>;
   resolveWorkPromptLinks?:(id:string,text:string)=>Promise<string>;
   id?: string;
   factory: PiSessionFactory;
@@ -38,7 +59,7 @@ export interface HostSessionOptions {
   onHistory?: (id:string,history:PiHistory)=>Promise<void>;
   /** Record each Host-started turn before native delivery, including queued turns. */
   onEvent?: (id:string,event:JsonValue)=>void;
-  onCommand?:(id:string,requestId:string,state:"accepted"|"delivering"|"running"|"settled"|"uncertain"|"cancelled",mode?:string,text?:string)=>Promise<unknown>;
+  onCommand?:(id:string,requestId:string,state:"accepted"|"delivering"|"running"|"settled"|"uncertain"|"cancelled",mode?:string,text?:string,inputDigest?:string)=>Promise<unknown>;
   onNativePromptAccepted?: (id:string,requestId:string,nativeRunId:string)=>Promise<void>;
   onRun?: (id:string,state:"running"|"interrupted",requestId?:string)=>Promise<void>;
   /** Called when a run starts or settles (the conversation list's running flag / counts change). */
@@ -57,6 +78,7 @@ export interface SessionOpenResult {
   completionId?: string|null;
   recentPage?:{olderCursor:string|null;coverage:"recent"};
   replay: ServerFrame[];
+  resumedAfter?: number;
   resync?: { oldestCursor: number; newestCursor: number };
 }
 
@@ -66,8 +88,36 @@ export interface SessionOpenResult {
  * recreated later without losing the conversation.
  */
 export class HostSession {
+  async goalCapability():Promise<GoalCapability> {
+    const adapter=this.ready();
+    return adapter.goalCapability && adapter.startGoal ? adapter.goalCapability() : 'unavailable';
+  }
   readRunEvidence(runId?:string){return this.pi?.readRunEvidence?.(runId);}
   readonly id: string;
+  private readonly writesBlocked?:()=>boolean;
+  private assertWritable(){
+    if(this.writesBlocked?.())throw Error('Host maintenance');
+  }
+  private readonly acquireBusiness?:HostSessionOptions['acquireBusiness'];
+  private business?:BusinessLease;
+  // A queued follow-up is admitted before ACK. The lease stays in the
+  // resident owner, never in the serialized queue or browser projection.
+  private readonly queuedBusiness=new Map<string,BusinessLease>();
+  private releaseUnusedLeases(){
+    if(!this.queuedBusiness.size)return;
+    const live=new Set(this.inputs.items.filter(item=>item.status!=='failed').map(item=>item.requestId));
+    for(const [id,lease] of this.queuedBusiness){
+      if(live.has(id))continue;
+      this.queuedBusiness.delete(id);
+      lease.release();
+    }
+  }
+  get businessDigest(){ return this.business?.digest; }
+  private releaseBusiness() {
+    if (!this.stopping && (this.sendingControls.size || this.uncertainControls.size)) return;
+    this.business?.release();
+    this.business=undefined;
+  }
   private readonly inputs:InputQueue;
   private readonly queueStore?:QueueStore;
   private queueLoaded=false;
@@ -75,6 +125,7 @@ export class HostSession {
   private resetAssistance=false;
   private readonly endDelivery?:HostSessionOptions['endDelivery'];
   private readonly beforeDelivery?:HostSessionOptions['beforeDelivery'];
+  private readonly confirmDelivery?:HostSessionOptions['confirmDelivery'];
   private readonly resolveWorkPromptLinks?:HostSessionOptions['resolveWorkPromptLinks'];
   private readonly factory: PiSessionFactory;
   private readonly eventBufferSize: number;
@@ -90,19 +141,72 @@ export class HostSession {
   private deliveryGeneration=0;
   get commandGeneration():number {return this.deliveryGeneration;}
   assertCommandGeneration(generation:number):void {this.assertDelivery(generation);}
-  private assertDelivery(generation:number):void {if(generation!==this.deliveryGeneration)throw new DeliveryCancelledError();}
+  private assertDelivery(generation:number):void {
+    if(generation!==this.deliveryGeneration)throw new DeliveryCancelledError();
+    this.assertSupervised();
+  }
   private historyExport:Promise<void>=Promise.resolve();
   private recentPager?:RecentHistoryPager;
   private recentOwner?:PiSession;
-  displayPage(mode:"compact"|"detailed",cursor?:string){const pi=this.ready();if(!pi.getHistoryPage||!pi.getHistoryBinding)throw Error("history_page_unavailable");if(this.recentOwner!==pi){this.recentPager?.close();this.recentPager=new RecentHistoryPager(pi);this.recentOwner=pi;}return this.recentPager!.page(mode,cursor);}
+  private readonly historyReadScope:symbol;
+  displayPage(mode:"compact"|"detailed",cursor?:string,viewer?:AbortSignal){
+    if(this.stopping)throw Error("history_page_expired");
+    const pi=this.ready();
+    if(!pi.getHistoryPage||!pi.getHistoryBinding)throw Error("history_page_unavailable");
+    if(this.recentOwner!==pi){
+      this.recentPager?.close();
+      this.recentPager=new RecentHistoryPager(pi,this.historyReadScope,()=>this.lastMessageEndCursor);
+      this.recentOwner=pi;
+    }
+    return this.recentPager!.page(mode,cursor,viewer);
+  }
   displayBinding(){return this.pi?.getHistoryBinding?.();}
   displayContent(token:string){if(!this.recentPager||this.recentOwner!==this.pi)throw Error("history_page_expired");return this.recentPager.content(token);}
   private readonly onLifecycle?: (session: HostSession) => void;
   private readonly sinks = new Set<SessionSink>();
   private readonly events: ServerFrame[] = [];
   private pi?: PiSession;
+  // The scoped HostSession owns the native adapter independently of all
+  // business connections. Each adapter installation fences earlier controls.
+  private workerInstance = randomUUID();
+  private executorVersion?: string;
+  private replacing = false;
+  private writerUnknown = false;
+  // Preserve the last identity for a frozen task without closing it twice.
+  private adapterReleased = false;
+  private ownerEpoch = randomUUID();
+  servedBy(digest:string){return this.pi?.executorDigest===digest&&this.execution()?.state==='connected';}
+  async launchedWith(release:ExecutorRelease){
+    const session=this.pi;
+    return !!session&&await session.matchesExecutor?.(release)===true&&session===this.pi&&this.execution()?.state==='connected';
+  }
+  executorGeneration(){return this.pi?.executorDigest??'initial';}
+  execution() {
+    const native = this.pi?.executionIdentity?.();
+    if (!native) return undefined;
+    return {
+      ...native, workerInstance: this.workerInstance, version: this.executorVersion,
+      ownerEpoch: createHash('sha256').update(JSON.stringify([this.ownerEpoch, native.engine, native.nativeId])).digest('hex'),
+      state: this.writerUnknown || this.stopping || !this.started || this.transportLost || this.interrupted
+        ? 'unknown' as const : native.state,
+      cursor: this.cursor, requestId: this.currentRequestId, businessDigest: this.businessDigest,
+    };
+  }
+  assertSupervised() {
+    if (this.writerUnknown || this.replacing || (this.stopping && !this.recoveryPromise) || this.pi?.executionIdentity?.().state === 'unknown') {
+      throw Error('Execution supervision unknown');
+    }
+  }
+  assertOwner(expected: string) {
+    const live = this.execution();
+    if (!live || live.ownerEpoch !== expected || live.state !== 'connected') {
+      throw Error('Execution owner unavailable or changed');
+    }
+  }
   private unsubscribe?: () => void;
   private cursor = 0;
+  private streamEpoch = randomUUID();
+  get eventEpoch(){return this.streamEpoch;}
   /** Cursor of the latest completed message; everything up to here is in the durable history. */
   private lastMessageEndCursor = 0;
   private state: SessionState = { isStreaming: false, messageCount: 0 };
@@ -112,6 +216,21 @@ export class HostSession {
   /** Extension dialogs awaiting an answer, keyed by request id. */
   private readonly pendingUi = new Map<string, ServerFrame>();
   private readonly answeringUi = new Set<string>();
+  private turnToken: string = randomUUID();
+  get controlEpoch() { return this.turnToken; }
+  private readonly sendingControls = new Set<string>();
+  private readonly uncertainControls = new Set<string>();
+  private terminalRevision=0;
+  private controlRevision = 0;
+  controlHandoff() {
+    return {revision:this.controlRevision, sending:this.sendingControls.size,
+      uncertain:this.uncertainControls.size, dialogs:this.pendingUi.size};
+  }
+  private readonly controls = new Map<string, {digest: string; result: Promise<{businessDigest?: string}>; receipt:ControlReceipt}>();
+  controlReceipt(requestId:string){
+    const entry=this.controls.get(requestId);
+    return entry?{...entry.receipt}:{state:'unknown' as const};
+  }
   private started = false;
   private stopping = false;
   private interrupted = false;
@@ -125,29 +244,40 @@ export class HostSession {
   private externalTimer?: ReturnType<typeof setTimeout>;
 
   constructor(options: HostSessionOptions) {
+    this.writesBlocked=options.writesBlocked;
+    this.acquireBusiness=options.acquireBusiness;
+    this.historyReadScope=options.historyReadScope??Symbol();
     this.endDelivery=options.endDelivery;
+    this.confirmDelivery=options.confirmDelivery;
     this.turnInstructions=options.turnInstructions;this.beforeDelivery=options.beforeDelivery;this.queueStore=options.queueStore;
     this.id = options.id ?? randomUUID();
-    this.inputs=new InputQueue({persist:options.queueStore?rows=>options.queueStore!.write(this.id,rows):undefined,busy:()=>this.executionBusy,
+    this.inputs=new InputQueue({writesBlocked:options.writesBlocked,persist:options.queueStore?rows=>options.queueStore!.write(this.id,rows):undefined,busy:()=>this.executionBusy,
+      pinPromotion:()=>this.pinInsertion(),
       validate:async text=>{await this.ready().validateFollowUp?.(text);},
       target:options.queueTarget?requestId=>options.queueTarget!(this.id,requestId):undefined,
-      deliver:async(text,images,promote,queuedRequestId,target)=>{
+      deliver:async(text,images,promote,queuedRequestId,target,beginPrompt)=>{
         const generation=this.deliveryGeneration;
-        if(options.queueTarget&&target!==await options.queueTarget(this.id,queuedRequestId))throw Error('target_changed');
+        const checkPromotion=promote?this.pinInsertion():undefined;
+        if(options.queueTarget&&target!==await options.queueTarget(this.id,queuedRequestId)){
+          if(queuedRequestId)await this.onCommand?.(this.id,queuedRequestId,'cancelled').catch(()=>undefined);
+          throw Error('target_changed');
+        }
         this.assertDelivery(generation);
+        checkPromotion?.();
         if(this.interrupted||this.compacting||this.contextChanging||this.reportOrigin)throw new SessionBusyError();
+        if(promote&&this.activeRequestId?.startsWith('web-sshme-work-test-'))
+          throw new DeliveryCancelledError('本轮仅借用设备一次，后续消息请单独排队。');
         if(promote&&queuedRequestId?.startsWith("mishu-dispatch-"))throw Error("Tracked assignments must remain serial; inspect their task record instead of promoting them");
-        if(promote&&this.state.isStreaming){
+        if(promote&&this.hasActiveRun){
           try {
             if(queuedRequestId)await this.onCommand?.(this.id,queuedRequestId,"delivering","steer",text);
             this.assertDelivery(generation);
-            if(queuedRequestId)this.runCommands.add(queuedRequestId);
-            await this.deliverBoundPrompt(text,value=>this.ready().steer(value,images),generation,queuedRequestId,images,true,target);
-          }catch(error){if(queuedRequestId)void this.onCommand?.(this.id,queuedRequestId,error instanceof DeliveryCancelledError?"cancelled":"uncertain").catch(()=>undefined);throw error;}
+            await this.deliverInsertion(text,images,generation,queuedRequestId,checkPromotion!,target);
+          }catch(error){if(queuedRequestId)this.runCommands.delete(queuedRequestId);if(queuedRequestId)void this.onCommand?.(this.id,queuedRequestId,error instanceof DeliveryCancelledError?"cancelled":"uncertain").catch(()=>undefined);throw error;}
           return;
         }
-        const requestId=queuedRequestId??randomUUID();await this.preparePrompt(requestId,true);this.assertDelivery(generation);await this.prompt(requestId,text,images,target);
-      },changed:()=>{this.onEvent?.(this.id,{type:"sync_metadata",metadata:{queue:this.inputs.items.map(item=>({id:item.id,revision:item.revision,status:item.status,imageCount:item.imageCount}))}});for(const sink of this.sinks)sink.send(this.queueFrame);this.onLifecycle?.(this);}
+        const requestId=queuedRequestId??randomUUID();await this.preparePrompt(requestId,true,undefined,images?.length??0);this.assertDelivery(generation);await this.prompt(requestId,text,images,target,beginPrompt);
+      },changed:()=>{this.releaseUnusedLeases();this.onEvent?.(this.id,{type:"sync_metadata",metadata:{queue:this.inputs.items.map(item=>({id:item.id,revision:item.revision,status:item.status,imageCount:item.imageCount}))}});for(const sink of this.sinks)sink.send(this.queueFrame);this.onLifecycle?.(this);}
     });
     this.factory = options.factory;
     this.resolveWorkPromptLinks=options.resolveWorkPromptLinks;
@@ -162,6 +292,7 @@ export class HostSession {
   }
 
   async start(): Promise<void> {
+    this.assertSupervised();
     if (this.interrupted || this.transportLost) {
       // All views of this Host session must join a single retirement. Keep
       // their sinks attached while replacing only the failed adapter.
@@ -178,8 +309,15 @@ export class HostSession {
       if(!this.queueLoaded){this.inputs.restore(await this.queueStore?.read(this.id)??[]);this.queueLoaded=true;}
       this.pi = await this.factory.create({ sessionId: this.id });
       this.observeAdapter(this.pi);
+      this.executorVersion=this.pi.executorVersion;
       try {
         this.state = await this.pi.getState();
+        // Reopening a retired adapter establishes a new control epoch. A
+        // failed Stop on the exited process cannot reserve this idle one.
+        if(!this.hasActiveRun&&this.uncertainControls.size){
+          this.terminalRevision++;
+          this.uncertainControls.clear();this.controlRevision++;
+        }
         this.started = true;this.inputs.resume();
         this.watchExternalTurn();
       } catch (error) {
@@ -197,7 +335,7 @@ export class HostSession {
     }
   }
 
-  async prepare(after?: number,displayMode?:"compact"|"detailed"): Promise<SessionOpenResult> {
+  async prepare(after?: number,displayMode?:"compact"|"detailed",resume?:EventResume,viewer?:AbortSignal): Promise<SessionOpenResult> {
     await this.start();
     if (!this.pi) throw new Error("Session is not ready");
     if(after!==undefined && after>this.cursor)throw new Error("Future session cursor");
@@ -207,7 +345,7 @@ export class HostSession {
     do {
       historyCursor=this.lastMessageEndCursor;
       completionId=await this.completionForHistory?.(this.id)??null;
-      if(displayMode&&this.pi.getHistoryPage&&this.pi.getHistoryBinding){const page=await this.displayPage(displayMode);history=page;recentPage={olderCursor:page.olderCursor,coverage:"recent"};}
+      if(displayMode&&this.pi.getHistoryPage&&this.pi.getHistoryBinding){const page=await this.displayPage(displayMode,undefined,viewer);history=page;recentPage={olderCursor:page.olderCursor,coverage:"recent"};}
       else history=await this.pi.getHistory();
       if(historyCursor===this.lastMessageEndCursor)break;
       if(++attempts>=3)throw new Error("History changed while loading; retry the read");
@@ -216,15 +354,20 @@ export class HostSession {
     // The durable history already contains every completed message, so the
     // browser only needs the events of the message that is still in flight.
     // A returning browser's `after` cursor can only move that boundary later.
-    const replayFrom = Math.max(after ?? 0, historyCursor);
     const oldestCursor = this.events[0]?.type === "event" ? this.events[0].cursor : this.cursor + 1;
+    // Never drop deltas for a new adapter, a future or expired cursor, or
+    // a message that has since moved into authoritative native history.
+    const resumedAfter = resume && resume.eventEpoch===this.eventEpoch && this.state.isStreaming &&
+      resume.after>historyCursor && resume.after<=this.cursor && resume.after>=oldestCursor-1
+      ? resume.after : undefined;
+    const replayFrom = resumedAfter ?? Math.max(after ?? 0, historyCursor);
     const resync = replayFrom < oldestCursor - 1
       ? { oldestCursor, newestCursor: this.cursor }
       : undefined;
     const replay = resync
       ? []
       : this.filterReplay(this.events.filter((frame) => frame.type === "event" && frame.cursor > replayFrom));
-    return { session: this, history, completionId, ...(recentPage?{recentPage}:{}), replay, ...(resync === undefined ? {} : { resync }) };
+    return { session: this, history, completionId, resumedAfter, ...(recentPage?{recentPage}:{}), replay, ...(resync === undefined ? {} : { resync }) };
   }
 
   attach(sink: SessionSink): void {
@@ -242,7 +385,8 @@ export class HostSession {
   }
 
   get currentState(): SessionState {
-    return { ...this.state, isStreaming: this.hasActiveRun, isCompacting: this.compacting };
+    const {subagents,subagentsAt:_,...state}=this.state;
+    return { ...state, ...publicChildren(subagents), isStreaming: this.hasActiveRun, isCompacting: this.compacting };
   }
 
   get currentCursor(): number {
@@ -284,20 +428,40 @@ export class HostSession {
     return this.activeRequestId;
   }
   private contextChanging=false;
-  private get executionBusy(): boolean { return this.contextChanging || this.compacting || this.hasActiveRun; }
-  get isTransitioning():boolean {return this.contextChanging||this.compacting;}
-  get isBusy():boolean {return this.executionBusy||this.inputs.items.length>0;}
+  private get executionBusy(): boolean { return this.writerUnknown || this.replacing || this.contextChanging || this.compacting || this.hasActiveRun || this.sendingControls.size>0 || this.uncertainControls.size>0; }
+  get isTransitioning():boolean {return this.replacing||this.writerUnknown||this.contextChanging||this.compacting;}
+  get isBusy():boolean {return this.executionBusy||this.inputs.active||this.inputs.items.length>0;}
+  // An unsent parked draft owns no running operation. Keep the original
+  // busy guard for destructive actions and do not mutate or replay drafts.
+  get blocksProjectRoute():boolean {return this.executionBusy||this.inputs.blocksWebPrompt;}
+  /** Synchronous queue evidence for the task owner. Does not start a native adapter. */
+  queueHandoff(){return this.inputs.handoff();}
+  withQueueAdmission<T>(operation:()=>Promise<T>){return this.inputs.admitting(operation);}
   get wasInterrupted(): boolean { return this.interrupted; }
-  async preparePrompt(requestId: string,fromQueue=false): Promise<void> {
+  async preparePrompt(requestId: string,fromQueue=false,inputDigest?:string,imageCount=0,reserved?:(epoch:string)=>void,origin:'internal'|'web'='internal'): Promise<void> {
     if(!fromQueue&&this.transportLost)await this.start();
     const generation=this.deliveryGeneration;
-    this.reservePrompt(requestId,fromQueue);
+    this.assertWritable();
+    this.reservePrompt(requestId,fromQueue,origin);
+    reserved?.(this.turnToken);
+    let lease:BusinessLease|undefined;
     try {
-      if(!fromQueue)await this.onCommand?.(this.id,requestId,"accepted","prompt");
+      if (this.acquireBusiness) {
+        if(fromQueue) {
+          lease=this.queuedBusiness.get(requestId);
+          this.queuedBusiness.delete(requestId);
+        }
+        lease ??= await this.acquireBusiness(this.id, imageCount);
+        this.assertDelivery(generation);
+      }
+      this.assertWritable();
+      if(!fromQueue)await this.onCommand?.(this.id,requestId,"accepted","prompt",undefined,inputDigest);
       this.assertDelivery(generation);
       await this.onRun?.(this.id,"running",requestId);
       this.assertDelivery(generation);
+      this.business = lease;
     }catch(error){
+      lease?.release();
       this.releaseReservation(requestId);
       if(error instanceof DeliveryCancelledError){void this.onCommand?.(this.id,requestId,"cancelled").catch(()=>undefined);if(!this.activeRequestId)void this.onRun?.(this.id,"interrupted").catch(()=>undefined);}
       throw error;
@@ -305,12 +469,19 @@ export class HostSession {
   }
 
 
-  reservePrompt(requestId: string,fromQueue=false): void {
+  reservePrompt(requestId: string,fromQueue=false,origin:'internal'|'web'='internal'): void {
     if (this.interrupted) throw new Error("Agent was interrupted. Reopen the conversation before retrying; the previous request was not replayed.");
     if (!this.pi || !this.started) throw new Error("Session is not ready");
-    if (fromQueue?this.executionBusy:this.isBusy) {
-      throw new SessionBusyError();
+    if (this.executionBusy) throw new SessionBusyError();
+    if (!fromQueue) {
+      // An explicit Web prompt may start alongside parked drafts. Keep
+      // maintenance, background dispatch and destructive lifecycle checks strict.
+      const direct=origin==='web'&&!automatedConversationRequest(requestId);
+      if(direct && this.inputs.needsReconciliation)
+        throw Error('旧消息的投递结果不明，请先核对历史并处理待确认的消息。新消息未发送。');
+      if(direct ? this.inputs.blocksWebPrompt : this.isBusy)throw new SessionBusyError();
     }
+    this.turnToken = randomUUID();
     this.activeRequestId = requestId;
     this.onLifecycle?.(this);
   }
@@ -318,19 +489,35 @@ export class HostSession {
   private releaseReservation(requestId: string): void {
     if (this.activeRequestId !== requestId) return;
     this.activeRequestId = undefined;
+    if (!this.state.isStreaming) this.releaseBusiness();
     this.onLifecycle?.(this);
     this.inputs.wake();
   }
 
-  async prompt(requestId: string, text: string, images?: ImageInput[],queuedTarget?:string): Promise<void> {
+  async prompt(requestId: string, text: string, images?: ImageInput[],queuedTarget?:string,beginPrompt?:()=>void): Promise<void> {
     if (!this.pi || !this.started) throw new Error("Session is not ready");
     if (this.activeRequestId !== requestId) throw new Error("Prompt was not reserved");
     const generation=this.deliveryGeneration;
     try {
+      beginPrompt?.();
       await this.onCommand?.(this.id,requestId,"delivering","prompt",text);this.assertDelivery(generation);this.runCommands.add(requestId);
       if(this.resetAssistance){await this.ready().setTurnInstructions?.(undefined,false);this.resetAssistance=false;}
-      if(this.turnInstructions){const instruction=await this.turnInstructions(this.id).catch(()=>undefined);this.assertDelivery(generation);await this.ready().setTurnInstructions?.(instruction).catch(()=>undefined);this.assertDelivery(generation);}
-      const acceptance=await this.deliverBoundPrompt(text,value=>this.ready().prompt(value,images,requestId.startsWith("mishu-dispatch-")?{runId:requestId}:undefined),generation,requestId,images,false,queuedTarget);
+      // SSHME installs its own scoped turn profile after target confirmation.
+      // Do not probe an optional speech profile which it would immediately replace.
+      if(this.turnInstructions&&(!requestId.startsWith('web-sshme-')||requestId.startsWith('web-sshme-continue-'))){const instruction=await this.turnInstructions(this.id).catch(()=>undefined);this.assertDelivery(generation);await this.ready().setTurnInstructions?.(instruction).catch(()=>undefined);this.assertDelivery(generation);}
+      const acceptance=await this.deliverBoundPrompt(text,(value,goal)=>{
+        if (goal) {
+          const adapter = this.ready();
+          if (!adapter.startGoal || requestId!==goal.operationId || images?.length) throw Error('Goal admission changed');
+          return adapter.startGoal({...goal,authorize:async()=>{
+            await goal.authorize();
+            this.assertDelivery(generation);
+            if (this.activeRequestId!==requestId || this.ready()!==adapter || this.pendingUi.size)
+              throw Error('Goal session changed');
+          }});
+        }
+        return this.ready().prompt(value,images,requestId.startsWith("mishu-dispatch-")?{runId:requestId}:undefined);
+      },generation,requestId,images,false,queuedTarget);
       if(acceptance && generation===this.deliveryGeneration) {
         // A receipt write failure must not turn an admitted native prompt into a delivery error.
         void this.onNativePromptAccepted?.(this.id,requestId,acceptance.nativeRunId).catch(()=>undefined);
@@ -347,7 +534,8 @@ export class HostSession {
     }
   }
 
-  private async deliverBoundPrompt<T>(text:string,deliver:(value:string)=>Promise<T>,generation:number,requestId?:string,images?:ImageInput[],steer=false,queuedTarget?:string):Promise<T>{
+  private async deliverBoundPrompt<T>(text:string,deliver:(value:string,goal?:NativeGoal)=>Promise<T>,generation:number,requestId?:string,images?:ImageInput[],steer=false,queuedTarget?:string,checkTurn?:()=>void):Promise<T>{
+    this.assertWritable();
     const original=text;
     const isPrompt=!text.trimStart().startsWith('/');
     if(isPrompt&&requestId&&!requestId.startsWith('web-sshme-')&&!automatedConversationRequest(requestId)&&this.resolveWorkPromptLinks&&/https?:\/\//i.test(text)){
@@ -355,46 +543,134 @@ export class HostSession {
       this.assertDelivery(generation);
     }
     try {
-      if(isPrompt||requestId?.startsWith('web-sshme-')){
-        const assist=await this.beforeDelivery?.(this.id,original,requestId,images,steer,queuedTarget);
+      if(this.business?.revalidate){
+        await this.business.revalidate();
         this.assertDelivery(generation);
-        if(assist===true&&requestId?.startsWith('web-sshme-')){
-          this.resetAssistance=true;
-          await this.ready().setTurnInstructions?.(undefined,true);
+        checkTurn?.();
+      }
+      if(isPrompt||requestId?.startsWith('web-sshme-')){
+        const associated=requestId?.startsWith('web-sshme-continue-');
+        const personal=requestId?.startsWith('web-sshme-')&&!associated;
+        try{
+          checkTurn?.();
+          const assist=await this.beforeDelivery?.(this.id,original,requestId,images,steer,queuedTarget);
+          this.assertDelivery(generation);
+          if(associated&&assist!==false)throw Error('SSH assistance request expired');
+          if (assist && typeof assist === 'object') {
+            if (steer || !requestId?.startsWith('mishu-dispatch-r1-') || requestId!==assist.operationId)
+              throw Error('Invalid goal delivery');
+            this.assertWritable();
+            return await deliver(original,assist);
+          }
+          if(personal){
+            const adapter=this.ready();
+            if(assist!==true||!adapter.setTurnInstructions)throw Error('SSH assistance is unavailable');
+            // Confirmed insertion uses the active profile. Codex rejects
+            // mode changes while a native turn is streaming.
+            if(!steer){
+              this.resetAssistance=true;
+              await adapter.setTurnInstructions(undefined,true);
+              this.assertDelivery(generation);
+              await this.confirmDelivery?.(this.id,requestId!,queuedTarget);
+            }
+          }
+        }catch(error){
+          if(steer&&!personal&&error instanceof Error&&error.message==='sshme_confirmation_required')
+            throw new DeliveryCancelledError('SSHME 本轮未授权此插话，未发送。请使用确认连续协助的页面，或等待本轮完成后重新确认 /sshme。');
+          if(!personal&&!associated||error instanceof DeliveryCancelledError)throw error;
+          // No native input has been attempted. Only this phase can certify
+          // cancellation; never classify an exception from deliver() this way.
+          const detail=error instanceof Error?error.message:'';
+          const reason=/^(?:SSH assistance (?:request expired|is unavailable)|target_changed|turn_changed|协助请求已过期或目标已变，请重新确认 \/sshme|协助附件已变更或上传凭据已过期，请重新上传|连接配置或凭据已改变，请重新确认 \/sshme)$/.test(detail)?detail:'协助准备失败';
+          throw new DeliveryCancelledError(detail.startsWith('SSHME 请求未发送到 Codex')?detail:
+            'SSHME 请求未发送，未执行远程操作。'+reason+'。请重新确认 /sshme。');
         }
       }
-      else this.endDelivery?.(this.id);
+      else if(!steer)this.endDelivery?.(this.id);
       this.assertDelivery(generation);
+      this.assertWritable();
       return await deliver(text);
-    }catch(error){this.endDelivery?.(this.id);throw error;}
+    }catch(error){if(!steer)this.endDelivery?.(this.id);throw error;}
   }
 
-  async acceptCommand(requestId:string,mode:string){const generation=this.deliveryGeneration;await this.onCommand?.(this.id,requestId,"accepted",mode);if(generation!==this.deliveryGeneration)void this.onCommand?.(this.id,requestId,"cancelled").catch(()=>undefined);this.assertDelivery(generation);}
+  acceptCommand(requestId:string,mode:string,inputDigest?:string){
+    return this.withQueueAdmission(async()=>{
+      const generation=this.deliveryGeneration;
+      this.assertWritable();
+      await this.onCommand?.(this.id,requestId,"accepted",mode,undefined,inputDigest);
+      if(generation!==this.deliveryGeneration)void this.onCommand?.(this.id,requestId,"cancelled").catch(()=>undefined);
+      this.assertDelivery(generation);
+    });
+  }
+
+  /** Capture synchronously, before admission, persistence, or tool setup can yield. */
+  pinInsertion(expectedEpoch=this.turnToken,expectedActive=this.hasActiveRun):()=>void {
+    const generation=this.deliveryGeneration;
+    return ()=>{
+      this.assertDelivery(generation);
+      if(this.compacting||this.contextChanging)throw new SessionBusyError();
+      if(expectedEpoch!==this.turnToken||expectedActive!==this.hasActiveRun||
+          expectedActive&&!this.isStreaming||this.stopping||this.interrupted)
+        throw new DeliveryCancelledError('目标轮次尚未就绪或已变化，插话未发送。');
+    };
+  }
+
+  private async deliverInsertion(text:string,images:ImageInput[]|undefined,generation:number,
+      id:string|undefined,checkTurn:()=>void,target?:string){
+    checkTurn();
+    await this.deliverBoundPrompt(text,value=>{
+      checkTurn();
+      // A terminal during profile preparation must not settle an unsent insertion.
+      if(id)this.runCommands.add(id);
+      return this.ready().steer(value,images);
+    },generation,id,images,true,target,checkTurn);
+  }
 
   /** Join a busy run: steer interrupts after current tool calls, follow_up waits for the end. */
-  async enqueue(mode: "steer" | "follow_up", text: string, images?: ImageInput[],requestId?:string,accepted=false,onQueued?:()=>void): Promise<void> {
+  enqueue(mode: "steer" | "follow_up", text: string, images?: ImageInput[],requestId?:string,accepted=false,onQueued?:()=>void,beginPrompt?:()=>void,checkTurn?:()=>void): Promise<void> {
+    return this.withQueueAdmission(()=>this.enqueueAdmitted(mode,text,images,requestId,accepted,onQueued,beginPrompt,checkTurn??(mode==='steer'?this.pinInsertion(undefined,true):undefined)));
+  }
+  private async enqueueAdmitted(mode: "steer" | "follow_up", text: string, images?: ImageInput[],requestId?:string,accepted=false,onQueued?:()=>void,beginPrompt?:()=>void,checkTurn?:()=>void): Promise<void> {
     if (!this.pi || !this.started) throw new Error("Session is not ready");
     if (this.compacting || this.contextChanging || this.reportOrigin && mode === "steer") throw new SessionBusyError();
+    if(mode==='steer'&&this.activeRequestId?.startsWith('web-sshme-work-test-'))mode='follow_up';
     const generation=this.deliveryGeneration;
+    this.assertWritable();
     if(requestId&&!accepted)await this.onCommand?.(this.id,requestId,"accepted",mode);
     try {
       this.assertDelivery(generation);
       if (mode === "steer") {
         if(requestId)await this.onCommand?.(this.id,requestId,"delivering","steer",text);
         this.assertDelivery(generation);
-        if(requestId)this.runCommands.add(requestId);
-        await this.deliverBoundPrompt(text,value=>this.ready().steer(value,images),generation,requestId,images,true);
-      }else await this.inputs.add(text, images,requestId,onQueued);
-    }catch(error){if(requestId)void this.onCommand?.(this.id,requestId,error instanceof DeliveryCancelledError?"cancelled":"uncertain").catch(()=>undefined);throw error;}
+        await this.deliverInsertion(text,images,generation,requestId,checkTurn!);
+      }else{
+        const id=requestId??randomUUID();
+        let lease:BusinessLease|undefined;
+        try {
+          if(this.acquireBusiness)lease=await this.acquireBusiness(this.id,images?.length??0);
+          this.assertDelivery(generation);
+          await this.inputs.add(text,images,id,()=>{
+            if(lease){this.queuedBusiness.set(id,lease);lease=undefined;}
+            onQueued?.();
+          },beginPrompt);
+        }finally{lease?.release();}
+      }
+    }catch(error){if(requestId&&mode==='steer')this.runCommands.delete(requestId);if(requestId)void this.onCommand?.(this.id,requestId,error instanceof DeliveryCancelledError?"cancelled":"uncertain").catch(()=>undefined);throw error;}
   }
 
   get queueFrame():Extract<ServerFrame,{type:'queue_state'}>{return {v:1,type:'queue_state',sessionId:this.id,items:this.inputs.items};}
   async changeQueue(action:import('../shared/protocol.js').QueueAction){
     if(this.interrupted||this.compacting||this.contextChanging||this.reportOrigin)throw new SessionBusyError();
+    if(action.action==='promote'&&this.activeRequestId?.startsWith('web-sshme-work-test-'))
+      throw Error('本轮仅借用设备一次，消息已保留在队列中。');
     const queued=this.inputs.items.find(item=>item.id===action.id);
     if(queued?.requestId?.startsWith('mishu-dispatch-')&&action.action!=='cancel')throw Error('Tracked assignments cannot be edited, promoted or moved; stop the task and inspect its original dispatch');
-    const command=action.action==='cancel'?queued?.requestId:undefined;
-    await this.inputs.change(action);if(command)await this.onCommand?.(this.id,command,"cancelled");
+    // Removing a local row cannot prove an uncertain native send failed.
+    const command=action.action==='cancel'&&!this.inputs.unconfirmed(action.id)?queued?.requestId:undefined;
+    await this.withQueueAdmission(async()=>{
+      await this.inputs.change(action);
+      if(command)await this.onCommand?.(this.id,command,"cancelled");
+    });
   }
   async abort(expectedRequestId?:string,preserveQueue=false): Promise<void> {
     if(this.handoffAbort&&expectedRequestId===undefined){this.handoffAbort.abort();return;}
@@ -406,7 +682,7 @@ export class HostSession {
     this.endDelivery?.(this.id);
     this.deliveryGeneration++;
     const cancelled=this.inputs.items.filter(item=>!preserveQueue||item.readOnly).map(item=>item.requestId).filter((id):id is string=>Boolean(id)&&!this.runCommands.has(id!));
-    if(this.activeRequestId&&!this.runCommands.has(this.activeRequestId)){cancelled.push(this.activeRequestId);this.activeRequestId=undefined;}
+    if(this.activeRequestId&&!this.runCommands.has(this.activeRequestId)){cancelled.push(this.activeRequestId);this.activeRequestId=undefined;this.releaseBusiness();}
     if(preserveQueue)this.inputs.holdAfterStop();else this.inputs.clear();
     const nativeAbort=this.pi.abort();
     void this.inputs.waitForDelivery();
@@ -420,6 +696,80 @@ export class HostSession {
     await this.pi.rename(name);
     this.state = { ...this.state, sessionName: name };
     this.scheduleIdleCheck();
+  }
+
+  /** The urgent lane stays local to this owner. It cannot wait behind
+   * business IPC or a blocked prompt journal before reaching native Stop. */
+  async control(frame: Extract<ClientFrame,{type:'ui_response'|'abort'}>, assertTarget:(cursor?:number)=>void, beforeAbort?:()=>void) {
+    const answer: UiResponse | undefined = frame.type === 'ui_response' ? {
+      id: frame.id, ...(frame.value !== undefined ? {value:frame.value} : {}),
+      ...(frame.confirmed !== undefined ? {confirmed:frame.confirmed} : {}),
+      ...(frame.cancelled ? {cancelled:true} : {}),
+    } : undefined;
+    const digest = createHash('sha256').update(JSON.stringify([frame.type, frame.controlEpoch,
+      frame.type==='ui_response' ? [frame.dialogCursor,answer] : [frame.preserveQueue,frame.promptRequestId]])).digest('hex');
+    const previous = frame.requestId && this.controls.get(frame.requestId);
+    if (previous) {
+      if (previous.digest !== digest) throw Error('Control request ID already used with different input');
+      return previous.result;
+    }
+    if (frame.controlEpoch && frame.controlEpoch !== this.turnToken) throw Error('Control belongs to an earlier turn');
+    if(frame.type==='abort')assertTarget();
+    let occurrence = 'abort:' + this.turnToken;
+    if (frame.type === 'ui_response') {
+      const pending = this.pendingUi.get(frame.id);
+      if (pending?.type !== 'event') return;
+      assertTarget(pending.cursor);
+      if (frame.dialogCursor !== undefined && frame.dialogCursor !== pending.cursor) throw Error('Dialog occurrence changed');
+      if (isRecord(pending.event) && pending.event.required && !frame.cancelled && !frame.value?.trim()) {
+        throw Error('Answer text is required');
+      }
+      // Invalid choices have not crossed the native boundary. The user can
+      // correct the same prompt without retrying an uncertain dispatch.
+      const question=pending.event;
+      if(isRecord(question)&&question.type==='native_request'&&question.method==='select'&&
+         Array.isArray(question.options)&&!frame.cancelled&&
+         (typeof frame.value!=='string'||!question.options.includes(frame.value))){
+        throw Error('Choose a listed approval decision');
+      }
+      occurrence = 'dialog:' + pending.cursor;
+    }
+    if (this.sendingControls.has(occurrence) || this.uncertainControls.has(occurrence)) {
+      throw new ControlUncertainError('Control delivery unconfirmed. Inspect the original turn.');
+    }
+    if (frame.requestId && this.controls.size >= 4096) throw Error('Control receipt capacity reached');
+    const businessDigest = this.businessDigest;
+    const terminal=this.terminalRevision,owner=this.ownerEpoch;
+    const dispatch = async () => {
+      this.sendingControls.add(occurrence);
+      this.controlRevision++;
+      try {
+        if (frame.type === 'abort') {
+          // Invalidate only a validated, non-replayed Stop. Native Stop must
+          // still run if retiring the foreground lookup fails.
+          try { beforeAbort?.(); }
+          finally { await this.abort(undefined,frame.preserveQueue); }
+        }
+        else if (!await this.respondUi(answer!)) throw Error('Answer is already being processed or the question has ended');
+        return {businessDigest};
+      } catch (error) {
+        if(owner===this.ownerEpoch&&terminal===this.terminalRevision)this.uncertainControls.add(occurrence);
+        throw new ControlUncertainError(error instanceof Error ? error.message : 'Control delivery unconfirmed');
+      } finally {
+        this.sendingControls.delete(occurrence);
+        this.controlRevision++;
+        if (!this.hasActiveRun) this.releaseBusiness();
+        this.inputs.wake();
+      }
+    };
+    const receipt:ControlReceipt={operation:frame.type,controlEpoch:this.controlEpoch,
+      dialogCursor:frame.type==='ui_response'?frame.dialogCursor:undefined,state:'pending'};
+    const result = dispatch();
+    if (frame.requestId) {
+      this.controls.set(frame.requestId,{digest,result,receipt});
+      void result.then(()=>{receipt.state='confirmed';},()=>{receipt.state='uncertain';});
+    }
+    return result;
   }
 
   hasPendingUi(id: string): boolean {
@@ -461,7 +811,156 @@ export class HostSession {
     });
   }
 
-  backgroundState():Promise<{known:boolean;active:number}> {return this.ready().backgroundState?.() ?? Promise.resolve({known:false,active:0});}
+  private readonly backgroundRuns=new BackgroundRuns();
+  backgroundHandoff(){return this.backgroundRuns.snapshot();}
+  async backgroundState():Promise<{known:boolean;active:number}> {
+    const adapter=this.ready(),before=this.backgroundHandoff();
+    if(!before.known||before.children||before.goal)return {known:before.known,active:before.children+Number(Boolean(before.goal))};
+    const native=await adapter.backgroundState?.();
+    if(!native||this.pi!==adapter||this.backgroundHandoff().revision!==before.revision||
+       !Number.isSafeInteger(native.active)||native.active<0)return {known:false,active:0};
+    return native;
+  }
+
+  /** Called only inside the manager's scoped lifecycle and repository gates.
+   * Keep the queue, subscriptions and control receipts in this HostSession. */
+  async handoff(
+    target: Omit<HandoffContext,'history'|'models'>,
+    replacement: ExecutorReplacement | undefined,
+    verify: () => Promise<void>,
+    root:string,
+    assertTools:()=>void,
+  ): Promise<HandoffResult> {
+    const source = this.pi;
+    const blocked = {status:'blocked',reason:'task_not_idle'} as const;
+    if (!source || this.executionBusy || this.business || this.pendingUi.size || this.answeringUi.size) return blocked;
+    const queue = this.queueHandoff(), background = this.backgroundHandoff(), control = this.controlHandoff();
+    if (!queue.ready || !background.known || background.children || background.goal) return blocked;
+    const cursor = this.cursor, generation = this.deliveryGeneration;
+    const unchanged = () => {
+      assertTools();
+      if (this.stopping || this.transportLost || this.interrupted || this.cursor !== cursor ||
+          this.queueHandoff().revision !== queue.revision || this.backgroundHandoff().revision !== background.revision ||
+          this.controlHandoff().revision !== control.revision || this.hasActiveRun || this.pendingUi.size)
+        throw Error('Task changed during observation');
+    };
+    const check = () => {
+      unchanged();
+      this.assertOwner(target.expectedOwnerEpoch);
+      if (this.pi !== source || this.deliveryGeneration !== generation) throw Error('Owner changed');
+    };
+    this.replacing = true;
+    this.clearIdleTimer();
+    let candidate: PiSession | undefined;
+    const discard = async () => {
+      const failed = candidate;
+      candidate = undefined;
+      if (!failed) return;
+      try {
+        if (this.pi === failed) {
+          const detach = this.unsubscribe;
+          this.unsubscribe = undefined;
+          detach?.();
+        }
+      } finally {
+        await failed.stop();
+        if (this.pi === failed) this.adapterReleased = true;
+      }
+    };
+    let commit: Awaited<ReturnType<typeof releasing>> | undefined;
+    try {
+      check();
+      if(replacement)await this.historyExport;
+      await requireIdleExecution(source, target, replacement?'transfer':'probe');
+      await verify();
+      check();
+      if (!replacement) return {status:'ready',ownerEpoch:target.expectedOwnerEpoch};
+      const context: HandoffContext = Object.freeze({...target, models:await source.getModels(), history:await source.getHistory()});
+      const {version:next,rollbackVersion:previous} = replacement;
+      // An incompatible release requires a new operator decision, not an
+      // automatic retry when the next activity poll runs.
+      try { await replacement.preflight(context,source.matchesExecutor); }
+      catch { return {status:'blocked',reason:'preflight_failed'}; }
+      commit = await releasing(root,context,next,previous,replacement.route?.digest,replacement.rollbackRoute?.digest);
+      await requireIdleExecution(source, target);
+      await verify();
+      check();
+
+      // The old owner becomes non-writable before the first await involved
+      // in teardown. No replacement can start on a failed or unproven close.
+      this.writerUnknown = true;
+      this.deliveryGeneration++;
+      this.unsubscribe?.();
+      this.unsubscribe = undefined;
+      this.recentPager?.close();
+      this.recentPager = undefined;
+      this.recentOwner = undefined;
+      await source.stop();
+      this.adapterReleased = true;
+      await this.factory.resetTaskRuntime?.(this.id);
+      if (await replacement.writers(context, 'source') !== 'quiescent') throw Error('Old writers unresolved');
+      await verify();
+      unchanged();
+      let status:'switched'|'rolled_back' = 'switched';
+      let version = next;
+      let state:SessionState;
+      try {
+        candidate = await replacement.resume(context);
+        state = await requireIdleExecution(candidate, target);
+      } catch (error) {
+        // A rejected resume may already have launched a native process.
+        // Only its adapter can prove closure, compatibility and no writes.
+        await discard();
+        if (!previous?.trim() || !replacement.rollback ||
+            await replacement.writers(context,'candidate') !== 'quiescent') throw error;
+        await verify();
+        unchanged();
+        candidate = await replacement.rollback(context);
+        if (!candidate) throw error;
+        state = await requireIdleExecution(candidate, target);
+        status = 'rolled_back';
+        version = previous;
+      }
+      await verify();
+      unchanged();
+      this.pi = candidate;
+      this.adapterReleased = false;
+      this.observeAdapter(candidate);
+      this.state = state;
+      this.workerInstance = randomUUID();
+      this.executorVersion = version;
+      this.events.length = 0;
+      this.lastMessageEndCursor = this.cursor;
+      const ownerEpoch = this.execution()?.ownerEpoch;
+      const installed = () => {
+        unchanged();
+        const live = this.pi?.executionIdentity?.();
+        if (!ownerEpoch || ownerEpoch === target.expectedOwnerEpoch || this.pi !== candidate ||
+            live?.state !== 'connected' || live.engine !== target.engine || live.nativeId !== target.expectedNativeId)
+          throw Error('Replacement unavailable');
+      };
+      installed();
+      try {
+        const route=status==='switched'?replacement.route:replacement.rollbackRoute;
+        await commit(status,ownerEpoch,route?.sourceDigest());
+        installed();
+        route?.commit();
+      } catch (error) {
+        // A journal rename can succeed before its directory sync fails.
+        await commit('releasing').catch(()=>undefined);
+        throw error;
+      }
+      this.writerUnknown = false;
+      return {status,version,ownerEpoch};
+    } catch {
+      if (!this.writerUnknown) { await commit?.('cancelled'); return blocked; }
+      await discard().catch(()=>undefined);
+      return {status:'unknown',reason:'writer_unconfirmed'};
+    } finally {
+      this.replacing = false;
+      if (!this.writerUnknown && !this.hasSinks) this.scheduleIdleCheck();
+    }
+  }
 
   async takeover(operation:import('./takeover.js').TakeoverState):Promise<void>{
     if(!this.factory.prepareTakeover)throw new Error('Agent takeover unavailable on this Host');
@@ -471,7 +970,8 @@ export class HostSession {
     if(!this.factory.prepareContextReset)throw new Error('Chat context reset unavailable on this Host');
     return this.replaceContext(async original=>this.factory.prepareContextReset!(this.id,operation,await original.getModels()));
   }
-  private async replaceContext(prepare:(original:PiSession)=>Promise<{session:PiSession;commit():Promise<void>;rollback():Promise<void>}>):Promise<void>{
+  /** Replace only at a verified idle boundary. The caller owns the task lifecycle lock. */
+  async replaceContext(prepare:(original:PiSession)=>Promise<{session:PiSession;commit():Promise<void>;rollback():Promise<void>}>):Promise<void>{
     if(this.isBusy||this.pendingUi.size)throw new SessionBusyError();
     this.contextChanging=true;this.clearIdleTimer();this.onLifecycle?.(this);
     const original=this.ready();let sourceStopped=false,committed=false;let prepared:Awaited<ReturnType<typeof prepare>>|undefined;
@@ -546,12 +1046,14 @@ export class HostSession {
   }
 
   private ready(): PiSession {
+    this.assertSupervised();
     if (!this.pi || !this.started) throw new Error("Session is not ready");
     return this.pi;
   }
 
-  async stop(): Promise<void> {
-    return this.closeAdapter(false);
+  private stopPromise?: Promise<void>;
+  stop(): Promise<void> {
+    return this.stopPromise ??= this.closeAdapter(false);
   }
 
   private async closeAdapter(keepSinks:boolean): Promise<void> {
@@ -574,7 +1076,10 @@ export class HostSession {
     }
     this.unsubscribe?.();
     this.unsubscribe = undefined;
-    try{await this.inputs.flush();await this.historyExport;}finally{if(this.pi)await this.pi.stop();}
+    try{await this.inputs.flush();await this.historyExport;}finally{if(this.pi&&!this.adapterReleased)await this.pi.stop();}
+    this.releaseBusiness();
+    for(const lease of this.queuedBusiness.values())lease.release();
+    this.queuedBusiness.clear();
     this.pi = undefined;
     this.started = false;
     if(!keepSinks)this.sinks.clear();
@@ -618,8 +1123,21 @@ export class HostSession {
     }, this.idleTimeoutMs);
   }
 
+  private retirePins=0;
+  holdRetirement(){
+    this.retirePins++;
+    this.clearIdleTimer();
+    let released=false;
+    return ()=>{
+      if(released)return;
+      released=true;
+      if(--this.retirePins===0)this.scheduleIdleCheck();
+    };
+  }
+
   private async checkIdle(): Promise<void> {
-    if (this.stopping || !this.started || this.hasSinks || this.isBusy) return;
+    if (this.retirePins || this.stopping || !this.started || this.hasSinks || this.isBusy) return;
+    const revision=this.backgroundHandoff().revision;
     let background: { known: boolean; active: number };
     try {
       background = await this.backgroundState();
@@ -627,8 +1145,8 @@ export class HostSession {
       background = { known: false, active: 0 };
     }
     // A browser may reconnect or a child may resume the parent during the probe.
-    if (this.stopping || !this.started || this.hasSinks || this.isBusy) return;
-    if (background.known && background.active === 0) this.onIdle?.(this);
+    if (this.retirePins || this.stopping || !this.started || this.hasSinks || this.isBusy) return;
+    if (revision===this.backgroundHandoff().revision && background.known && background.active === 0) this.onIdle?.(this);
     else this.scheduleIdleCheck();
   }
 
@@ -638,6 +1156,9 @@ export class HostSession {
   }
 
   private observeAdapter(adapter:PiSession){
+    this.streamEpoch = randomUUID();
+    this.turnToken = randomUUID();
+    this.ownerEpoch = randomUUID();
     this.unsubscribe=adapter.onEvent(event=>{
       if(this.pi!==adapter||this.stopping||this.interrupted||this.transportLost)return;
       if(event&&typeof event==='object'&&'type' in event&&event.type==='agent_process_exit'){
@@ -665,12 +1186,18 @@ export class HostSession {
     });
   }
   private handlePiEvent(event: unknown): void {
-    const safeEvent = toJsonValue(event);
+    let safeEvent:JsonValue;
+    if(event && typeof event==='object' && 'type' in event && event.type==='subagent_count'){
+      const count='count' in event && counter(event.count) ? event.count : 0;
+      const details=publicChildren('subagents' in event?event.subagents:undefined);
+      this.backgroundRuns.updateChildren('count' in event?event.count:undefined,details.subagents,
+        this.ownerEpoch+':'+(this.activeRequestId??'unbound'));
+      this.state={...this.state,runningSubagents:count,subagents:details.subagents};
+      safeEvent={type:'subagent_count',count,...details};
+    }else safeEvent=toJsonValue(event);
+    if(isRecord(safeEvent)&&safeEvent.type==='goal_updated')this.backgroundRuns.updateGoal(safeEvent.goal);
+    if(isRecord(safeEvent)&&safeEvent.type==='goal_unavailable')this.backgroundRuns.updateGoal(undefined);
     try{this.onEvent?.(this.id,safeEvent);}catch{/* Display ingestion must never interrupt native execution. */}
-    if(isRecord(safeEvent) && safeEvent.type==='subagent_count'){
-      const count=safeEvent.count;
-      this.state={...this.state,runningSubagents:typeof count==='number' && Number.isSafeInteger(count) && count>=0 ? count : undefined};
-    }
     const runPhase=isRecord(safeEvent)?runLifecycle(safeEvent.type):undefined;
     if(runPhase){
       const cancelled=isRecord(safeEvent)&&safeEvent.type==='agent_settled'&&safeEvent.aborted===true;
@@ -696,6 +1223,7 @@ export class HostSession {
         return;
       }
       if ((safeEvent.type === "agent_start" || safeEvent.type === "run_started")) {
+        if (!this.activeRequestId && !this.state.isStreaming) this.turnToken = randomUUID();
         this.unseenSettle=false;
         this.state = { ...this.state, isStreaming: true };
         lifecycle = true;
@@ -705,6 +1233,10 @@ export class HostSession {
         this.activeRequestId = undefined;this.reportOrigin=false;
         settled = true;
         lifecycle = true;
+        // A native terminal closes the turn even if the control response
+        // was lost. Retain the request ledger to reject replays.
+        this.terminalRevision++;
+        if(this.uncertainControls.size){this.uncertainControls.clear();this.controlRevision++;}
         // Whatever dialogs were open have been answered or timed out by now.
         this.pendingUi.clear();
         if (this.sinks.size === 0 && !(safeEvent.type === "agent_settled" && safeEvent.aborted === true)) this.unseenSettle = true;
@@ -719,6 +1251,7 @@ export class HostSession {
     const frame: ServerFrame = {
       v: 1,
       type: "event",
+      controlEpoch: this.controlEpoch,
       sessionId: this.id,
       cursor: this.cursor,
       event: safeEvent,
@@ -734,7 +1267,7 @@ export class HostSession {
       lifecycle = true; // the list's "waiting" flag changed
     }
     for (const sink of this.sinks) sink.send(frame);
-    if (settled) {void this.refreshState();void this.exportHistory();this.scheduleIdleCheck();this.inputs.wake();}
+    if (settled) {this.releaseBusiness();void this.refreshState();void this.exportHistory();this.scheduleIdleCheck();this.inputs.wake();}
     if (lifecycle) this.onLifecycle?.(this);
   }
 
@@ -759,10 +1292,6 @@ export class HostSession {
   }
 }
 
-class DeliveryCancelledError extends Error {
-  constructor(){super('Instruction cancelled by Stop before native delivery');this.name='DeliveryCancelledError';}
-}
-
 export class SessionBusyError extends Error {
   constructor() {
     super("A prompt is already running for this session");
@@ -771,10 +1300,14 @@ export class SessionBusyError extends Error {
 }
 
 export class HostSessionRegistry {
+  private readonly historyReadScope=Symbol();
   private readonly factory: PiSessionFactory;
   private readonly eventBufferSize: number;
   private readonly idleTimeoutMs: number;
   private readonly sessions = new Map<string, HostSession>();
+  hasAttachedSession(){return [...this.sessions.values()].some(session=>session.hasSinks&&!session.wasInterrupted);}
+  private readonly retiring=new WeakMap<HostSession,Promise<void>>();
+  private readonly opening=new WeakMap<HostSession,{pending:number;unclaimed:boolean}>();
   private listing?:Promise<PiSessionListing[]>;
   private readonly changeListeners = new Set<(session?:HostSession) => void>();
 
@@ -782,14 +1315,49 @@ export class HostSessionRegistry {
 
   async supportsDispatchCorrelation(id:string){return await this.factory.supportsDispatchCorrelation?.(id)??false;}
   async readRunEvidence(id:string,runId?:string){return await this.sessions.get(id)?.readRunEvidence(runId)??await this.factory.readRunEvidence?.(id,runId)??{supported:false,freshness:'unknown' as const,state:'uncertain' as const,reason:'Engine has no verified passive run evidence capability'};}
-  constructor(private options: { endDelivery?:HostSessionOptions['endDelivery'];queueTarget?:HostSessionOptions['queueTarget']; turnInstructions?:HostSessionOptions['turnInstructions'];queueStore?:QueueStore;runStatuses?:()=>Promise<Map<string,Pick<SessionSummary,"runStatus"|"completionId"|"completedAt"|"readCompletionId">>>; beforeDelivery?:HostSessionOptions['beforeDelivery']; resolveWorkPromptLinks?:HostSessionOptions['resolveWorkPromptLinks']; onCommand?:HostSessionOptions["onCommand"]; onNativePromptAccepted?:HostSessionOptions["onNativePromptAccepted"]; onEvent?:HostSessionOptions["onEvent"]; onRun?:HostSessionOptions["onRun"]; onHistory?:(id:string,history:PiHistory)=>Promise<void>; factory: PiSessionFactory; eventBufferSize?: number; idleTimeoutMs?: number; externalPollMs?: number }) {
+  constructor(private options: { writesBlocked?:HostSessionOptions['writesBlocked'];acquireBusiness?:HostSessionOptions['acquireBusiness'];endDelivery?:HostSessionOptions['endDelivery'];confirmDelivery?:HostSessionOptions['confirmDelivery'];queueTarget?:HostSessionOptions['queueTarget']; turnInstructions?:HostSessionOptions['turnInstructions'];queueStore?:QueueStore;runStatuses?:()=>Promise<Map<string,Pick<SessionSummary,"runStatus"|"completionId"|"completedAt"|"readCompletionId">>>; beforeDelivery?:HostSessionOptions['beforeDelivery']; resolveWorkPromptLinks?:HostSessionOptions['resolveWorkPromptLinks']; onCommand?:HostSessionOptions["onCommand"]; onNativePromptAccepted?:HostSessionOptions["onNativePromptAccepted"]; onEvent?:HostSessionOptions["onEvent"]; onRun?:HostSessionOptions["onRun"]; onHistory?:(id:string,history:PiHistory)=>Promise<void>; factory: PiSessionFactory; eventBufferSize?: number; idleTimeoutMs?: number; externalPollMs?: number }) {
     this.factory = options.factory;
     this.eventBufferSize = options.eventBufferSize ?? 256;
     this.idleTimeoutMs = options.idleTimeoutMs ?? 10 * 60 * 1000;
     this.externalPollMs = options.externalPollMs;
   }
 
+  executorActivity(engine:'pi'|'codex',digest:string){
+    let current=0,previous=0,busy=0;
+    const generations=new Set<string>();
+    for(const session of this.sessions.values()){
+      if(session.execution()?.engine!==engine)continue;
+      generations.add(session.executorGeneration());
+      if(session.servedBy(digest))current++;
+      else previous++;
+      if(session.isBusy||session.pendingUiRequests.length)busy++;
+    }
+    return {current,previous,busy,generations:generations.size};
+  }
   /** Admission-only read: never opens an interactive source or drains its queue. */
+  maintenanceTurns(){
+    return [...this.sessions].flatMap(([id,session])=>session.hasActiveRun?[[id,session.controlEpoch] as const]:[]);
+  }
+  maintenanceSummary(){
+    let busy=0,writes=false;
+    for(const session of this.sessions.values()){
+      const queue=session.queueHandoff(),control=session.controlHandoff();
+      if(session.hasActiveRun)busy++;
+      if(control.sending||control.uncertain||control.dialogs||session.isTransitioning||!queue.ready||
+         queue.pending||queue.unknown||queue.failed||(!session.hasActiveRun&&session.isBusy&&!queue.held))writes=true;
+    }
+    return {busy,writes};
+  }
+  async interruptManaged(){
+    const running=[...this.sessions.values()].filter(session=>session.hasActiveRun);
+    if(this.maintenanceSummary().writes)throw Error('Maintenance changed');
+    // Use the same turn-bound delivery guard as an interactive Stop. Until
+    // a native reply or terminal event arrives the operation is still pending.
+    await Promise.all(running.map(session=>session.control({
+      v:1,type:'abort',controlEpoch:session.controlEpoch,preserveQueue:true,
+    },()=>{})));
+    return running.length;
+  }
   async preparationConflict(id:string):Promise<boolean>{
     const live=this.sessions.get(id);
     return Boolean(live?.isBusy||live?.pendingUiRequests.length)||(await this.options.queueStore?.read(id)??[]).length>0;
@@ -810,14 +1378,20 @@ export class HostSessionRegistry {
     const existing=id===undefined?undefined:this.sessions.get(id);
     if(existing)return existing;
     const session=new HostSession({
+      writesBlocked:this.options.writesBlocked,
+      acquireBusiness:this.options.acquireBusiness,
+      historyReadScope:this.historyReadScope,
       ...(id === undefined ? {} : { id }),
       factory: this.factory,
       queueStore:this.options.queueStore,
-      endDelivery:this.options.endDelivery,queueTarget:this.options.queueTarget,turnInstructions:this.options.turnInstructions,beforeDelivery:this.options.beforeDelivery,
+      endDelivery:this.options.endDelivery,confirmDelivery:this.options.confirmDelivery,
+      queueTarget:this.options.queueTarget,turnInstructions:this.options.turnInstructions,beforeDelivery:this.options.beforeDelivery,
       eventBufferSize: this.eventBufferSize,
       idleTimeoutMs: this.idleTimeoutMs,
       ...(this.externalPollMs === undefined ? {} : { externalPollMs: this.externalPollMs }),
-      onIdle: (idle) => void this.retire(idle),
+      onIdle: idle=>{
+        this.retiring.set(idle,this.retire(idle).finally(()=>this.retiring.delete(idle)));
+      },
       onLifecycle: (session) => this.notifyChange(session),
       completionForHistory:this.options.runStatuses?async id=>{const metadata=(await this.options.runStatuses!()).get(id);return metadata?.runStatus==='settled'?metadata.completionId??null:null;}:undefined,
       onHistory:this.options.onHistory,
@@ -829,47 +1403,54 @@ export class HostSessionRegistry {
     return session;
   }
 
-  /** v2 control attachment does not load, project or export full native history. */
-  async connect(id:string):Promise<HostSession> {const session=this.sessionFor(id);await session.start();return session;}
-
-  async open(id?: string, after?: number,displayMode?:"compact"|"detailed"): Promise<SessionOpenResult> {
+  // Two tabs may share a process while still waiting for different display
+  // projections. Neither has a sink yet. Only the last failed opener may retire it.
+  private async usingSession<T>(id:string|undefined,work:(s:HostSession)=>Promise<T>,notifyNew=false):Promise<T>{
     const existing=id===undefined?undefined:this.sessions.get(id);
     const session=this.sessionFor(id);
+    const claim=this.opening.get(session)??{pending:0,unclaimed:!existing};
+    claim.pending++;this.opening.set(session,claim);
     try {
-      const result = await session.prepare(after,displayMode);
-      if (!existing) this.notifyChange();
+      const result=await work(session);
+      if(claim.unclaimed){claim.unclaimed=false;if(notifyNew)this.notifyChange();}
       return result;
-    } catch (error) {
-      if (!existing) {
-        this.sessions.delete(session.id);
-        await session.stop().catch(() => undefined);
+    } finally {
+      if(--claim.pending===0){
+        this.opening.delete(session);
+        if(claim.unclaimed&&this.sessions.get(session.id)===session&&!session.hasSinks&&!session.isBusy){
+          await session.stop().then(() => {
+            if (this.sessions.get(session.id) === session) this.sessions.delete(session.id);
+          }, () => { /* An unconfirmed stop retains ownership. */ });
+        }
       }
-      throw error;
     }
+  }
+
+  /** v2 control attachment does not load, project or export full native history. */
+  async connect(id:string):Promise<HostSession>{
+    return this.usingSession(id,async session=>{await session.start();return session;});
+  }
+
+  async open(id?:string,after?:number,displayMode?:"compact"|"detailed",resume?:EventResume,viewer?:AbortSignal):Promise<SessionOpenResult>{
+    return this.usingSession(id,session=>session.prepare(after,displayMode,resume,viewer),true);
   }
 
   /** Rename any conversation; a stored-but-idle one is resumed for the call. */
   async rename(id: string, name: string): Promise<void> {
-    const existing=this.sessions.get(id);
-    const session=this.sessionFor(id);
-    try {
+    await this.usingSession(id,async session=>{
       // Naming needs the native binding, not the full transcript projection/export.
-      await session.start();await session.rename(name);this.notifyChange();
-    }catch(error){
-      if(!existing){this.sessions.delete(session.id);await session.stop().catch(()=>undefined);}
-      throw error;
-    }
+      await session.start();await session.rename(name);
+    });
+    this.notifyChange();
   }
 
   /** Delete a conversation from the store, stopping its Pi process first. */
   async delete(id: string): Promise<boolean> {
     if (this.sessions.get(id)?.isBusy) throw new SessionBusyError();
     const live = this.sessions.get(id);
-    if (live) {
-      this.sessions.delete(id);
-      await live.stop().catch(() => undefined);
-    }
+    if (live) await live.stop();
     const removed = await this.factory.delete(id);
+    if (live && this.sessions.get(id) === live) this.sessions.delete(id);
     this.notifyChange();
     return removed || live !== undefined;
   }
@@ -923,17 +1504,35 @@ export class HostSessionRegistry {
     await session.stop();this.sessions.delete(id);this.notifyChange();
   }
 
+  requireOwner(id: string | undefined, epoch: string): HostSession {
+    const session = id && this.sessions.get(id);
+    if (!session) throw Error('Execution owner unavailable or changed');
+    session.assertOwner(epoch);
+    return session;
+  }
+
   get(id: string): HostSession | undefined {
     return this.sessions.get(id);
   }
 
+  /** Only a natural idle close is joinable. A failed stop retains the
+   * supervised registry entry, so the normal open guard still rejects it. */
+  idleRetirement(id:string){
+    const current=this.sessions.get(id);
+    return current&&this.retiring.get(current);
+  }
+
   private async retire(session: HostSession): Promise<void> {
     if (this.sessions.get(session.id) !== session) return;
-    this.sessions.delete(session.id);
     const empty = session.currentState.messageCount === 0;
-    await session.stop().catch(() => undefined);
+    // Keep the registry entry until retirement finishes. A controller arriving
+    // mid-stop must not create a second native adapter for the same task.
+    try { await session.stop(); }
+    catch { return; }
+    if (this.sessions.get(session.id) !== session) return;
     // An abandoned empty conversation leaves no trace in the store.
     if (empty) await this.factory.delete(session.id).catch(() => undefined);
+    if (this.sessions.get(session.id) === session) this.sessions.delete(session.id);
     this.notifyChange();
   }
 
@@ -945,6 +1544,32 @@ export class HostSessionRegistry {
 
 function isDialogMethod(method: unknown): boolean {
   return method === "select" || method === "confirm" || method === "input" || method === "editor";
+}
+
+function counter(n:unknown):n is number {
+  return typeof n==='number'&&Number.isSafeInteger(n)&&n>=0;
+}
+
+// Live events and opened snapshots share this allowlist. In particular never
+// forward a tool result, child prompt, path or native thread metadata.
+function publicChildren(value:unknown):Pick<SessionState,'subagents'|'subagentsAt'> {
+  if(!Array.isArray(value))return {};
+  const seen=new Set<string>(), subagents:SubagentDetail[]=[];
+  for(const row of value.slice(0,64)){
+    if(!row||typeof row.id!=='string'||!/^[a-zA-Z0-9_-]{1,64}$/.test(row.id)||seen.has(row.id)||
+       !['running','completed','failed','stopped'].includes(row.status))continue;
+    seen.add(row.id);
+    const child:SubagentDetail={id:row.id,status:row.status};
+    if(typeof row.name==='string'&&/^[^\x00-\x1f\x7f]{1,64}$/.test(row.name))child.name=row.name;
+    if(typeof row.model==='string'&&/^[^\x00-\x1f\x7f]{1,128}$/.test(row.model))child.model=row.model;
+    const level=subagentThinkingLevel(row.thinkingLevel);
+    if(level)child.thinkingLevel=level;
+    if(counter(row.tokens))child.tokens=row.tokens;
+    if(counter(row.startedAt))child.startedAt=row.startedAt;
+    if(row.status!=='running'&&counter(row.endedAt))child.endedAt=row.endedAt;
+    subagents.push(child);
+  }
+  return {subagents,subagentsAt:Date.now()};
 }
 
 function toJsonValue(value: unknown, depth = 0): JsonValue {

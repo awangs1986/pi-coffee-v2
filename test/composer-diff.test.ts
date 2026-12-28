@@ -36,7 +36,7 @@ async function setup({task={},changes={},turn,status,failCreate=false}:Options={
     if(url==='/auth/me')return json({auth:false});
     const body=init?.body ? JSON.parse(init.body) : null;
     if(url==='/api/client-address')return json({address:'192.168.1.10',suggestedHost:'192.168.1.10'});
-    if(url==='/api/sshme'){requests.push(body);if(body.action==='list')return json({runners:[]});if(body.action==='save')return json({runner:{...body.runner,password:undefined,id:'runner-1',hasPassword:true}});if(body.action==='sshme')return json({prompt:'Install editor on the confirmed remote Windows computer.'});}
+    if(url==='/api/sshme'){requests.push(body);if(body.action==='list')return json({runners:[]});if(body.action==='save')return json({runner:{...body.runner,password:undefined,id:'runner-1',hasPassword:true}});if(body.action==='sshme')return json({requestId:'web-sshme-composer',prompt:'Install editor on the confirmed remote Windows computer.'});}
     if(!body)return json({projects,conversations:[conversation],sidebar:{assignments:{},collapsed:[]},vmId:'vm-1',capabilities:{chatWorkspaces:true}});
     requests.push(body);
     if(body.action==='files')return json({url:'http://vm.example',scope:conversation.id,token:'t',files:[]});
@@ -441,10 +441,11 @@ it.each([true,false])('uploads scoped attachments and refreshes expired grants (
     abort(){this.onabort?.();}
   }
   vi.stubGlobal('XMLHttpRequest',FakeXHR);
-  let tokenCount=0;let firstPrepareExpired=true;const prepareUrls:string[]=[];
+  let infoReads=0;let tokenCount=0;let firstPrepareExpired=true;const prepareUrls:string[]=[];
   const baseFetch=globalThis.fetch;
   vi.stubGlobal('fetch',vi.fn(async(url:any,init:any)=>{
     const urlStr=String(url);
+    if(urlStr==='http://unreachable.vm:53317/api/localsend/v2/info'){infoReads++;throw Error('ECONNREFUSED');}
     if(urlStr.includes('/api/localsend/v2/prepare-upload')){
       prepareUrls.push(urlStr);
       if(urlStr.startsWith('http://unreachable.vm:53317'))throw new Error('ECONNREFUSED');
@@ -455,7 +456,7 @@ it.each([true,false])('uploads scoped attachments and refreshes expired grants (
     }
     const body=init?.body ? JSON.parse(init.body) : null;
     if(url==='/api/client-address')return json({address:'192.168.1.10',suggestedHost:'192.168.1.10'});
-    if(url==='/api/sshme'){requests.push(body);if(body.action==='list')return json({runners:[]});if(body.action==='save')return json({runner:{...body.runner,password:undefined,id:'runner-1',hasPassword:true}});if(body.action==='sshme')return json({prompt:'Install editor on the confirmed remote Windows computer.'});}
+    if(url==='/api/sshme'){requests.push(body);if(body.action==='list')return json({runners:[]});if(body.action==='save')return json({runner:{...body.runner,password:undefined,id:'runner-1',hasPassword:true}});if(body.action==='sshme')return json({requestId:'web-sshme-upload',prompt:'Install editor on the confirmed remote Windows computer.'});}
     if(body?.action==='files'){
       tokenCount+=1;
       return {ok:true,status:200,json:async()=>({url:'http://unreachable.vm:53317',scope:'hashed-user-scope-'+body.id,sessionId:body.id,token:'fresh-tok-'+tokenCount,maxFileBytes:10_000_000,maxBatchBytes:50_000_000,files:[]})};
@@ -483,7 +484,8 @@ it.each([true,false])('uploads scoped attachments and refreshes expired grants (
   app.sockets.at(-1).receive({type:'history',sessionId:'task-1',entries:[]});
   q('#composer').dispatchEvent(new Event('submit',{cancelable:true}));
   await vi.advanceTimersByTimeAsync(30);
-  expect(prepareUrls.some(u=>u.startsWith('http://unreachable.vm:53317'))).toBe(true);
+  expect(infoReads).toBe(1);
+  expect(prepareUrls.some(u=>u.startsWith('http://unreachable.vm:53317'))).toBe(false);
   expect(prepareUrls.some(u=>u.startsWith(location.origin) && u.includes('token=fresh-tok-'))).toBe(true);
   expect(xhrRequests).toHaveLength(1);
   expect(app.frames.filter(f=>f.type==='prompt')).toHaveLength(1);
@@ -573,7 +575,7 @@ it('sends completed upload metadata only to SSHME preparation and only the final
  const manifest='\n\n[已上传到工作目录的文件]\n- '+path+' (4 B)';
  expect(app.requests.find(r=>r.action==='sshme')).toMatchObject({manifest,files:[{path,size:4,sha256,uploadId}]});
  const prompts=app.frames.filter(f=>f.type==='prompt');
- expect(prompts).toHaveLength(1);expect(prompts[0].text).toBe('Install editor on the confirmed remote Windows computer.'+manifest);
+ expect(prompts).toHaveLength(1);expect(prompts[0].requestId).toBe('web-sshme-composer');expect(prompts[0].text).toBe('Install editor on the confirmed remote Windows computer.'+manifest);
  expect(JSON.stringify(prompts)).not.toContain(sha256);expect(JSON.stringify(prompts)).not.toContain(uploadId);
 });
 
@@ -587,7 +589,7 @@ it.each(['pi','codex','claude'])('intercepts /SSHME for %s and sends only after 
  q<HTMLButtonElement>('#sshme-close').click();expect(q<HTMLTextAreaElement>('#prompt').value).toBe('/SSHME Install editor');expect(app.frames.filter(f=>f.type==='prompt')).toHaveLength(0);
  q('#composer').dispatchEvent(new Event('submit',{cancelable:true}));await vi.advanceTimersByTimeAsync(20);
  q<HTMLInputElement>('#sshme-username').value='tester';q<HTMLInputElement>('#sshme-password').value='not-for-model';q('#sshme-form').dispatchEvent(new Event('submit',{cancelable:true}));await vi.advanceTimersByTimeAsync(20);
- const sent=app.frames.filter(f=>f.type==='prompt');expect(sent).toHaveLength(1);expect(sent[0].text).toBe('Install editor on the confirmed remote Windows computer.');expect(JSON.stringify(app.frames)).not.toContain('not-for-model');
+ const sent=app.frames.filter(f=>f.type==='prompt');expect(sent).toHaveLength(1);expect(sent[0].requestId).toBe('web-sshme-composer');expect(sent[0].text).toBe('Install editor on the confirmed remote Windows computer.');expect(JSON.stringify(app.frames)).not.toContain('not-for-model');
 });
 
 it('shows a confirmed desktop stop separately from a still-unknown action, only in its own task',async()=>{
@@ -599,4 +601,126 @@ it('shows a confirmed desktop stop separately from a still-unknown action, only 
  expect(q('#thread').textContent).toContain('桌面控制已停止');
  expect(q('#thread').textContent).toContain('上次操作结果未知');
  expect(q('#thread').textContent).not.toContain('PRIVATE');
+});
+
+it('checks the original approval after a lost ACK and keeps a reused dialog occurrence separate',async()=>{
+ const {sockets,frames}=await setup();
+ const ws=sockets.at(-1);
+ const question={type:'event',sessionId:'task-1',controlEpoch:'turn-a',cursor:15,
+   event:{type:'extension_ui_request',id:'approval',method:'confirm',title:'Synthetic approval'}};
+ ws.receive({type:'history',sessionId:'task-1',entries:[]});
+ ws.receive(question);
+ q<HTMLButtonElement>('#ui-ok').click();
+ const original=frames.find(frame=>frame.type==='ui_response');
+ expect(original).toMatchObject({controlEpoch:'turn-a',dialogCursor:15});
+ const reads:string[]=[];
+ const prior=globalThis.fetch;
+ vi.stubGlobal('fetch',async(input:string,init:RequestInit)=>{
+   if(!input.includes('/control-receipt?'))return prior(input,init);
+   reads.push(input);
+   return {ok:true,json:async()=>({userScope:null,conversationId:'task-1',requestId:original.requestId,state:'unknown'})};
+ });
+ ws.onclose({code:1006});
+ await vi.advanceTimersByTimeAsync(1800);
+ const next=sockets.at(-1);
+ expect(next).not.toBe(ws);
+ next.receive({type:'opened',sessionId:'task-1',engine:'pi',state:{isStreaming:true},controlEpoch:'turn-a'});
+ next.receive({type:'history',sessionId:'task-1',entries:[]});
+ next.receive(question);
+ await vi.advanceTimersByTimeAsync(30);
+ expect(reads.some(url=>url.endsWith('requestId='+original.requestId))).toBe(true);
+ expect(q<HTMLButtonElement>('#ui-ok').disabled).toBe(true);
+ expect(q('#ui-meta').textContent).toContain('尚未确认');
+ q<HTMLButtonElement>('#ui-ok').click();
+ expect(frames.filter(frame=>frame.type==='ui_response')).toHaveLength(1);
+ next.receive({type:'event',sessionId:'task-1',cursor:16,event:{type:'run_completed',status:'interrupted'}});
+ next.receive({...question,cursor:17,controlEpoch:'turn-b'});
+ expect(q<HTMLButtonElement>('#ui-ok').disabled).toBe(false);
+});
+
+it('resumes the selected stream from its last cursor and labels interruption without repeating the prompt',async()=>{
+ const {sockets,frames}=await setup();
+ const first=sockets.at(-1);
+ const open={type:'opened',sessionId:'task-1',engine:'pi',eventEpoch:'stream-a',state:{isStreaming:false}};
+ first.receive(open);
+ first.receive({type:'history',sessionId:'task-1',entries:[{kind:'assistant',text:'Retained history'}]});
+ q<HTMLTextAreaElement>('#prompt').value='Synthetic input';
+ q('#prompt').dispatchEvent(new Event('input'));
+ q<HTMLButtonElement>('#send').click();
+ const prompt=frames.find(frame=>frame.type==='prompt');
+ first.receive({type:'ack',operation:'prompt',requestId:prompt.requestId});
+ first.receive({type:'event',sessionId:'task-1',cursor:15,event:{type:'agent_start'}});
+ q<HTMLTextAreaElement>('#prompt').value='Not submitted';
+ q('#prompt').dispatchEvent(new Event('input'));
+ first.onclose({code:1006});
+ await vi.advanceTimersByTimeAsync(1800);
+ expect(frames.filter(frame=>frame.type==='open').at(-1)).toMatchObject({sessionId:'task-1',resume:{eventEpoch:'stream-a',after:15}});
+ const next=sockets.at(-1);
+ next.receive({...open,cursor:16,resumedAfter:15,state:{isStreaming:true}});
+ next.receive({type:'history',sessionId:'task-1',entries:[]});
+ next.receive({type:'event',sessionId:'task-1',cursor:16,event:{type:'run_completed',status:'interrupted'}});
+ next.receive({type:'sessions',sessions:[{id:'task-1',runStatus:'interrupted'}]});
+ expect(q('#thread').textContent).toContain('Retained history');
+ expect(q('#recovery-status').textContent).toContain('中断');
+ expect(q<HTMLTextAreaElement>('#prompt').value).toBe('Not submitted');
+ expect(frames.filter(frame=>frame.type==='prompt')).toEqual([prompt]);
+});
+
+it('uses the original upload ID after a lost response and never reissues an upload or prompt',async()=>{
+ const {sockets,frames}=await setup();
+ const ws=sockets.at(-1);
+ ws.receive({type:'history',sessionId:'task-1',entries:[]});
+ ws.receive({type:'transfer',sessionId:'task-1',scope:'scope-a',url:location.origin,token:'grant'});
+ const prior=globalThis.fetch;
+ let prepares=0,sends=0,lookups=0,fileId='';
+ vi.stubGlobal('fetch',async(input:string,init:RequestInit)=>{
+   if(input.includes('/prepare-upload?')){
+     prepares++;fileId=Object.keys(JSON.parse(String(init.body)).files)[0];
+     return {ok:true,status:200,json:async()=>({sessionId:'upload-1',files:{[fileId]:'synthetic'}})};
+   }
+   if(input.includes('/upload-receipt?')){
+     const params=new URL(input,location.origin).searchParams;
+     if(params.get('uploadId')==='upload-1'&&params.get('fileId')===fileId)lookups++;
+     return {ok:true,json:async()=>({userScope:null,conversationId:'task-1',uploadId:'upload-1',fileId,
+       state:'published',size:4,path:'../attachments/example.txt',sha256:'c'.repeat(64)})};
+   }
+   return prior(input,init);
+ });
+ vi.stubGlobal('XMLHttpRequest',class{
+   upload={};onerror:any;
+   open(){}send(){sends++;queueMicrotask(()=>this.onerror());}
+ });
+ const input=q<HTMLInputElement>('#file');
+ Object.defineProperty(input,'files',{configurable:true,value:[new File(['ABCD'],'example.txt',{type:'text/plain'})]});
+ input.dispatchEvent(new Event('change'));
+ q<HTMLTextAreaElement>('#prompt').value='Do not resend';
+ q('#composer').dispatchEvent(new Event('submit',{cancelable:true}));
+ await vi.advanceTimersByTimeAsync(100);
+ expect({prepares,sends,lookups}).toEqual({prepares:1,sends:1,lookups:1});
+ expect(q('#attachments').textContent).toContain('已存入');
+ expect(q<HTMLTextAreaElement>('#prompt').value).toBe('Do not resend');
+ expect(frames.filter(frame=>frame.type==='prompt')).toHaveLength(0);
+});
+
+it('retries only the selected WS history open and keeps the existing body, draft and file selection',async()=>{
+ const {sockets,frames}=await setup();
+ const first=sockets.at(-1);
+ first.receive({type:'history',sessionId:'task-1',entries:[{kind:'assistant',text:'Known body'}]});
+ const input=q<HTMLInputElement>('#file');
+ Object.defineProperty(input,'files',{configurable:true,value:[new File(['123'],'unsent.txt')]});
+ input.dispatchEvent(new Event('change'));
+ q<HTMLTextAreaElement>('#prompt').value='Kept draft';q('#prompt').dispatchEvent(new Event('input'));
+ first.onclose({code:1006});
+ await vi.advanceTimersByTimeAsync(1700);
+ const next=sockets.at(-1),start=frames.length;
+ const pressure={type:'error',code:'history_read_busy',pressure:'capacity',retryAfterMs:1000};
+ next.receive(pressure);
+ expect(q('#thread').textContent).toContain('Known body');
+ expect(q('#attachments').textContent).toContain('unsent.txt');
+ expect(q<HTMLTextAreaElement>('#prompt').value).toBe('Kept draft');
+ await vi.advanceTimersByTimeAsync(1500);
+ expect(frames.slice(start).filter(f=>f.type==='open')).toEqual([expect.objectContaining({sessionId:'task-1'})]);
+ next.receive(pressure);q<HTMLButtonElement>('#new-task').click();
+ await vi.advanceTimersByTimeAsync(9000);
+ expect(frames.slice(start).filter(f=>f.type==='open'||f.type==='prompt')).toHaveLength(1);
 });

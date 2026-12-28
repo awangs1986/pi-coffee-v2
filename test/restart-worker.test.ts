@@ -26,9 +26,9 @@ it('restarts Host before Web, resumes both watchdogs and never re-executes a con
  const log=await readFile(join(root,'log'),'utf8');expect(log.trim().split('\n')).toEqual(['pause-host','pause-web','host','web','resume-web','resume-host']);
  await f.run();expect(await readFile(join(root,'log'),'utf8')).toBe(log);
 });
-it('stops after failed Host health, records failure and resumes paused watchdogs',async()=>{
+it('restores Web after failed Host health, records failure and resumes paused watchdogs',async()=>{
  const f=await fixture(true);await expect(f.run()).rejects.toThrow();expect(await f.status()).toMatchObject({phase:'failed',reason:'step_failed'});
- expect((await readFile(join(root,'log'),'utf8')).trim().split('\n')).toEqual(['pause-host','pause-web','host','resume-web','resume-host']);
+ expect((await readFile(join(root,'log'),'utf8')).trim().split('\n')).toEqual(['pause-host','pause-web','host','web','resume-web','resume-host']);
  await f.run();expect((await readFile(join(root,'log'),'utf8')).split('\n').filter(x=>x==='host')).toHaveLength(1);
 });
 it('records an interrupted prior attempt instead of repeating unknown service actions',async()=>{

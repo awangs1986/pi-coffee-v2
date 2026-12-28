@@ -1,3 +1,6 @@
+import {childNotice} from './subagents.js';
+import {closeNativeChild,watchNativeWrapper} from '../../../src/host/native/close-child.js';
+import {NativeLaunchError,spawnFailure} from '../../../src/host/native-launch.js';
 import {preparationExecution,preparationBudget} from '../../../src/host/preparation-execution.js';
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdir } from "node:fs/promises";
@@ -10,6 +13,7 @@ export type Json = JsonValue;
 export type Obj = { [key: string]: Json };
 
 export interface RpcError { code?: number; message: string }
+export class UnsupportedRpcMethod extends Error {}
 
 /** A server-initiated request we owe an answer to (approvals). */
 export interface PendingServerRequest {
@@ -39,11 +43,11 @@ export class CodexAppServer {
   private readonly options: CodexAppServerOptions;
   private child?: ChildProcessWithoutNullStreams;
   private nextId = 1;
-  private readonly pending = new Map<number, { resolve: (value: Json) => void; reject: (error: Error) => void; timer?:ReturnType<typeof setTimeout>; detach?:()=>void }>();
+  private readonly pending = new Map<number, { resolve: (value: Json) => void; meter?:{bytes:number}; reject: (error: Error) => void; timer?:ReturnType<typeof setTimeout>; detach?:()=>void }>();
   private readonly subscribers = new Map<string, Set<ThreadSubscriber>>();
   private readonly globalListeners = new Set<(method: string, params: Obj) => void>();
   private exited = false;
-  private stderrTail = "";
+  private exitReason?: NativeLaunchError;
 
   constructor(options: CodexAppServerOptions) {
     this.options = options;
@@ -54,53 +58,63 @@ export class CodexAppServer {
   }
 
   async start(clientName: string, clientVersion: string): Promise<void> {
-    await mkdir(this.options.cwd, { recursive: true });
-    const child = spawn(this.options.cliPath, this.options.args, {
+    try { await mkdir(this.options.cwd, { recursive: true }); }
+    catch { throw new NativeLaunchError('codex','native_workspace_unavailable'); }
+    let child:ChildProcessWithoutNullStreams;
+    try { child = spawn(this.options.cliPath, this.options.args, {
       cwd: this.options.cwd,
       env: this.options.env,
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
-    });
+    }); } catch(error) { throw spawnFailure('codex',error); }
     this.child = child;
-    child.stdin.on("error", (error) => this.onExit(`codex app-server input closed: ${error.message}`));
-    child.stderr.on("data", (chunk: Buffer) => {
-      this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(-4000);
-    });
-    const lines = createInterface({ input: child.stdout });
-    lines.on("line", (line) => this.onLine(line));
+    watchNativeWrapper(child,Boolean(this.options.env.PI_COFFEE_CUSTODY_DIR));
     const exit = new Promise<never>((_, reject) => {
-      child.once("error", (error) => { this.onExit(`codex app-server failed to start: ${error.message}`); reject(error); });
-      child.once("exit", (code, signal) => {
-        const reason = `codex app-server exited (${signal ?? code}); inspect native diagnostics on the VM`;
+      child.once("error", (error) => { const reason=spawnFailure('codex',error);this.onExit(reason);reject(reason); });
+      child.once("exit", (code) => {
+        const reason = new NativeLaunchError('codex','native_process_exited',code??undefined);
         this.onExit(reason);
-        reject(new Error(reason));
+        reject(reason);
       });
     });
     exit.catch(() => undefined);
+    // On descriptor exhaustion Node can fail before it creates stdio.
+    // Listen for the original spawn error before touching the streams.
+    if(!child.stdin||!child.stdout||!child.stderr)return exit;
+    child.stdin.on("error", () => this.onExit(new NativeLaunchError('codex','native_input_closed')));
+    child.stderr.resume();
+    const lines = createInterface({ input: child.stdout });
+    lines.on("line", (line) => this.onLine(line));
     await Promise.race([
       this.request("initialize", { clientInfo: { name: clientName, title: "PI Coffee", version: clientVersion }, capabilities: { experimentalApi: true } },10000),
       exit,
-    ]);
+    ]).catch(error=>{
+      if(error instanceof NativeLaunchError || preparationExecution.getStore()?.signal.aborted)throw error;
+      throw new NativeLaunchError('codex',error instanceof Error&&error.message==='Codex metadata request timed out: initialize'
+        ?'native_initialize_timeout':'native_initialize_failed');
+    });
     this.notify("initialized", {});
   }
 
-  request(method: string, params: Json, timeoutMs=0): Promise<Json> {
+  request(method: string, params: Json, timeoutMs=0, meter?:{bytes:number},reader?:AbortSignal): Promise<Json> {
     const context=preparationExecution.getStore();
+    const signal=reader&&context?AbortSignal.any([reader,context.signal]):reader??context?.signal;
     if(context){try{timeoutMs=preparationBudget(timeoutMs||120000);}catch(error){return Promise.reject(error);}}
     const child = this.child;
-    if (!child || this.exited) return Promise.reject(new Error("codex app-server is not running"));
+    if (!child || this.exited) return Promise.reject(this.exitReason??new NativeLaunchError('codex','native_process_exited'));
     const id = this.nextId++;
     return new Promise<Json>((resolve, reject) => {
-      const detach=()=>context?.signal.removeEventListener('abort',abort);
-      const abort=()=>{this.pending.delete(id);clearTimeout(timer);detach();reject(context?.signal.reason??new Error('Preparation cancelled'));};
+      // Abandon this reply only. Never interrupt the model turn or stop a shared app-server.
+      const detach=()=>signal?.removeEventListener('abort',abort);
+      const abort=()=>{this.pending.delete(id);clearTimeout(timer);detach();reject(signal?.reason??new Error('Preparation cancelled'));};
       const timer=timeoutMs>0?setTimeout(()=>{this.pending.delete(id);detach();reject(new Error(`Codex metadata request timed out: ${method}`));},timeoutMs):undefined;
-      this.pending.set(id, { resolve, reject, timer, detach });
-      context?.signal.addEventListener('abort',abort,{once:true});
-      if(context?.signal.aborted){abort();return;}
+      this.pending.set(id, { resolve, reject, timer, detach, meter });
+      signal?.addEventListener('abort',abort,{once:true});
+      if(signal?.aborted){abort();return;}
       child.stdin.write(`${JSON.stringify({ id, method, params })}\n`, (error) => {
         if (error) {
           this.pending.delete(id);clearTimeout(timer);detach();
-          reject(new Error(`codex app-server input closed: ${error.message}`));
+          reject(this.exitReason??new NativeLaunchError('codex','native_input_closed'));
         }
       });
     });
@@ -133,20 +147,11 @@ export class CodexAppServer {
     };
   }
 
-  async stop(): Promise<void> {
+  private closing?:Promise<void>;
+  stop(): Promise<void> {
     const child = this.child;
-    if (!child?.pid) return;
-    const gone = new Promise<void>((resolve) => child.once("exit", () => resolve()));
-    child.stdin.end();
-    const kill = (signal:NodeJS.Signals) => {
-      try {if(child.pid && process.platform!=="win32")process.kill(-child.pid,signal);else child.kill(signal);}catch{}
-    };
-    if(child.exitCode!==null || child.signalCode!==null){kill("SIGKILL");return;}
-    const timer = setTimeout(() => kill("SIGKILL"), 3000);
-    kill("SIGTERM");
-    await gone;
-    clearTimeout(timer);
-    kill("SIGKILL"); // The CLI wrapper can exit before its native child.
+    if (!child)return Promise.resolve();
+    return this.closing??=closeNativeChild(child,Boolean(this.options.env.PI_COFFEE_CUSTODY_DIR),3000);
   }
 
   private onLine(line: string): void {
@@ -174,8 +179,11 @@ export class CodexAppServer {
       this.pending.delete(id);clearTimeout(waiter.timer);waiter.detach?.();
       if (message.error !== undefined && message.error !== null) {
         const error = message.error as Partial<RpcError>;
-        waiter.reject(new Error(typeof error.message === "string" ? error.message : "Codex RPC error"));
+        const reason = typeof error.message === "string" ? error.message : "Codex RPC error";
+        waiter.reject(error.code === -32601 ? new UnsupportedRpcMethod(reason) : new Error(reason));
       } else {
+        // Count only this response. Avoid serializing a potentially large page again.
+        if(waiter.meter)waiter.meter.bytes+=Buffer.byteLength(line);
         waiter.resolve(message.result ?? null);
       }
     }
@@ -191,13 +199,12 @@ export class CodexAppServer {
       }
       return;
     }
-    if (['thread/started','thread/status/changed','thread/closed','turn/started','turn/completed'].includes(method)) {
-      const thread = params.thread as Obj | undefined;
-      const status = ((params.status ?? thread?.status) as Obj | undefined)?.type;
+    const notice = childNotice(method, params);
+    if (notice) {
       for (const [parent, subscribers] of this.subscribers) {
         if (parent === threadId) continue;
         for (const subscriber of subscribers) {
-          try { subscriber.children?.child(threadId, method, status, thread?.parentThreadId === parent, (params.turn as Obj | undefined)?.id); }
+          try { subscriber.children?.child(threadId, method, notice.status, notice.parent === parent, notice.turnId, notice.fields); }
           catch { /* isolate listeners just as for the primary thread */ }
         }
       }
@@ -224,10 +231,11 @@ export class CodexAppServer {
     }
   }
 
-  private onExit(reason = "codex app-server exited"): void {
+  private onExit(reason:NativeLaunchError): void {
     if (this.exited) return;
+    this.exitReason=reason;
     this.exited = true;
-    for (const waiter of this.pending.values()){clearTimeout(waiter.timer);waiter.detach?.();waiter.reject(new Error(reason));}
+    for (const waiter of this.pending.values()){clearTimeout(waiter.timer);waiter.detach?.();waiter.reject(reason);}
     this.pending.clear();
     for (const set of this.subscribers.values()) for (const subscriber of set) {
       try { subscriber.exit(); } catch { /* ignore */ }

@@ -16,7 +16,7 @@ it('loads the installable R14 package only for selected tasks and keeps withdraw
  try{
   const notices:any[]=[];
   const unsubscribe=provider.subscribe!((b,notice)=>notices.push([b.task,notice]));
-  expect(desktopDirectory(provider)).toMatchObject({version:'0.13.1',availability:'registered'});
+  expect(desktopDirectory(provider)).toMatchObject({version:'0.13.2',availability:'registered'});
   expect(provider.accepts?.('first','job')).toBe(true);
   expect(provider.accepts?.('second','job')).toBe(false);
   expect(provider.accepts?.('first','second')).toBe(false);

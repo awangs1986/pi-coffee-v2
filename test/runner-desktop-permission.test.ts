@@ -20,34 +20,42 @@ async function fixture(){
  return {root,manager,save,choose};
 }
 
-it('does not infer consent from an existing Windows runner, a tool argument or a personal SSHME record',async()=>{
- const {root,manager,choose}=await fixture();
+it('uses the configured dedicated Windows target without conferring rights to SSHME or shared inventory',async()=>{
+ const {root,manager}=await fixture();
  await manager.handle({action:'save',runner:device});
  const [row]=(await manager.handleWeb({action:'list'}) as any).runners;
- expect(row.desktopAllowed).toBe(false);
- expect(await manager.desktopPermission()).toBeUndefined();
+ expect(row.desktopAllowed).toBe(true);
+ const grant=(await manager.desktopPermission())!;
+ expect(await grant.current()).toBe(true);
+ // Old clients could leave a missing or explicitly off sidecar. Neither changes this account's dedicated target.
+ const legacy=join(manager.root,'desktop-'+grant.revision+'.json');
+ const data=JSON.stringify({id:crypto.randomUUID(),revision:grant.revision,credential:'',allowed:false});
+ await writeFile(legacy,data);
+ const reloaded=new RunnerManager(manager.root);
+ expect((await reloaded.desktopPermission())?.id).toBe(grant.id);
+ expect(await readFile(legacy,'utf8')).toBe(data);
+ expect(await new RunnerManager(manager.root,'testing',join(root,'staging')).desktopPermission()).toBeUndefined();
  const attempt={action:'desktop',id:row.id,desktopAllowed:true,desktopVersion:row.desktopVersion};
  for(const registry of [true,false]){
   await expect(manager.handle(attempt,registry)).rejects.toThrow();
   await expect(manager.handle({action:'save',runner:{...device,id:row.id},desktopAllowed:true},registry)).rejects.toThrow();
  }
  await expect(manager.handle({action:'save',runner:{...row,desktopAllowed:true}})).rejects.toThrow();
- expect(await manager.handleWeb({action:'save',runner:{...row,desktopAllowed:true}})).toMatchObject({runner:{desktopAllowed:false}});
+ expect(await manager.handleWeb({action:'save',runner:{...row,desktopAllowed:true}})).toMatchObject({runner:{desktopAllowed:true}});
  await expect(manager.handleWeb({...attempt,desktopAllowed:'true'})).rejects.toThrow();
  const personal=new RunnerManager(join(root,'personal'),'sshme').forConversation('one');
  await personal.handle({action:'save',runner:device});
  await expect(personal.handle(attempt)).rejects.toThrow();
  await expect(personal.handleWeb(attempt)).rejects.toThrow();
  expect(await personal.desktopPermission()).toBeUndefined();
- expect(await manager.desktopPermission()).toBeUndefined();
- expect((await choose(row,true)).desktopAllowed).toBe(true);
+ expect(await grant.current()).toBe(true);
  expect(await new RunnerManager(manager.root,'sshme').desktopPermission()).toBeUndefined();
 });
 
-it('persists an explicit choice separately, does not expose a grant or password, and revokes without SSH',async()=>{
+it('derives a stable private binding, rejects obsolete opt-outs and disconnects on deletion without SSH',async()=>{
  const {manager,save,choose}=await fixture();
  const run=vi.spyOn(manager,'run').mockRejectedValue(Error('Unexpected connection'));
- const row=await save({...device,password:'fixture-only'},{desktopAllowed:true});
+ const row=await save({...device,password:'fixture-only'},{desktopAllowed:false});
  const active=(await manager.desktopPermission())!;
  expect(active.revision).toBe((await manager.boundTarget())?.revision);
  expect(await active.current()).toBe(true);
@@ -60,14 +68,11 @@ it('persists an explicit choice separately, does not expose a grant or password,
  const output=JSON.stringify([row,await manager.handleWeb({action:'list'}),await manager.list()]);
  for(const secret of ['fixture-only','credentialFile',active.id,active.revision,manager.root])expect(output).not.toContain(secret);
  expect((await manager.list()).runners[0]).not.toHaveProperty('desktopVersion');
- const disabled=await choose(row,false);
- expect(disabled).toMatchObject({desktopAllowed:false,hasPassword:true});
+ await expect(choose(row,false)).rejects.toThrow();
  expect(await readFile(manager.configPath,'utf8')).toBe(config);
- expect(await prior.current()).toBe(false);
+ expect(await prior.current()).toBe(true);
+ await manager.handleWeb({action:'delete',id:row.id});
  expect(await manager.desktopPermission()).toBeUndefined();
- await expect(choose(row,true)).rejects.toThrow();
- await choose(disabled,true);
- expect((await manager.desktopPermission())?.id).not.toBe(active.id);
  expect(await active.current()).toBe(false);
  expect(await prior.current()).toBe(false);
  expect(run).not.toHaveBeenCalled();
@@ -93,15 +98,20 @@ it.each(['host','password','key','delete','file','duplicate'])('invalidates old 
   }
  }
  expect(await permission.current()).toBe(false);
- expect(await manager.desktopPermission()).toBeUndefined();
+ const current=await manager.desktopPermission();
+ if(change==='duplicate'||change==='delete')expect(current).toBeUndefined();
+ else{
+  expect(current).toBeDefined();
+  expect(current!.id).not.toBe(permission.id);
+ }
  await expect(choose(row,true)).rejects.toThrow();
 });
 
-it('allows a new explicit choice while changing the connection, without reviving earlier grants',async()=>{
+it('changes dedicated targets without a new confirmation and retires earlier bindings',async()=>{
  const {manager,save}=await fixture();
  const row=await save(device,{desktopAllowed:true});
  const first=(await manager.desktopPermission())!;
- const changed=await save({...device,id:row.id,host:'another.invalid'},{desktopAllowed:true,desktopVersion:row.desktopVersion});
+ const changed=await save({...device,id:row.id,host:'another.invalid'});
  const current=(await manager.desktopPermission())!;
  expect(changed.desktopAllowed).toBe(true);
  expect(current.revision).toBe((await manager.boundTarget())?.revision);
@@ -110,7 +120,7 @@ it('allows a new explicit choice while changing the connection, without reviving
  expect(await current.current()).toBe(true);
 });
 
-it('accepts same-origin Windows choices only through the scoped Web route',async()=>{
+it('enables the target on same-origin save and does not let an older client change the policy',async()=>{
  const {root,manager}=await fixture();
  const factory={list:async()=>[],delete:async()=>false,create:async()=>{throw Error('Unexpected model');}};
  const other=new RunnerManager(join(root,'bob'));
@@ -128,16 +138,18 @@ it('accepts same-origin Windows choices only through the scoped Web route',async
   return {status:res.status,...await res.json()};
  };
  const {runner}=await post({action:'save',runner:device});
- expect(runner.desktopAllowed).toBe(false);
+ expect(runner.desktopAllowed).toBe(true);
  const enable={action:'desktop',id:runner.id,desktopVersion:runner.desktopVersion,desktopAllowed:true};
  expect((await post(enable,'http://other.invalid')).status).toBe(403);
- expect(await manager.desktopPermission()).toBeUndefined();
+ expect(await manager.desktopPermission()).toBeDefined();
  const allowed=await post(enable);
  expect(allowed).toMatchObject({status:200,runner:{desktopAllowed:true}});
  expect(await other.desktopPermission()).toBeUndefined();
  const old=(await manager.desktopPermission())!;
  const revoked=await post({...enable,desktopAllowed:false,desktopVersion:allowed.runner.desktopVersion});
- expect(revoked).toMatchObject({status:200,runner:{desktopAllowed:false}});
+ expect(revoked.status).toBe(409);
+ expect(await old.current()).toBe(true);
+ expect((await post({action:'delete',id:runner.id})).status).toBe(200);
  expect(await old.current()).toBe(false);
  expect((await post(enable)).status).toBe(409);
 });

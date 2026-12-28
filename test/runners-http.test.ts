@@ -5,16 +5,31 @@ import {join} from 'node:path';
 import {HostServer} from '../src/host/server.js';
 import {WebServer} from '../src/web/server.js';
 import {RunnerManager} from '../src/host/runners.js';
+import {Workspaces} from '../src/host/workspaces.js';
 import {CoffeeTools} from '../src/host/tool-registry/service.js';
 const factory={list:async()=>[],delete:async()=>false,create:async()=>{throw new Error('No Agent should start');}};
 let root='',host:HostServer,web:WebServer;
 afterEach(async()=>{await web?.close();await host?.close();if(root)await rm(root,{recursive:true,force:true});});
-async function setup(){
+it('rejects a legacy project auto-forward before resolving its private attachments',async()=>{
+ const {assist,assistance}=await setup('project');
+ const handle=vi.spyOn(assistance('alice'),'handle');
+ const reply=await assist({action:'sshme',request:'continue',continuation:'8b3d7502-617c-4301-8a96-b086df13c40b',files:[{}]});
+ expect(reply.status).toBe(409);
+ expect(reply.body.error).toContain('更新页面');
+ expect(handle).not.toHaveBeenCalled();
+});
+async function setup(kind?:'project'){
  root=await mkdtemp(join(tmpdir(),'coffee-runners-'));const managers=new Map<string,RunnerManager>();
  const manager=(user:string)=>{let m=managers.get(user);if(!m){m=new RunnerManager(join(root,user));managers.set(user,m);}return m;};
  const assistants=new Map<string,RunnerManager>();
  const assistance=(user:string)=>{let m=assistants.get(user);if(!m){m=new RunnerManager(join(root,user,'sshme'),'sshme');assistants.set(user,m);}return m;};
- host=new HostServer({port:0,token:'runner-test',factory,requireUser:true,scopeForUser:user=>({factory,runners:manager(user),sshme:assistance(user)})});await host.start();
+ host=new HostServer({port:0,token:'runner-test',factory,requireUser:true,scopeForUser:user=>{
+  const workspaces=kind?new Workspaces(join(root,user,'projects')):undefined;
+  if(workspaces&&kind)vi.spyOn(workspaces,'lookup').mockResolvedValue({
+   id:'task-a',workspaceKind:kind,cwd:workspaces.root,branch:'main',archived:false,createdAt:'2026-12-27T00:00:00Z',
+  });
+  return {factory,workspaces,runners:manager(user),sshme:assistance(user)};
+ }});await host.start();
  const base=`http://127.0.0.1:${host.address().port}`;
  const call=async(body:object,user='alice',token='runner-test',path='/api/runners')=>{const r=await fetch(base+path,{method:'POST',headers:{authorization:`Bearer ${token}`,'x-pi-coffee-user':user,'content-type':'application/json'},body:JSON.stringify(body)});return {status:r.status,body:await r.json()};};
  return {manager,assistance:(user:string)=>assistance(user).forConversation('task-a'),base,call,assist:(body:object,user='alice',conversationId='task-a')=>call({...body,conversationId},user,'runner-test','/api/sshme')};
@@ -120,6 +135,34 @@ it.each(['windows','linux','macos'])('keeps %s user assistance separate from tes
  expect(await manager('alice').instruction()).not.toContain('/sshme/');
  expect((await assist({action:'delete',id})).status).toBe(200);
  expect((await call({action:'list'})).body.runners).toEqual([test.body.runner]);run.mockRestore();
+});
+
+it('forwards a one-shot Windows desktop confirmation only through the scoped Web assistance route',async()=>{
+ const {base,manager,assistance,assist,call}=await setup();
+ web=new WebServer({port:0,hostUrl:base.replace('http:','ws:')+'/host',hostToken:'runner-test',defaultUser:'alice',allowUnauthenticated:true});
+ await web.start();
+ const origin='http://127.0.0.1:'+web.address().port;
+ const post=(body:object,from=origin)=>fetch(origin+'/api/sshme',{method:'POST',headers:{origin:from,'content-type':'application/json'},
+  body:JSON.stringify({conversationId:'task-a',...body})});
+ const saved=await post({action:'save',runner:input});
+ expect(saved.status).toBe(200);
+ const {runner,desktopRevision}=await saved.json();
+ expect(desktopRevision).toEqual(expect.any(String));
+ const run=vi.spyOn(assistance('alice'),'run').mockResolvedValue({code:0,stdout:'coffee-runner-ready',stderr:''});
+ const body={action:'sshme',id:runner.id,request:'Inspect only',desktopForTurn:true,desktopRevision};
+ expect((await post(body,'http://other.invalid')).status).toBe(403);
+ expect((await assist(body,'bob')).status).toBe(409);
+ expect((await assist(body,'alice','task-b')).status).toBe(409);
+ expect((await call(body)).status).toBe(409);
+ expect(run).not.toHaveBeenCalled();
+ const response=await post(body);
+ expect(response.status).toBe(200);
+ const result=await response.json();
+ expect(result).toMatchObject({prompt:body.request,requestId:expect.stringMatching(/^web-sshme-/)});
+ for(const secret of [input.password,desktopRevision,'assistanceGrant','credentialFile'])expect(JSON.stringify(result)).not.toContain(secret);
+ expect((await post(body)).status).toBe(409);
+ expect(await manager('alice').desktopPermission()).toBeUndefined();
+ expect(await assistance('alice').desktopPermission()).toBeUndefined();
 });
 
 it('does not reuse a saved password after the SSH target changes without an explicit credential choice',async()=>{

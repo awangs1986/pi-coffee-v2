@@ -50,7 +50,7 @@ export function deliveryVersion(task: Conversation | undefined, path: string, fi
   const canonicalPath=relative(task.cwd,resolve(task.cwd,path));
   return createHash('sha256').update(JSON.stringify([task.id,binding,canonicalPath,fingerprint])).digest('hex');
 }
-function completedAnswer(event: Record<string, JsonValue>): CompletedAnswer | undefined {
+export function completedAnswer(event: Record<string, JsonValue>): CompletedAnswer | undefined {
   const message = event.message;
   if (event.type === 'message_end' && message && typeof message === 'object' && !Array.isArray(message)) {
     if (message.role !== 'assistant' || message.stopReason === 'error') return;

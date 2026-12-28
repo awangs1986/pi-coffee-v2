@@ -42,3 +42,13 @@ it('keeps a stopped queue until the user explicitly confirms clearing only the h
   clear.click();expect(send.mock.calls.map(([frame]:any)=>[frame.action,frame.id,frame.revision])).toEqual([['cancel','one',1],['cancel','two',1]]);
  }finally{confirm.mockRestore();}
 });
+
+it('does not offer to edit an SSHME payload bound by an approval',()=>{
+ const {controls,item,send}=setup();
+ controls.update([{...item,requestId:'web-sshme-1'}]);
+ expect(document.querySelector('[data-queue-action="edit"]')).toBeNull();
+ controls.update([{...item,requestId:'web-sshme-1',status:'failed'}]);
+ expect(document.querySelector('[data-queue-action="promote"]')).toBeNull();
+ click('cancel');
+ expect(send.mock.calls[0][0]).toMatchObject({id:'one',action:'cancel'});
+});

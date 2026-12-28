@@ -30,14 +30,14 @@ afterEach(() => {
   vi.restoreAllMocks(); vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals();
   history.replaceState(null,'','/');localStorage.clear(); sessionStorage.clear(); vi.resetModules(); allFrames.length = 0;
 });
-async function setup(engine: Engine = 'codex', protocol: 1 | 2 = 1, beforeBoot=(network:{workspaceGate:Promise<void>|null;showGroups:boolean;preparation:PreparationFixture|null})=>{}) {
+async function setup(engine: Engine = 'codex', protocol: 1 | 2 = 1, beforeBoot=(network:{workspaceGate:Promise<void>|null;showGroups:boolean;preparation:PreparationFixture|null})=>{},initialKind?:'project'|'chat') {
   const originalAdd = EventTarget.prototype.addEventListener;
   vi.spyOn(EventTarget.prototype, 'addEventListener').mockImplementation(function (this: EventTarget, type: string, listener: any, options: any) { listeners.push([this, type, listener, options]); originalAdd.call(this, type, listener, options); });
   document.documentElement.innerHTML = readFileSync('public/index.html', 'utf8');
   Object.defineProperty(window, 'matchMedia', { configurable: true, value: () => ({ matches: false, addEventListener() {} }) });
   Element.prototype.scrollTo = vi.fn();
   vi.stubGlobal('indexedDB', new IDBFactory());
-  const conversations = ['a', 'b', 'c'].map(id => ({ id, name: `Conversation ${id}`, engine, workspaceKind: engine === 'pi' ? 'chat' : 'work', createdAt: '2026-10-03T00:00:00Z' }));
+  const conversations = ['a', 'b', 'c'].map(id => ({ id, name: `Conversation ${id}`, engine, workspaceKind: initialKind??(engine === 'pi' ? 'chat' : 'work'), createdAt: '2026-10-03T00:00:00Z' }));
   const syncReads: string[] = [];
   const syncStates = new Map<string, any>(conversations.map(c => [c.id, { revision: '1', runState: 'running', entries: [{ kind: 'assistant', id: c.id + '-answer', entityRevision: '1', text: 'SYNC-' + c.id }] }]));
   const network = { projects:[] as any[], sidebar:{} as any, creationGate:null as Promise<void>|null, afterCreateGate:null as Promise<void>|null, preparation:null as PreparationFixture|null, creates:[] as any[], release:{webVersion:'0.12',hostVersion:'0.11',frontendVersion:'0.13',webBackendCommit:'a'.repeat(40),hostBackendCommit:'b'.repeat(40),frontendCommit:'c'.repeat(40)} as any,showGroups:true, authStatus:200, authGate:null as Promise<void>|null, workspaceGate:null as Promise<void>|null, user: 'synthetic-local-first-user', custom: null as null | ((url: string) => any), hang: false, deferred: new Map<string, (response: Response) => void>() };
@@ -133,6 +133,37 @@ function assistantEvent(engine: Engine, text: string, complete = false) {
   return complete ? { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text }] } } : { type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: text } };
 }
 
+it('offers a confirmed Web-side restart from the top-left menu when the Agent socket is down',async()=>{
+ const {sockets,network}=await setup();
+ const socket=sockets.at(-1)!;socket.close();socket.onclose({code:1006});
+ const fallback=vi.mocked(fetch).getMockImplementation()!;
+ const confirm=vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+ vi.stubGlobal('confirm',confirm);
+ const posts:string[]=[];
+ vi.mocked(fetch).mockImplementation(async(url,opts)=>{
+  if(!String(url).startsWith('/api/restart'))return fallback(url,opts);
+  if(opts?.method==='POST'){
+   const {id}=JSON.parse(String(opts.body));posts.push(id);
+   return Response.json({operation:{id,phase:'scheduled'}},{status:202});
+  }
+  const operation=posts.length?{id:posts[0],phase:'succeeded'}:null;
+  return Response.json({available:true,busy:false,operation});
+ });
+ draft('/restart');
+ const open=()=>document.querySelector<HTMLButtonElement>('#brand-menu-btn')!.click();
+ const item=document.querySelector<HTMLButtonElement>('#brand-menu [role="menuitem"]#restart-btn')!;
+ expect(item.textContent).toContain('重启 Host + Web');
+ open();item.click();await tick();
+ expect(confirm).toHaveBeenCalledOnce();expect(posts).toHaveLength(0);
+ expect(document.querySelector('#brand-menu-btn')!.getAttribute('aria-expanded')).toBe('false');
+ open();item.click();await tick();
+ expect(posts).toHaveLength(1);
+ const post=vi.mocked(fetch).mock.calls.find(([url,init])=>url==='/api/restart'&&init?.method==='POST')!;
+ expect(new Headers(post[1]?.headers).get('x-coffee-expected-scope')).toBe(network.user);
+ expect(prompt().value).toBe('/restart');
+ expect(allFrames.filter(f=>['prompt','steer','follow_up'].includes(f.type))).toEqual([]);
+});
+
 it('keeps active input queued after an unrelated operation error', async () => {
   const app = await setup(), socket = await app.select('a', undefined, true);
   socket.receive({type:'error',code:'operation_failed',requestId:'unrelated',message:'Auxiliary operation failed'});
@@ -142,6 +173,47 @@ it('keeps active input queued after an unrelated operation error', async () => {
 });
 
 describe('idle connection recovery at the app-controller seam', () => {
+  const cases=(['pi','codex'] as const).flatMap(engine=>(['chat','project'] as const).flatMap(kind=>
+    [true,false].flatMap(ack=>[true,false].map(streamed=>({engine,kind,ack,streamed})))));
+  it.each(cases)('resumes retained $engine $kind output with no retransmission (ack=$ack, streamed=$streamed)',async({engine,kind,ack,streamed})=>{
+    const app=await setup(engine,1,undefined,kind);
+    expect(app.conversations[0]).toMatchObject({id:'a',engine,workspaceKind:kind});
+    choose('a');await tick();
+    const first=app.sockets.at(-1)!;
+    const opening={type:'opened',sessionId:'a',engine,capabilities,eventEpoch:'stream-a',cursor:0,state:{isStreaming:false}};
+    const history={type:'history',sessionId:'a',entries:[{kind:'assistant',id:'old',text:'previous history'}]};
+    first.receive(opening);first.receive(history);await tick();
+    draft('one submission');
+    document.querySelector('#composer')!.dispatchEvent(new Event('submit',{cancelable:true}));
+    const sent=allFrames.filter(f=>f.type==='prompt');
+    expect(sent).toHaveLength(1);
+    if(ack)first.receive({type:'ack',operation:'prompt',sessionId:'a',requestId:sent[0].requestId});
+    app.emit(first,'a',{type:'agent_start'});
+    if(streamed)app.emit(first,'a',assistantEvent(engine,'first fragment'));
+    await tick();
+    draft('draft while away');
+    const original=thread().querySelectorAll('.msg.assistant')[streamed?1:0];
+    expect(original.textContent).toContain(streamed?'first fragment':'previous history');
+    const after=streamed?2:1;
+    first.close();first.onclose({code:1006});
+    window.dispatchEvent(new Event('pageshow'));await tick();
+    expect(allFrames.filter(f=>f.type==='open').at(-1)).toMatchObject({sessionId:'a',resume:{eventEpoch:'stream-a',after}});
+    const next=app.sockets.at(-1)!;
+    next.receive({...opening,cursor:after+1,resumedAfter:after,state:{isStreaming:true}});
+    expect(original.isConnected).toBe(true);
+    next.receive(history);
+    next.receive({type:'event',sessionId:'a',cursor:after,event:assistantEvent(engine,'duplicated fragment')});
+    if(!streamed)app.emit(next,'a',assistantEvent(engine,'first fragment'));
+    app.emit(next,'a',assistantEvent(engine,' last fragment'));await tick();
+    expect(original.isConnected).toBe(true);
+    expect(thread().textContent).toContain('first fragment last fragment');
+    if(streamed)expect(original.textContent).toContain('first fragment last fragment');
+    expect(thread().textContent).not.toContain('duplicated fragment');
+    expect(prompt().value).toBe('draft while away');
+    expect(location.pathname).toBe('/conversations/a');
+    expect(allFrames.filter(f=>f.type==='prompt')).toHaveLength(1);
+    expect(allFrames.some(f=>f.type==='abort')).toBe(false);
+  });
   it('recovers an existing conversation whose socket answers heartbeats but never delivers history',async()=>{
     const app=await setup();
     app.transport.replyPings=true;
@@ -298,6 +370,18 @@ describe('idle connection recovery at the app-controller seam', () => {
     expect(requests()-before).toBe(1);expect(app.sockets.length).toBe(count);
     release();await tick();expect(app.sockets.length).toBe(count+1);
   });
+  it('checks account changes on wake even when the old socket still answers pings',async()=>{
+    const app=await setup('pi'), old=await app.select('a');
+    app.transport.replyPings=true;
+    draft('draft for the prior account');
+    expect(thread().textContent).toContain('HISTORY-a');
+    app.network.user='second-synthetic-account';
+    document.dispatchEvent(new Event('resume'));await tick(100);
+    expect(old.readyState).toBe(3);
+    expect(thread().textContent).not.toContain('HISTORY-a');
+    expect(prompt().value).toBe('');
+    expect(allFrames.filter(f=>f.type==='prompt')).toEqual([]);
+  });
   it('probes a healthy unfocused socket without reopening or repeating metadata reads',async()=>{
     const app=await setup();const socket=await app.select('a');const count=app.sockets.length;const writes=vi.spyOn(socket,'send');
     window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('pageshow'));document.dispatchEvent(new Event('resume'));await tick();
@@ -363,7 +447,10 @@ describe('Skill menu recovery',()=>{
   draft('/');await tick();
   expect(document.querySelector('#slash')?.textContent).toContain('/sshme');
   expect(document.querySelector('#slash')?.textContent).not.toContain('/desktop');
-  expect(document.querySelector('#sshme-form input[type=checkbox]')).toBeNull();
+  const options=[...document.querySelectorAll<HTMLInputElement>('#sshme-form input[type=checkbox]')];
+  expect(options.map(box=>box.id)).toEqual(['sshme-borrow']);
+  expect(options[0].checked).toBe(false);
+  expect(options[0].closest('label')?.textContent).toContain('仅本次项目测试');
   expect(document.querySelector("#desktop-btn")).toBeNull();
  });
  it('offers a retry after command discovery fails and then shows refocus without navigating',async()=>{
@@ -1481,6 +1568,12 @@ it('bounds a stalled Fork acceptance request and reconciles its original operati
  const fork=[...document.querySelectorAll<HTMLButtonElement>('.popitem')].find(button=>button.textContent==='Fork（分叉）')!;
  expect(fork.disabled).toBe(false);fork.click();document.getElementById('fork-confirm')!.click();await tick(15100);
  expect(aborted).toBe(true);expect(calls.map(c=>c.action)).toEqual(['preparation_start','preparation_get']);expect(calls[1].operationId).toBe(calls[0].operationId);
+ expect(document.getElementById('fork-status')!.textContent).toContain('Fixture terminal failure');
+ expect(prompt().disabled).toBe(false);
+ expect(document.getElementById('composer-card')!.hasAttribute('inert')).toBe(false);
+ expect(thread().hasAttribute('inert')).toBe(false);
+ document.querySelector<HTMLButtonElement>('[data-session-id="a"] .more')!.click();
+ expect([...document.querySelectorAll<HTMLButtonElement>('.popitem')].find(button=>button.textContent==='Fork（分叉）')!.disabled).toBe(false);
 });
 
 it('keeps a new native completion over a late recent-content response, including copy controls',async()=>{
@@ -1712,4 +1805,233 @@ describe.each(['pi','codex'] as const)('V2-16 %s draft lifetime',engine=>{
     expect(sessionStorage.getItem('pi-coffee.composer-text.v1')??'').not.toContain('Bob unsent');
     noWrites();
   });
+});
+
+it('reconnects the selected Work task on repository change, keeping the draft and dropping the old PR',async()=>{
+  const app=await setup(),originalFetch=globalThis.fetch,calls:any[]=[];
+  let revision=0,releaseOldStatus:((response:Response)=>void)|undefined;
+  const projects=[
+    {id:'first',name:'team/game',webUrl:'https://github.com/team/game',forge:'github',branch:'main'},
+    {id:'other',name:'team/engine',webUrl:'https://gitea.example.org/team/engine',forge:'gitea',branch:'trunk'}
+  ];
+  vi.stubGlobal('fetch',vi.fn(async(url:string,init:any)=>{
+    if(url!=='/api/workspace')return originalFetch(url,init);
+    const body=init?.body?JSON.parse(init.body):{};
+    const respond=(data:any)=>new Response(JSON.stringify(data),{status:200});
+    if(body.action)calls.push(body);
+    const side=revision===1;
+    if(body.action==='task_repositories')return respond({revision,activeKey:side?'side':'primary',items:[
+      {key:'primary',projectId:'first',cwd:'/work',branch:'coffee/one',active:true,baseBranch:'main',dirty:true,state:'ahead'},
+      {key:'side',projectId:'other',cwd:'/side',branch:'coffee/two',active:false,baseBranch:'preview',dirty:false,state:'synced'}
+    ]});
+    if(body.action==='task_repository_change'){revision++;return respond({revision});}
+    if(body.action==='status'&&revision===0)return new Promise<Response>(resolve=>{releaseOldStatus=resolve;});
+    if(body.action==='status')return respond({state:'synced',branch:side?'coffee/two':'coffee/one'});
+    if(body.action==='changes')return respond({files:[]});
+    if(body.action)return originalFetch(url,init);
+    const task={...app.conversations[0],id:'a',workspaceKind:'project',creationState:'ready',taskRoot:'/tasks/a',cwd:'/tasks/a/workspace',
+      startSha:'abc',repositoryRevision:revision,branch:side?'coffee/two':'coffee/one',projectId:side?'other':'first',
+      repositoryBaseBranch:side?'preview':'main',pullRequest:side?undefined:{number:42,url:'https://github.com/team/game/pull/42'}};
+    return respond({projects,conversations:[task,...app.conversations.slice(1)],capabilities:{taskRepositories:true,forges:{github:true,gitea:true}}});
+  }));
+  const previous=await app.select('a');
+  draft('unfinished user draft');
+  const trigger=document.querySelector<HTMLButtonElement>('#task-repositories-trigger')!;
+  expect(trigger.classList.contains('hidden')).toBe(false);
+  expect(document.getElementById('pull-request-label')!.textContent).toContain('42');
+  trigger.click();await tick();
+  document.querySelector<HTMLButtonElement>('[data-checkout="side"]')!.click();await tick();
+  expect(document.getElementById('modal-text')!.textContent).toContain('未提交');
+  document.querySelector<HTMLButtonElement>('#modal-ok')!.click();await tick(120);
+  expect(calls.find(v=>v.action==='task_repository_change')).toMatchObject({id:'a',operation:'switch',key:'side',expectedRevision:0});
+  const next=app.sockets.at(-1)!;expect(next).not.toBe(previous);
+  next.receive({type:'opened',engine:'codex',sessionId:'a',capabilities,state:{isStreaming:false}});
+  next.receive({type:'history',sessionId:'a',entries:[]});await tick(180);
+  expect(prompt().value).toBe('unfinished user draft');
+  expect(document.getElementById('task-project')!.textContent).toBe('team/engine');
+  expect(document.getElementById('task-branch')!.title).toContain('preview');
+  expect(document.getElementById('pull-request-label')!.textContent).toBe('创建 PR');
+  expect(calls.filter(v=>v.action==='status').at(-1)).toMatchObject({id:'a',expectedRevision:1});
+  expect(releaseOldStatus).toBeDefined();
+  releaseOldStatus!(new Response(JSON.stringify({state:'synced',branch:'stale-old-branch'}),{status:200}));
+  await tick();
+  expect(document.getElementById('task-branch')!.textContent).toBe('coffee/two');
+  trigger.click();await tick();
+  document.querySelector<HTMLButtonElement>('[data-checkout="primary"]')!.click();await tick();
+  document.querySelector<HTMLButtonElement>('#modal-ok')!.click();await tick(150);
+  const original=app.sockets.at(-1)!;
+  expect(original).not.toBe(next);
+  original.receive({type:'opened',engine:'codex',sessionId:'a',capabilities,state:{isStreaming:false}});
+  original.receive({type:'history',sessionId:'a',entries:[]});await tick(180);
+  expect(prompt().value).toBe('unfinished user draft');
+  expect(document.getElementById('task-project')!.textContent).toBe('team/game');
+  expect(document.getElementById('pull-request-label')!.textContent).toContain('42');
+  expect(calls.filter(v=>v.action==='task_repository_change').map(v=>[v.key,v.expectedRevision])).toEqual([['side',0],['primary',1]]);
+  expect(calls.filter(v=>v.action==='status').at(-1)).toMatchObject({id:'a',expectedRevision:2});
+  expect(allFrames.filter(v=>v.type==='prompt')).toHaveLength(0);
+});
+
+it.each(['codex','pi'] as const)('shows the %s subagent taskbar above the composer, independently of the title and goal',async engine=>{
+  const app=await setup(engine),socket=await app.select('a');
+  const title=document.querySelector<HTMLButtonElement>('#title')!;
+  const bar=document.querySelector<HTMLElement>('#subagent-bar')!;
+  const toggle=document.querySelector<HTMLButtonElement>('#subagent-toggle')!;
+  const panel=document.querySelector<HTMLElement>('#subagent-details')!;
+  const goal=document.querySelector<HTMLElement>('#goal-status')!;
+  const name=title.textContent;
+  const now=Date.now()-7200000;
+  const row={id:'a-1',name:'检查代码',model:'gpt-6.3-astra',status:'running',tokens:12345,startedAt:now-62000};
+  const rows=[row,{id:'b-2',status:'running',startedAt:now}];
+  const counts=(count:number,subagents:any[],at=now)=>({type:'subagent_count',count,subagents,subagentsAt:at});
+  expect(bar?.hidden).toBe(true);
+  draft('保留我的草稿');
+  socket.receive({type:'opened',engine,sessionId:'a',cursor:4,capabilities:{...capabilities,commands:true},
+   state:{isStreaming:true,runningSubagents:2,subagents:rows,subagentsAt:now}});
+  socket.receive({type:'history',sessionId:'a',entries:[]});
+  const send=(cursor:number,event:any,sessionId='a')=>socket.receive({type:'event',sessionId,cursor,event});
+  if(engine==='codex')send(5,{type:'goal_updated',goal:{status:'active',objective:'检查功能'}});
+  await tick();
+  expect(title.textContent).toBe(name);
+  expect(title.disabled).toBe(false);
+  expect(bar.hidden).toBe(false);
+  expect(bar.parentElement).toBe(goal.parentElement);
+  expect(bar.previousElementSibling).toBe(goal);
+  expect(goal.hidden).toBe(engine==='pi');
+  expect(toggle.textContent).toContain('2');
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  toggle.click();await tick();
+  expect(toggle.getAttribute('aria-expanded')).toBe('true');
+  expect(panel.hidden).toBe(false);
+  expect(panel.textContent).toContain('检查代码');
+  expect(panel.textContent).toContain('gpt-6.3-astra');
+  expect(panel.textContent).toContain('12,345');
+  expect(panel.textContent).toContain('01:02');
+  expect(panel.textContent).toContain('未上报');
+  await tick(2000);
+  expect(panel.textContent).toContain('01:04');
+  send(6,counts(2,[{...row,tokens:45678},rows[1]],now+2000));
+  expect(panel.textContent).toContain('45,678');
+  send(7,counts(0,[{...row,status:'completed',tokens:0,endedAt:now+3000}],now+3000));
+  send(6,counts(2,rows));
+  send(8,counts(2,rows),'other');
+  await tick(3000);
+  expect(panel.textContent).toContain('01:05');
+  expect(panel.textContent).toContain('已完成');
+  expect(panel.querySelector('[data-field="tokens"]')?.textContent).toBe('0');
+  expect(toggle.getAttribute('aria-expanded')).toBe('true');
+  expect(goal.hidden).toBe(engine==='pi');
+  expect(prompt().value).toBe('保留我的草稿');
+  toggle.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+  expect(panel.hidden).toBe(true);
+  await app.select('b');
+  expect(bar.hidden).toBe(true);
+  expect(panel.textContent).not.toContain('检查代码');
+  expect(title.textContent).toContain('Conversation b');
+});
+
+it('binds native approval and cancellation to the observed turn and avoids offering an uncertain answer again', async () => {
+  const app = await setup('pi',1), socket = await app.select('a',undefined,true);
+  socket.receive({type:'event',sessionId:'a',controlEpoch:'epoch-one',cursor:17,
+    event:{type:'extension_ui_request',method:'confirm',id:'confirm',title:'Test approval'}});
+  await tick();
+  const button = document.querySelector<HTMLButtonElement>('#ui-ok')!;
+  button.click();
+  const approval = allFrames.find(f=>f.type==='ui_response');
+  expect(approval).toMatchObject({controlEpoch:'epoch-one',dialogCursor:17,id:'confirm',confirmed:true});
+  socket.receive({type:'error',code:'control_uncertain',requestId:approval.requestId,message:'Reply lost'});
+  await tick();
+  expect(document.querySelector('#ui-meta')?.textContent).toContain('尚未确认');
+  button.click();
+  expect(allFrames.filter(f=>f.type==='ui_response')).toHaveLength(1);
+  document.querySelector<HTMLButtonElement>('#stop')!.click();
+  expect(allFrames.find(f=>f.type==='abort')).toMatchObject({requestId:expect.any(String),controlEpoch:'epoch-one'});
+});
+
+it('targets the in-flight prompt before acknowledgement and switches Stop to the acknowledged turn',async()=>{
+ const app=await setup('pi',1),socket=await app.select('a');
+ socket.receive({type:'event',sessionId:'a',controlEpoch:'earlier',cursor:1,event:{type:'agent_settled'}});
+ draft('Cancel before admission');
+ document.querySelector('#composer')!.dispatchEvent(new Event('submit',{cancelable:true}));
+ const prompt=allFrames.find(frame=>frame.type==='prompt');
+ const stop=document.querySelector<HTMLButtonElement>('#stop')!;
+ stop.click();
+ const early=allFrames.find(frame=>frame.type==='abort');
+ expect(early).toMatchObject({promptRequestId:prompt.requestId,preserveQueue:true});
+ expect(early).not.toHaveProperty('controlEpoch');
+ socket.receive({type:'ack',operation:'prompt',requestId:prompt.requestId,controlEpoch:'admitted'});
+ stop.click();
+ const late=allFrames.filter(frame=>frame.type==='abort').at(-1);
+ expect(late).toMatchObject({controlEpoch:'admitted'});
+ expect(late).not.toHaveProperty('promptRequestId');
+});
+
+it('runs clickable /goal controls from the picker and live result, fencing duplicates and retaining unrelated input',async()=>{
+ const app=await setup('codex'),socket=await app.select('a');
+ socket.receive({type:'opened',engine:'codex',sessionId:'a',capabilities:{...capabilities,commands:true},state:{isStreaming:false}});
+ socket.receive({type:'history',sessionId:'a',entries:[]});await tick();
+ const get=(selector:string)=>document.querySelector<HTMLButtonElement>(selector)!;
+ const commands=()=>allFrames.filter(f=>f.type==='agent_command'&&f.name==='goal');
+ const reply=(status:string|null)=>{
+  const goal=status?{objective:'Ship',status}:null;
+  socket.receive({type:'agent_command_result',name:'goal',sessionId:'a',requestId:commands().at(-1).requestId,text:JSON.stringify({goal})});
+ };
+ reply('active');
+ draft('/goal');await tick();
+ const pause=get('#slash [data-goal-action="pause"]');
+ expect(pause?.textContent).toBe('暂停');
+ pause.dispatchEvent(new MouseEvent('mousedown',{bubbles:true,cancelable:true}));pause.click();
+ expect(commands().at(-1).args).toBe('pause');
+ expect(prompt().value).toBe('');
+ reply('paused');
+ draft('/goal');
+ document.querySelector<HTMLFormElement>('#composer')!.requestSubmit();
+ expect(commands().at(-1).args).toBe('');
+ reply('paused');await tick();
+ const modal='#native-command-result ';
+ expect(get(modal+'pre').textContent).toContain('Ship');
+ draft('未发送的草稿');
+ get(modal+'[data-goal-action="resume"]').click();
+ get('#goal-toggle').click();get('#goal-clear').click();
+ expect(commands().slice(1).map(f=>f.args)).toEqual(['pause','','resume']);
+ reply('active');await tick();
+ expect(get(modal+'pre').textContent).toContain('进行中');
+ const old=get(modal+'[data-goal-action="clear"]');
+ old.click();old.click();
+ expect(commands().map(f=>f.args)).toEqual(['','pause','','resume','clear']);
+ reply(null);await tick();
+ expect(get('#goal-status').hidden).toBe(true);
+ expect(get(modal+'pre').textContent).toContain('没有设置目标');
+ expect(prompt().value).toBe('未发送的草稿');
+ await app.select('b');old.click();
+ expect(commands().filter(f=>f.args==='clear')).toHaveLength(1);
+ expect(allFrames.filter(f=>['prompt','abort'].includes(f.type))).toHaveLength(0);
+});
+
+it('keeps an identical new draft while a typed /goal command waits for the original reply',async()=>{
+ const app=await setup('codex'),socket=await app.select('a');
+ socket.receive({type:'opened',engine:'codex',sessionId:'a',capabilities:{...capabilities,commands:true},state:{isStreaming:false}});
+ socket.receive({type:'history',sessionId:'a',entries:[]});await tick();
+ const text='/goal Ship';
+ draft(text);
+ document.querySelector<HTMLFormElement>('#composer')!.requestSubmit();
+ const sent=allFrames.find(f=>f.type==='agent_command'&&f.args==='Ship');
+ draft('');draft(text);
+ socket.receive({type:'agent_command_result',name:'goal',sessionId:'a',requestId:sent.requestId,text:JSON.stringify({goal:{objective:'Ship',status:'active'}})});
+ await tick();
+ expect(prompt().value).toBe(text);
+ expect(allFrames.some(f=>f.type==='prompt')).toBe(false);
+});
+
+it.each([true,false])('uses actual Host turn activity, not the busy error, when composing again (active=%s)',async runActive=>{
+ const app=await setup('codex'),socket=await app.select('a');
+ const submit=(text:string)=>{
+  draft(text);document.querySelector('#composer')!.dispatchEvent(new Event('submit',{cancelable:true}));
+  return allFrames.filter(f=>f.type==='prompt').at(-1);
+ };
+ const sent=submit('first');
+ socket.receive({type:'error',requestId:sent.requestId,code:'busy',message:'busy',runActive});
+ const next=submit('explicit new instruction');
+ expect(next.text).toBe('explicit new instruction');
+ expect(next.mode).toBe(runActive?'follow_up':undefined);
+ expect(allFrames.filter(f=>f.type==='prompt')).toHaveLength(2);
 });

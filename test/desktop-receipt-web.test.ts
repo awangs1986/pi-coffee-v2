@@ -18,7 +18,7 @@ async function fixture(){
  const root=await mkdtemp(join(tmpdir(),'coffee-desktop-receipt-'));
  cleanup.push(()=>rm(root,{recursive:true,force:true,maxRetries:4}));
  const manager=new RunnerManager(join(root,'runner'));
- const row=(await manager.handleWeb({action:'save',runner:device,desktopAllowed:true}) as any).runner;
+ const row=(await manager.handleWeb({action:'save',runner:device}) as any).runner;
  const task:Conversation={id:'same',workspaceKind:'project',projectId:'p',engine:'pi',createdAt:'2026-12-01',archived:false,cwd:root,branch:'main'};
  const factory={list:async()=>[],delete:async()=>false,create:async()=>{throw Error('No native session');}};
  const open=vi.fn(async()=>{throw Error('No desktop input');});
@@ -80,7 +80,7 @@ it('discards a delayed receipt if authorization or the task generation changes w
  f.beforeReply(async()=>{f.task.createdAt='2026-12-03';});
  expect((await fetch(f.url)).status).toBe(404);
  f.task.createdAt='2026-12-01';
- f.beforeReply(async()=>{await f.manager.handleWeb({action:'desktop',id:f.row.id,desktopAllowed:false,desktopVersion:f.row.desktopVersion});});
+ f.beforeReply(async()=>{await f.manager.handleWeb({action:'delete',id:f.row.id});});
  expect((await fetch(f.url)).status).toBe(404);
  expect((await fetch(f.url)).status).toBe(404);
  expect(f.lastStop).toHaveBeenCalledTimes(2);

@@ -15,7 +15,7 @@
 
 [Quick Start](#quick-start) · [Team Deployment](docs/deployment.md) · [English](#english) · [简体中文](#简体中文) · [Coffee Cats](#meet-the-coffee-cats)
 
-![Version](https://img.shields.io/badge/snapshot-v2.0.2-795548?style=flat-square)
+![Version](https://img.shields.io/badge/snapshot-v2.0.9-795548?style=flat-square)
 ![Pi](https://img.shields.io/badge/Agent-Pi-4668b0?style=flat-square)
 ![Codex](https://img.shields.io/badge/Agent-Codex-217a64?style=flat-square)
 ![Self-hosted](https://img.shields.io/badge/Self--hosted-Linux-795548?style=flat-square)
@@ -44,7 +44,7 @@ Your agents run on a Linux Host. Your team works from the browser. Each member o
 
 ### Choose the agent for the job
 
-Pi Coding Agent and OpenAI Codex are integrated in v2.0.2. Work with their native sessions through a common interface, switch engines with context handoff and bring your own authorized model configuration.
+Pi Coding Agent and OpenAI Codex are integrated in v2.0.9. Work with their native sessions through a common interface, switch engines with context handoff and bring your own authorized model configuration.
 
 ### Leave a task running. Come back to it later.
 
@@ -75,7 +75,7 @@ The same pattern works for software products, startups and internal engineering 
 
 ## Bring your own coding agents
 
-| Agent | Public v2.0.2 availability |
+| Agent | Public v2.0.9 availability |
 | --- | --- |
 | **Pi Coding Agent** | Integrated. Configurable providers, native sessions and Pi extensions, including Harness, LSP, context handoff and GoalPlus. |
 | **OpenAI Codex** | Integrated adapter. Install and authenticate a compatible Codex CLI with app-server. |
@@ -132,16 +132,23 @@ flowchart LR
 
 Web and Host can run together or separately. Browser login, repository authorization, model credentials and remote-device permissions are independent. Shared Host deployment provides application-level account scopes; it is **not an operating-system sandbox for mutually untrusted users**. Use dedicated system accounts or VMs, separate Host tokens and native configuration directories for different trust domains.
 
+## Before upgrading to 2.0.9
+
+A saved dedicated Windows test machine allows Work to run tests, interact with its desktop and clean test data when the corresponding tools are available. The previous desktop checkbox no longer applies. Remove the configuration to withdraw access. Personal assistance via `/sshme` remains separate.
+
+升级前请核对已保存的专用测试机。保存配置即允许 Work 使用已接入的工具执行测试、操作桌面及清理测试数据。旧的桌面勾选不再生效。清除配置可停止使用。个人协助 `/sshme` 独立管理。
+
 ## Quick Start
 
-Current source snapshot: **2.0.2**. Start with a private single-user Linux development machine or VM.
+Current source snapshot: **2.0.9**. Start with a private single-user Linux development machine or VM.
 
 Requirements: non-root Linux account, Node.js 22.x (at least 22.19) with matching development headers, npm 10, Git, Python 3 and a C compiler. Install and authenticate a compatible Codex CLI separately if you plan to use Codex. Configure your own model provider or API credentials.
 
 ```bash
 git clone https://github.com/awangs1986/pi-coffee-v2.git
 cd pi-coffee-v2
-git switch --detach v2.0.2
+git rev-parse HEAD
+test "$(cat VERSION)" = "2.0.9"
 npm ci
 npm run build
 
@@ -180,9 +187,9 @@ The detailed technical guides are currently in Chinese. Follow the deployment gu
 
 ## Release scope
 
-- Version 2.0.2 is a source snapshot for Linux Hosts and modern browsers, with Pi and Codex enabled. Bring your own authorized model accounts; credentials and subscriptions are not included.
+- Version 2.0.9 is a source snapshot for Linux Hosts and modern browsers, with Pi and Codex enabled. Bring your own authorized model accounts; credentials and subscriptions are not included.
 - All Pi npm workspace sources needed by this repository are included. The separate Desktop Provider dependency is pinned to an HTTPS tag URL with a lockfile integrity digest. Installation requires npm and GitHub Raw access.
-- Host includes R14.1 interfaces and Desktop Provider 0.13.1. The independently distributed Windows package `coffee-093.zip` is **not** included. Chat and Work can start without it. Obtain only an authorized matching package.
+- Host includes R14.2 interfaces and Desktop Provider 0.13.2. The independently distributed Windows package `coffee-094.zip` is **not** included. Chat and Work can start without it. Obtain only an authorized matching package.
 - MISHU remains disabled. Additional OAuth extensions, external backup services, live configuration and running data are not distributed. Web restart may require reauthentication; drain tasks before Host upgrades.
 - The repository starts with a clean history. Upstream component license notices are retained. **There is no unified open-source license at the project root.** Confirm the applicable permissions before use or redistribution.
 
@@ -217,7 +224,7 @@ PI Coffee V2 面向游戏公司、独立游戏工作室、软件公司、创业�
 | --- | --- |
 | **Pi Coding Agent** | 已接入，支持原生会话、模型供应商以及 Harness、LSP、上下文交接、GoalPlus 等扩展。 |
 | **OpenAI Codex** | 已接入适配器，需安装并登录兼容 app-server 的 Codex CLI。 |
-| Claude Code、Cursor、Grok Build、Antigravity | 源码已有引擎身份定义，但 v2.0.2 尚未启用；需要补充适配器、打包和验收。 |
+| Claude Code、Cursor、Grok Build、Antigravity | 源码已有引擎身份定义，但 v2.0.9 尚未启用；需要补充适配器、打包和验收。 |
 
 ### 如何部署？
 
@@ -230,9 +237,9 @@ PI Coffee V2 面向游戏公司、独立游戏工作室、软件公司、创业�
 
 ### 当前版本与发布边界
 
-- 本仓库提供 **2.0.2** 源码快照，主要支持 Linux 服务端和现代浏览器，当前启用 Pi、Codex 两种引擎。模型账号或 API 凭据由使用者自行准备。
+- 本仓库提供 **2.0.9** 源码快照，主要支持 Linux 服务端和现代浏览器，当前启用 Pi、Codex 两种引擎。模型账号或 API 凭据由使用者自行准备。
 - 根目录包含 Pi 扩展 npm workspaces，无需另外检出作者的代码仓库。Desktop Provider 固定到本仓库 HTTPS 标签地址，锁文件记录完整性摘要。首次安装需要访问 npm 公共源和 GitHub Raw。
-- Host 侧包含 R14.1 接口和 Provider 0.13.1。Windows 设备包 `coffee-093.zip` 由设备端项目单独交付，**未包含**在该仓库中。没有设备包也能启动聊天与开发工作台。不要下载来历不明的替代包。
+- Host 侧包含 R14.2 接口和 Provider 0.13.2。Windows 设备包 `coffee-094.zip` 由设备端项目单独交付，**未包含**在该仓库中。没有设备包也能启动聊天与开发工作台。不要下载来历不明的替代包。
 - MISHU 保持禁用。额外 OAuth 扩展、外部备份服务和模型凭据均不随仓库分发。示例域名与测试身份不可用于实际登录。
 - 本仓库独立初始化，不携带原开发仓库的历史、账号配置、部署记录或运行数据。保留上游组件许可证及必要出处。**项目根目录未授予统一的开源许可证**，请在使用和再分发之前确认授权范围。
 

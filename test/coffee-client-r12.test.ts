@@ -20,10 +20,11 @@ it('requires the complete named inventory including report before enabling Coffe
    .mockResolvedValueOnce(inventory({search:{}}))
    .mockResolvedValueOnce(inventory({...tools,report:null}))
    .mockResolvedValueOnce(inventory({...tools,call:{}}))
+   .mockResolvedValueOnce(inventory({...tools,remote_control:{name:'remote_control'}}))
    .mockResolvedValueOnce({data:[{name:'coffee_tools',tools,toolsError:'pending'}]})
    .mockResolvedValueOnce(inventory(tools));
  expect(await coffeeInventory({request,alive:true},'new')).toBe(true);
- expect(request).toHaveBeenCalledTimes(7);
+ expect(request).toHaveBeenCalledTimes(8);
  for(const [method,params] of request.mock.calls){
   expect(method).toBe('mcpServerStatus/list');
   expect(params).toEqual({threadId:'new',serverName:'coffee_tools',detail:'toolsAndAuthOnly'});

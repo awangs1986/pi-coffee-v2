@@ -16,8 +16,13 @@ it('starts the personal Host without broker, actor registry or source qualificat
   const port=stdout.match(/Host ws:\/\/127\.0\.0\.1:(\d+)\/host/)![1];
   const response=await fetch(`http://127.0.0.1:${port}/api/backup`,{headers:{authorization:'Bearer personal-test','x-pi-coffee-actor':'fixtureadmin'}});
   expect(response.status).toBe(200);const status=await response.json();
-  expect(status).toMatchObject({personal:true,canManage:true,repository:{configured:false}});
+  expect(status).toMatchObject({personal:true,canManage:true,nativeSource:{known:true},repository:{configured:false}});
   expect(status.repository.activationUnavailable).toBeUndefined();
+  const other = await fetch(`http://127.0.0.1:${port}/api/backup`,{headers:{
+    authorization:'Bearer personal-test','x-pi-coffee-actor':'bob','x-pi-coffee-user':'bob',
+  }});
+  expect(other.status).toBe(200);
+  expect(await other.json()).not.toHaveProperty('nativeSource');
  }finally{if(child.exitCode===null&&child.signalCode===null){const closed=once(child,'close');child.kill('SIGTERM');await closed;}await rm(root,{recursive:true,force:true});}
 },30000);
 

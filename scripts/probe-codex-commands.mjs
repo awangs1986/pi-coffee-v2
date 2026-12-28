@@ -47,6 +47,7 @@ wss.on('connection',socket=>{
    commands.push(frame);const task=socket.task;
    const answer=()=>{
     if(frame.args==='pause'||frame.args==='resume')goals.set(task,{...goals.get(task),status:frame.args==='pause'?'paused':'active'});
+    else if(frame.args==='clear')goals.delete(task);
     else if(frame.args)goals.set(task,{objective:frame.args,status:'active',tokensUsed:1200,tokenBudget:50000});
     const goal=goals.get(task)||null;
     if(frame.args)send({type:'event',sessionId:task,event:{type:'goal_updated',goal}});
@@ -60,27 +61,95 @@ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 let browser;
 try{
  browser=await chromium.launch({headless:true,...(process.env.BROWSER_EXECUTABLE?{executablePath:process.env.BROWSER_EXECUTABLE}:{})});
- const page=await browser.newPage();page.on('pageerror',error=>errors.push(error.message));page.setDefaultTimeout(6000);
+ const page=await browser.newPage();
+ const capture=async(label,selector)=>{
+  if(!process.env.EVIDENCE_DIR)return;
+  await mkdir(process.env.EVIDENCE_DIR,{recursive:true});
+  await page.locator(selector).screenshot({path:join(process.env.EVIDENCE_DIR,label+'.png')});
+ };
+ page.on('pageerror',error=>errors.push(error.message));page.setDefaultTimeout(6000);
  await page.goto('http://127.0.0.1:'+server.address().port);await page.locator('[data-session-id="a"] .session-main').click();
  await page.locator('#prompt').fill('/goal Finish tests');await page.locator('#send').click();await page.locator('#native-command-result h2').filter({hasText:'Codex /goal'}).waitFor();
- if(commands.filter(c=>c.args).length!==1||prompts.length)throw Error('Goal became a prompt');await page.locator('#native-command-result button').click();
+ if(commands.filter(c=>c.args).length!==1||prompts.length)throw Error('Goal became a prompt');await page.locator('#native-command-result').getByRole('button',{name:'关闭',exact:true}).click();
  await page.locator('#goal-state').filter({hasText:'进行中'}).waitFor();
  activeSocket.send(JSON.stringify({v:1,type:'event',sessionId:'a',event:{type:'agent_settled'}}));
  if(await page.locator('#goal-status').isHidden())throw Error('A turn boundary hid the persistent goal');
  await page.getByRole('button',{name:'暂停',exact:true}).click();await page.locator('#goal-state').filter({hasText:'已暂停'}).waitFor();
  await page.getByRole('button',{name:'继续',exact:true}).click();await page.locator('#goal-state').filter({hasText:'进行中'}).waitFor();
  await page.reload();await page.locator('#goal-state').filter({hasText:'进行中'}).waitFor();
+ // Measure the text itself. An expanding objective box can mask a large gap.
+ const showGoal=async goal=>{
+  activeSocket.send(JSON.stringify({v:1,type:'event',sessionId:'a',event:{type:'goal_updated',goal}}));
+  await page.waitForFunction(text=>document.querySelector('#goal-objective').textContent===text,goal.objective);
+ };
+ const strip=page.locator('#goal-status');
+ await page.setViewportSize({width:1920,height:900});
+ await showGoal({status:'complete',objective:'按计划完成检查并定时汇报进度',timeUsedSeconds:10796});
+ const gap=await strip.evaluate(node=>{
+  const text=document.createRange();
+  text.selectNodeContents(node.querySelector('#goal-objective'));
+  return node.querySelector('#goal-usage').getBoundingClientRect().left-text.getBoundingClientRect().right;
+ });
+ await capture('goal-complete','#goal-status');
+ if(gap<0||gap>12)throw Error('Unexpected gap after goal text: '+gap+'px');
+ await showGoal({...goals.get('a'),objective:'长目标内容'.repeat(100)});
+ for(const width of [1280,390]){
+  await page.setViewportSize({width,height:844});
+  const fits=await strip.evaluate(node=>{
+   const objective=node.querySelector('#goal-objective');
+   return node.scrollWidth<=node.clientWidth+1&&objective.clientWidth>0&&objective.scrollWidth>objective.clientWidth&&
+    [...node.querySelectorAll('.goal-label, .goal-usage, button')].every(el=>!el.clientWidth||el.scrollWidth<=el.clientWidth+1);
+  });
+  if(!fits)throw Error('Long goal displaced its controls at '+width);
+ }
+ evidence.push({completedGoalGapPx:gap,longGoalFits:true});
+ await showGoal(goals.get('a'));
  await page.setViewportSize({width:390,height:844});
  const layout=await page.locator('#goal-status').evaluate(node=>({width:node.getBoundingClientRect().width,height:node.getBoundingClientRect().height,scroll:node.scrollWidth,client:node.clientWidth}));
  if(layout.scroll>layout.client+1||layout.height>60)throw Error('Goal strip overflowed mobile composer');
+ const sendChild=(cursor,rows)=>activeSocket.send(JSON.stringify({v:1,type:'event',sessionId:'a',cursor,
+  event:{type:'subagent_count',count:rows.length,subagents:rows,subagentsAt:Date.now()}}));
+ const child={id:'codex-1',name:'reviewer',model:'gpt-6.3-astra',thinkingLevel:'high',status:'running',startedAt:Date.now()-65000,tokens:1002};
+ sendChild(1,[child]);
+ await page.locator('#subagent-toggle').filter({hasText:'gpt-6.3-astra high'}).click();
+ await page.locator('[data-field=model]').filter({hasText:'gpt-6.3-astra high'}).waitFor();
+ await capture('mobile-tasks','.composer-wrap');
+ sendChild(2,[child,{...child,id:'codex-2',name:'tester',thinkingLevel:'low'}]);
+ await page.locator('[data-field=model]').filter({hasText:'gpt-6.3-astra low'}).waitFor();
+ if(await page.locator('#subagent-details').evaluate(node=>node.scrollWidth>node.clientWidth+1))throw Error('Mobile child panel overflow');
+ await page.locator('#goal-details').click();
+ const goalMenu=page.locator('#native-command-result');
+ const action=name=>goalMenu.getByRole('button',{name,exact:true});
+ await action('暂停').click();await action('继续').waitFor();
+ await capture('mobile-goal','#native-command-result .modal');
+ await action('继续').click();await action('暂停').waitFor();
+ await action('关闭').click();
  await page.setViewportSize({width:1280,height:800});
+ await capture('desktop-tasks','.composer-wrap');
+ await page.locator('#prompt').fill('/goal');
+ await page.locator('#slash [data-goal-action=pause]').click();
+ await page.locator('#goal-state').filter({hasText:'已暂停'}).waitFor();
+ if(await page.locator('#prompt').inputValue())throw Error('Picked goal command left in the prompt');
+ await page.locator('#prompt').fill('/goal');await page.locator('#send').click();
+ await action('继续').waitFor();
+ await capture('desktop-goal','#native-command-result .modal');
+ await action('取消目标').click();
+ await goalMenu.locator('pre').filter({hasText:'没有设置目标'}).waitFor();
+ await page.locator('#goal-status').waitFor({state:'hidden'});
+ await action('关闭').click();
+ if(!await page.locator('#subagent-details').isVisible()||prompts.length||
+    commands.filter(c=>c.args).map(c=>c.args).join(',')!=='Finish tests,pause,resume,pause,resume,pause,clear')
+  throw Error('Goal action leaked to another row, repeated or became a prompt');
+ sendChild(3,[]);
+ evidence.push({goalPicker:true,goalActions:true,goalClear:true,perChildEffort:true,goalAndChildrenIndependent:true});
+
  evidence.push({persistentGoal:true,pauseResumeWithoutPrompt:true,goalRestoredAfterReload:true,mobileGoalLayout:layout});
  await page.locator('#prompt').fill('/logout');await page.locator('#send').click();if(await page.locator('#prompt').inputValue()!=='/logout'||prompts.length)throw Error('Unsupported command lost draft or sent prompt');
  await page.locator('#prompt').fill('/export');const downloading=page.waitForEvent('download');await page.locator('#send').click();const download=await downloading;const exported=await readFile(await download.path(),'utf8');if(!exported.includes('Oldest message'))throw Error('Export was not downloaded');
  await page.locator('#prompt').fill('/goal delayed');await page.locator('#send').click();
  for(let i=0;i<50&&!delayed;i++)await page.waitForTimeout(10);if(!delayed)throw Error('Delayed request absent');
  await page.locator('#prompt').fill('/rename');await page.locator('#send').click();await page.locator('#modal-title').filter({hasText:'重命名'}).waitFor();delayed();await page.locator('#native-command-result').waitFor();
- if(!await page.locator('#modal-title').innerText().then(text=>text.includes('重命名')))throw Error('Command result replaced an existing dialog');await page.locator('#native-command-result button').click();await page.locator('#modal-cancel').click();delayed=undefined;
+ if(!await page.locator('#modal-title').innerText().then(text=>text.includes('重命名')))throw Error('Command result replaced an existing dialog');await page.locator('#native-command-result').getByRole('button',{name:'关闭',exact:true}).click();await page.locator('#modal-cancel').click();delayed=undefined;
  await page.locator('#prompt').fill('/goal delayed');await page.locator('#send').click();await page.waitForFunction(()=>document.querySelector('#prompt').value==='/goal delayed');
  for(let i=0;i<50&&!delayed;i++)await page.waitForTimeout(10);if(!delayed)throw Error('Delayed request absent');
  await page.locator('[data-session-id="b"] .session-main').click();delayed();await page.waitForTimeout(100);if(await page.locator('#native-command-result').count())throw Error('Late native result painted another task');

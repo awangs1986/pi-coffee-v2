@@ -4,7 +4,7 @@ import {lstat, mkdir, mkdtemp, open, opendir, realpath, rename, rm, writeFile} f
 import {dirname, join, relative, resolve, sep} from 'node:path';
 import {checkedTaskRoot} from './task-storage.js';
 
-export type ExtraRepository = {id:string; label:string; identity:string};
+export type ExtraRepository = {id:string; label:string; identity:string; attached?:true; displayName?:string};
 type Git = (cwd:string, args:string[], options:{
   env:NodeJS.ProcessEnv; timeout:number; maxBuffer:number; input?:Buffer;
 })=>Promise<{stdout:Buffer;stderr:Buffer}>;
@@ -105,18 +105,34 @@ async function inspect(root:string,label:string){
 }
 
 /** Only the Host's validated per-task directory is a discovery boundary. */
-export async function discoverTurnRepositories(taskRoot:string):Promise<{repositories:ExtraRepository[];limited:boolean}>{
+export interface AttachedRepository {key:string;label:string}
+export async function discoverTurnRepositories(taskRoot:string,attached:AttachedRepository[]=[]):Promise<{repositories:ExtraRepository[];limited:boolean}>{
   const root=await checkedTaskRoot(taskRoot);
   const candidates:Awaited<ReturnType<typeof inspect>>[]=[];
   let visited=0,limited=false;
+  // Registered companions have priority. Only Host-owned slot keys can name
+  // a checkout in the nested directory. Display labels are never used as paths.
+  if(attached.length){
+    const nested=join(root,'repositories');
+    try{
+      await directoryInfo(nested);
+      for(const {key,label} of attached){
+        try{
+          const candidate=await inspect(nested,key);
+          candidate.repo={...candidate.repo,attached:true,displayName:label};
+          candidates.push(candidate);
+        }catch{limited=true;}
+      }
+    }catch{limited=true;}
+  }
   for await(const child of await opendir(root)){
     if(++visited>MAX_ENTRIES){limited=true;break;}
-    if(!child.isDirectory()||!safeName(child.name))continue;
+    if(!child.isDirectory()||!safeName(child.name)||(attached.length&&child.name==='repositories'))continue;
     try {
       if(await metadata(join(root,child.name,'.git')))candidates.push(await inspect(root,child.name));
     } catch {limited=true;}
   }
-  candidates.sort((a,b)=>b.activity-a.activity||a.repo.label.localeCompare(b.repo.label));
+  candidates.sort((a,b)=>Number(!!b.repo.attached)-Number(!!a.repo.attached)||b.activity-a.activity||a.repo.label.localeCompare(b.repo.label));
   return {repositories:candidates.slice(0,MAX_REPOSITORIES).map(c=>c.repo),limited:limited||candidates.length>MAX_REPOSITORIES};
 }
 
@@ -162,7 +178,8 @@ export class TurnRepositoryStore {
   }
 
   async snapshot(taskRoot:string,repo:ExtraRepository):Promise<string>{
-    const root=await checkedTaskRoot(taskRoot);
+    const base=await checkedTaskRoot(taskRoot);
+    const root=repo.attached?await checkedTaskRoot(join(base,'repositories')):base;
     const source=await inspect(root,repo.label);
     requireSafe(source.repo.identity===repo.identity);
     const cooldown=overBudget.get(repo.identity);

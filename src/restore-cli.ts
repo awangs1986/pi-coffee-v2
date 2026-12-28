@@ -1,4 +1,5 @@
 /** Authenticated Host recovery client. This process never opens repository keys. */
+import {readRestoreConflict} from './host/restore-conflict.js';
 import {open,realpath} from 'node:fs/promises';import {constants} from 'node:fs';import {isAbsolute,resolve} from 'node:path';import {normalizeUsername} from './shared/identity.js';
 const args=process.argv.slice(2),command=args.shift(),options=new Map<string,string>();
 try{
@@ -25,5 +26,11 @@ try{
  }else if(command==='preview'){if(!personal)throw Error('personal_profile_required');body={action:'restore-preview',scope:scope??profile.user,taskId:required('task'),jobId:required('job'),...(options.has('--mode')?{mode:required('mode')}:{})};}
  else if(command==='confirm'){if(!personal)throw Error('personal_profile_required');const revision=Number(required('revision'));if(!Number.isSafeInteger(revision)||revision<1)throw Error('revision_invalid');body={action:'restore-confirm',id:required('id'),revision,digest:required('digest')};}
  else if(command==='points')body={action:'recovery-points',...(scope?{scope}:{}),query};else if(command==='status')body=scope?{action:'status',scope}:undefined;else if(command==='request')body={action:'account-restore-request',...(scope?{scope}:{}),jobIds:required('jobs').split(','),...(options.has('--mode')?{mode:required('mode')}:{})};else{const revision=Number(required('revision'));if(!Number.isSafeInteger(revision)||revision<1)throw Error('revision_invalid');body={action:'account-restore-'+command,id:required('id'),revision,...(['approve','publish'].includes(command)?{digest:required('digest')}:{})};}
- const response=await fetch(new URL('/api/backup',endpoint),{method:body?'POST':'GET',headers:{authorization:'Bearer '+profile.token,...(profile.user==='__legacy_default__'?{}:{'x-pi-coffee-user':profile.user}),'x-pi-coffee-actor':profile.actor,'content-type':'application/json'},...(body?{body:JSON.stringify(body)}:{}),redirect:'error',signal:AbortSignal.timeout(['plan','publish','preview','confirm','account-preview','account-confirm','collection-preview','collection-confirm','collection-cancel'].includes(command)?30*60000:10000)}),text=await response.text();if(Buffer.byteLength(text)>1024*1024)throw Error('response_limit');if(!response.ok)throw Error('http_'+response.status);console.log(JSON.stringify(JSON.parse(text)));
+ const response=await fetch(new URL('/api/backup',endpoint),{method:body?'POST':'GET',headers:{authorization:'Bearer '+profile.token,...(profile.user==='__legacy_default__'?{}:{'x-pi-coffee-user':profile.user}),'x-pi-coffee-actor':profile.actor,'content-type':'application/json'},...(body?{body:JSON.stringify(body)}:{}),redirect:'error',signal:AbortSignal.timeout(['plan','publish','preview','confirm','account-preview','account-confirm','collection-preview','collection-confirm','collection-cancel'].includes(command)?30*60000:10000)}),text=await response.text();
+ if(Buffer.byteLength(text)>1024*1024)throw Error('response_limit');
+ if(!response.ok){
+  const detail=personal&&response.status===409?readRestoreConflict(command,text):undefined;
+  console.error(JSON.stringify({error:'http_'+response.status,...detail}));
+  process.exitCode=1;
+ }else console.log(JSON.stringify(JSON.parse(text)));
 }catch(error){const message=error instanceof Error&&/^[a-z_][a-z_0-9-]{0,63}$/.test(error.message)?error.message:'recovery_request_failed';console.error(JSON.stringify({error:message}));process.exitCode=1;}

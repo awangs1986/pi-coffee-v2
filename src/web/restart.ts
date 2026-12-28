@@ -1,5 +1,6 @@
 import {mkdir,readFile,open,rename,rmdir} from 'node:fs/promises';
 import {isAbsolute,join} from 'node:path';
+import {supervisorIntent,type SupervisorEndpoint} from './supervisor.js';
 import {randomUUID} from 'node:crypto';
 
 export interface RestartOptions {stateDir:string;operators:string[]}
@@ -9,7 +10,7 @@ const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const busy=(op:Operation|null)=>Boolean(op&&['scheduled','running'].includes(op.phase));
 /** Durable admission only. An independent operator-owned systemd worker executes it. */
 export class Restarts {
- constructor(private readonly options:RestartOptions){
+ constructor(private readonly options:RestartOptions,private readonly supervisor?:SupervisorEndpoint){
   if(!isAbsolute(options.stateDir)||!options.operators.length||options.operators.some(x=>!(/^(id:[1-9][0-9]*|login:[a-z0-9_.-]+)$/i.test(x))))throw Error('Invalid restart configuration');
  }
  allows(owner:string){return this.options.operators.includes(owner);}
@@ -25,8 +26,31 @@ export class Restarts {
   if(!receipt)throw new RestartError(503,'restart_state_unavailable');
   return receipt;
  }
+ private async managed(owner:string,id?:string,submit=false){
+  const intent=submit?{action:'restart',scope:'both',confirmed:true,operationId:id}:
+    id?{action:'result',operationId:id}:{action:'restart-status'};
+  const answer=await supervisorIntent(this.supervisor!,owner,intent);
+  if(!answer.ok){
+   if(answer.error==='forbidden')throw new RestartError(403,'restart_forbidden');
+   if(answer.error==='cooldown')throw new RestartError(429,'restart_cooldown');
+   if(['conflict','busy'].includes(answer.error))throw new RestartError(409,'restart_busy');
+   if(!submit&&id&&answer.error==='not_found')return {available:true,busy:false,operation:null};
+   throw new RestartError(503,'restart_unavailable');
+  }
+  const current=answer.operation;
+  if(!id&&typeof answer.busy!=='boolean')throw new RestartError(503,'restart_unavailable');
+  if(!current&&!id)return {available:true,busy:answer.busy,operation:null};
+  if(current?.action!=='restart'||current.scope!=='both'||!uuid.test(current.operationId)||
+    id&&id!==current.operationId||!['accepted','running','succeeded','failed','unknown'].includes(current.phase))
+   throw new RestartError(503,'restart_unavailable');
+  const op={id:current.operationId,phase:current.phase==='accepted'?'scheduled':current.phase,
+    updatedAt:current.updatedAt,webReady:current.actualRoles?.web?.healthy,hostReady:current.actualRoles?.host?.healthy};
+  return {available:true,busy:answer.busy??['scheduled','running','unknown'].includes(op.phase),operation:op};
+ }
  async status(owner:string,id?:string){
+  if(!this.allows(owner))throw new RestartError(403,'restart_forbidden');
   if(id!==undefined&&!uuid.test(id))throw new RestartError(400,'invalid_restart_request');
+  if(this.supervisor)return this.managed(owner,id);
   const current=await this.current(),op=id?await this.read('receipts/'+id+'.json'):current;
   return {available:true,busy:busy(current),operation:op?.owner===owner?{id:op.id,phase:op.phase,step:op.step,reason:op.reason,updatedAt:op.updatedAt}:null};
  }
@@ -39,6 +63,7 @@ export class Restarts {
  async request(owner:string,input:unknown){
   if(!this.allows(owner))throw new RestartError(403,'restart_forbidden');
   if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).sort().join(',')!=='confirmed,id'||(input as any).confirmed!==true||typeof (input as any).id!=='string'||!uuid.test((input as any).id))throw new RestartError(400,'invalid_restart_request');
+  if(this.supervisor)return this.managed(owner,(input as {id:string}).id,true);
   await mkdir(this.options.stateDir,{recursive:true,mode:0o700});
   await mkdir(join(this.options.stateDir,'receipts'),{recursive:true,mode:0o700});
   const lock=join(this.options.stateDir,'admission.lock');

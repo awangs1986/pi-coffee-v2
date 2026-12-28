@@ -32,7 +32,9 @@ try{
   });
   try{
    await page.goto('http://127.0.0.1:'+web.address().port+'/conversations/question-'+engine+'?syncProtocol=1');
-   await page.waitForFunction(()=>document.querySelector('#send')?.title==='发送');
+   // The send button already has its default title before the Host opens the session.
+   await page.locator('#thread').filter({hasText:transcript.at(-1).text}).waitFor();
+   await page.waitForFunction(()=>!document.querySelector('#prompt')?.disabled&&document.querySelector('#send')?.title==='发送');
    const session=sessions.get('question-'+engine);assert.ok(session);
    session.state.isStreaming=true;session.emit({type:'agent_start'});
    const question=id=>({type:engine==='pi'?'extension_ui_request':'native_request',method:engine==='pi'?'select':'input',id,title:'Choose synthetic color',options:['Blue','Red'],required:true});

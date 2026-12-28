@@ -62,3 +62,65 @@ it('stops the active turn without clearing or dispatching waiting user inputs',a
   expect((await session.getHistory()).entries.filter(row=>row.kind==='user').map(row=>row.text)).toEqual(['hold: active']);
  }finally{await session.stop();await rm(root,{force:true,recursive:true,maxRetries:3});}
 });
+
+it.each(['unavailable','expired'])('never dispatches an %s SSHME prompt as ordinary input and records a definite cancellation',async mode=>{
+ const root=await mkdtemp(join(tmpdir(),'coffee-no-grant-'));
+ const factory=new RpcPiSessionFactory({cliPath:resolve('test/fixtures/fake-pi-rpc.mjs'),cwd:root,sessionDir:root});
+ const states:string[]=[];
+ const session=new HostSession({id:randomUUID(),factory,onCommand:async(_,__,state)=>states.push(state),
+  beforeDelivery:async()=>{if(mode==='expired')throw Error('SSH assistance request expired');}});
+ try{
+  await session.start();
+  const id='web-sshme-'+randomUUID();
+  await session.preparePrompt(id);
+  await expect(session.prompt(id,'do not deliver')).rejects.toThrow(/SSHME/);
+  await expect.poll(()=>states.at(-1)).toBe('cancelled');
+  expect((await session.getHistory()).entries.some(e=>e.kind==='user')).toBe(false);
+ }finally{await session.stop();await rm(root,{recursive:true,force:true});}
+});
+
+it('cancels a revoked Work input after profile setup and refuses a continuation without a page association',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'coffee-late-revoke-'));
+ const factory=new RpcPiSessionFactory({cliPath:resolve('test/fixtures/fake-pi-rpc.mjs'),cwd:root,sessionDir:root});
+ const states:string[]=[],verified:string[]=[];
+ const session=new HostSession({id:randomUUID(),factory,onCommand:async(_,__,state)=>states.push(state),
+  beforeDelivery:async(_,__,id)=>id?.startsWith('web-sshme-work-')?true:undefined,
+  confirmDelivery:async(_,id)=>{verified.push(id);throw Error('target_changed');}});
+ try{
+  await session.start();
+  for(const id of ['web-sshme-work-first','web-sshme-continue-forged']){
+   await session.preparePrompt(id);
+   await expect(session.prompt(id,'do not deliver')).rejects.toThrow(/SSHME/);
+   expect(states.at(-1)).toBe('cancelled');
+  }
+  expect(verified).toEqual(['web-sshme-work-first']);
+  expect((await session.getHistory()).entries.some(e=>e.kind==='user')).toBe(false);
+ }finally{await session.stop();await rm(root,{recursive:true,force:true});}
+});
+
+it('admits a new Web turn after restoring stopped or target-rejected input but never overtakes unconfirmed native work',async()=>{
+ const {QueueStore}=await import('../src/host/queue-store.js');
+ const root=await mkdtemp(join(tmpdir(),'coffee-recovered-queue-'));
+ const factory=new RpcPiSessionFactory({cliPath:resolve('test/fixtures/fake-pi-rpc.mjs'),cwd:root,sessionDir:root});
+ const queueStore=new QueueStore(join(root,'queue'));
+ try{
+  for(const delivery of ['unsent','unknown'] as const){
+   const id=randomUUID();
+   await queueStore.write(id,[{status:'failed',held:true,id:'held',text:'held',revision:2,imageCount:0},
+    {status:'failed',delivery,id:'blocked',text:'old',revision:3,imageCount:0}]);
+   const session=new HostSession({id,factory,queueStore});
+   try{
+    await session.start();
+    expect(session.isBusy).toBe(true);
+    await expect(session.preparePrompt('automation')).rejects.toThrow();
+    const fresh=session.preparePrompt('fresh',false,undefined,0,undefined,'web');
+    if(delivery==='unknown'){await expect(fresh).rejects.toThrow(/核对/);continue;}
+    await fresh;
+    await session.prompt('fresh','only this');
+    await expect.poll(()=>session.hasActiveRun).toBe(false);
+    expect((await session.getHistory()).entries.filter(row=>row.kind==='user').map(row=>row.text)).toEqual(['only this']);
+    expect(session.queueFrame.items.map(row=>row.id)).toEqual(['held','blocked']);
+   }finally{await session.stop();}
+  }
+ }finally{await rm(root,{recursive:true,force:true,maxRetries:3});}
+});

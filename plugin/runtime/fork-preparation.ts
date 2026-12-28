@@ -3,7 +3,7 @@ import {join} from 'node:path';
 import {bounded,preparationExecution,readPreparationArtifact} from '../../src/host/preparation-execution.js';
 import {durableFile,sha} from '../../src/host/restore-files.js';
 import {codexPreparation} from './codex/preparation.js';
-import {ForkTurnFailure,applyForkSettings,handoffPrompt,seedForkPrompt,forkTurn,HANDOFF_END,FORK_END,type ForkMode,type ForkPreparationControl} from '../../src/host/fork.js';
+import {ForkTurnFailure,applyForkSettings,handoffPrompt,seedForkPrompt,forkTurn,forkTurnTimeout,HANDOFF_END,FORK_END,type ForkMode,type ForkPreparationControl} from '../../src/host/fork.js';
 import type {AgentHistory,AgentSession,AgentSessionFactory} from '../../src/host/agent-adapter.js';
 import type {NativeAgentOptions} from '../../src/host/native/factory.js';
 import {ClaudeSession} from './claude/claude.js';
@@ -25,7 +25,7 @@ export async function executeForkPreparation(options:NativeAgentOptions,ports:Fo
     const records=join(await options.workspaces.forkRecordsDirectory(targetId),'source-history.json');
     const controller=new AbortController();
     const abort=()=>controller.abort(control?.signal.reason);control?.signal.addEventListener('abort',abort,{once:true});if(control?.signal.aborted)abort();
-    const stage=<T>(name:string,run:()=>Promise<T>)=>control?control.stage(name,run):bounded(run,['summary','seed'].includes(name)?180000:120000,controller.signal);
+    const stage=<T>(name:string,run:()=>Promise<T>)=>control?control.stage(name,run):bounded(run,['summary','seed'].includes(name)?forkTurnTimeout(name):120000,controller.signal);
     let savedSummary:string|undefined;
     if(control?.summary){savedSummary=await readPreparationArtifact(join(await options.workspaces.forkRecordsDirectory(targetId),'handoff.md'),256*1024);if(sha(savedSummary)!==control.summary.digest)throw Error('Saved summary changed; resume refused');}
     let session:AgentSession|undefined,temporaryFactory:AgentSessionFactory|undefined;
@@ -64,7 +64,7 @@ export async function executeForkPreparation(options:NativeAgentOptions,ports:Fo
       const preparationSettings=engine==='codex'?{...target.fork.settings,...codexPreparation}:target.fork.settings;
       if(session)await applyForkSettings(session,preparationSettings);
       const prepareTurn=async(prompt:string,marker:string,phase:string)=>{
-        try{return await stage(phase,()=>forkTurn(session!,prompt,marker,controller.signal,180000,receipt=>control?.turnCompleted?.(phase,receipt)??Promise.resolve()));}
+        try{return await stage(phase,()=>forkTurn(session!,prompt,marker,controller.signal,forkTurnTimeout(phase),receipt=>control?.turnCompleted?.(phase,receipt)??Promise.resolve()));}
         catch(error){const Failure=error instanceof ForkTurnFailure?ForkTurnFailure:Error;throw new Failure(`Fork handoff ${phase} failed (${preparationSettings.model?.id??engine} / ${preparationSettings.thinkingLevel??'default'}): ${error instanceof Error?error.message:'Preparation failed'}`);}
       };
       const exported=engine==='claude'?await readPreparationArtifact(records,1024*1024):undefined;if(exported&&Buffer.byteLength(exported)>1024*1024)throw new Error('Claude Handoff history is too large for preparation; source and snapshot retained');

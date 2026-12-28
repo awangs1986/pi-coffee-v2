@@ -43,6 +43,8 @@ export interface HistoryDisplayPage extends AgentHistory { olderCursor:string|nu
 export interface AgentUsageRecord {callId:string;model:string;at:string;purpose:"foreground"|"report"|"memory"|"context";source:"native-log"|"native-event";input?:number;output?:number;cacheRead?:number;cacheWrite?:number;status?:string;inputIncludesCache?:boolean}
 
 export interface AgentHistoryRead {
+  /** Last model selection on this branch, observed without opening a runtime. */
+  currentModel?: { provider: string; id: string };
   /** Native call/message identities, never projected positional display IDs. */
   usage?: AgentUsageRecord[];
   history: AgentHistory;
@@ -71,9 +73,33 @@ export interface AgentModels {
 /** Evidence returned by a native prompt RPC. A successful void return carries no native ID. */
 export interface NativePromptAcceptance { nativeRunId: string }
 
+export type GoalCapability = 'single'|'goal'|'conflict'|'unavailable';
+/** Issued only by Host queue admission. Recheck immediately before each mutation. */
+export interface NativeGoal {
+  operationId:string;
+  binding:string;
+  objective:string;
+  prompt:string;
+  authorize():Promise<void>;
+}
+
 export interface AgentSession {
+  /** Pinned implementation chosen by the resident, never supplied by the browser. */
+  executorVersion?:string;
+  executorDigest?:string;
+  /** Private launch evidence. Never accepted from an operator or a tool. */
+  matchesExecutor?(release:import('./executor-handoff.js').ExecutorRelease):Promise<boolean>;
+  /** Passive evidence from the already opened native transport. */
+  executionIdentity?(): {engine: 'pi' | 'codex'; nativeId?: string; state: 'connected' | 'unknown' | 'exited'};
+  /** Inspect an already connected session without sending a prompt. */
+  goalCapability?():Promise<GoalCapability>;
+  /** Return evidence for the first actual run, never just a command disposition. */
+  startGoal?(goal:NativeGoal):Promise<NativePromptAcceptance>;
   /** Reads already observed live evidence without starting or querying a native runtime. */
   readRunEvidence?(runId?:string):AgentRunEvidence|Promise<AgentRunEvidence>;
+  /** Passive, bounded evidence only. Omission or unknown blocks a read-only
+   * handoff probe. Never use this in place of a real writer check. */
+  probeBackgroundState?(): {known:boolean;active:number};
   backgroundState?(): Promise<{known:boolean;active:number}>;
   /** Stable opt-in instruction slot; never appends another historical message. */
   setTurnInstructions?(instructions:string|undefined,assistance?:boolean):Promise<void>;
@@ -88,7 +114,7 @@ export interface AgentSession {
   /** Completed conversation entries from the durable session, display-ready. */
   getHistory(): Promise<AgentHistory>;
   /** One native display window; requires getHistoryBinding; never a complete export. */
-  getHistoryPage?(cursor?:string):Promise<HistoryDisplayPage>;
+  getHistoryPage?(cursor?:string,signal?:AbortSignal):Promise<HistoryDisplayPage>;
   getHistoryBinding?():string;
   rename(name: string): Promise<void>;
   getModels(): Promise<AgentModels>;
@@ -117,6 +143,17 @@ export interface AgentRunEvidence {
 }
 
 export interface AgentSessionFactory {
+  /** An isolated Chat store, never a project runtime. Only Host-owned paths and capabilities. */
+  isolatedChat?(root:string, runtime?:{extensions:string[];env:Record<string,string>}): {
+    open(id:string, options:{requireExisting:boolean}):Promise<AgentSession>;
+    read(id:string):Promise<AgentHistoryRead>;
+  };
+  /** Restricted native thread, no project context or model-callable Host tools. */
+  restrictedChat?(root:string): {
+    open(id:string, options: {model?:string; nativeId?:string; context(text:string):Promise<string>})
+      :Promise<{session:AgentSession; nativeId:string}>;
+    read(nativeId:string):Promise<AgentHistoryRead>;
+  };
   /** Materialize a task-owned native output; returns a path inside task data, never an arbitrary native file. */
   resolveArtifact?(sessionId:string,path:string):Promise<string|undefined>;
   /** Isolated native candidate extraction; never writes the source thread or enables tools. */
@@ -125,6 +162,8 @@ export interface AgentSessionFactory {
   contextResetEngines?():AgentEngine[];
   /** True only when prompt correlation is persisted and passively recoverable. */
   supportsDispatchCorrelation?(sessionId:string):Promise<boolean>;
+  /** A correlated prompt with a Host-enforced, tool-free target turn. */
+  supportsReadOnlyInquiry?(sessionId:string):Promise<boolean>;
  /** Passive exact native run audit; never starts a runtime or replays work. */
  readRunEvidence?(sessionId:string,runId?:string):Promise<AgentRunEvidence>;
   inspectForkSource?(id:string):Promise<{history:AgentHistory;settings:import('./fork.js').ForkSettings;title?:string;binding:string}>;
@@ -135,6 +174,13 @@ export interface AgentSessionFactory {
   forkNative?(sourceNativeId:string,options:{sessionId:string;cwd:string;sourceCwd:string}):Promise<AgentSession>;
   /** Called after verified-idle sessions are released, before re-opening with changed credentials. */
   resetTaskRuntime?(id:string):Promise<void>;
+  prepareExecutorAdmission?(release:import('./executor-handoff.js').ExecutorRelease):Promise<()=>void>;
+  executorAdmission?(engine:'pi'|'codex'):string|undefined;
+  restoreExecutor?(binding:import('./executor-handoff.js').HandoffBinding,release:import('./executor-handoff.js').ExecutorRelease,
+    sourceDigest:string):Promise<()=>void>;
+  prepareExecutor?(target:import('./executor-handoff.js').HandoffTarget, release:import('./executor-handoff.js').ExecutorRelease,
+    fallback?:import('./executor-handoff.js').ExecutorRelease):
+    Promise<import('./executor-handoff.js').ExecutorReplacement>;
   /** Read durable native history without starting/resuming a runtime or changing native state. */
   readHistory?(sessionId: string): Promise<AgentHistoryRead>;
   prepareTakeover?(id:string, operation:import("./takeover.js").TakeoverState, history:AgentHistory):Promise<{session:AgentSession;commit():Promise<void>;rollback():Promise<void>}>;
@@ -143,6 +189,7 @@ export interface AgentSessionFactory {
   cancelTakeovers?(): Promise<void>;
   close?(): Promise<void>;
   capabilities?(id:string):Promise<import("../shared/protocol.js").AgentCapabilities>;
+  engineObservations?():EngineAvailability[];
   engineDirectory?():Array<{id:AgentEngine;name:string;chat:boolean;enabled:boolean;commandCatalog:boolean;capabilities?:import('../shared/protocol.js').AgentCapabilities}>;
   engines?(): Promise<EngineAvailability[]>;
   engineAvailability?(engine: AgentEngine, refresh?: boolean): Promise<EngineAvailability>;
@@ -155,4 +202,9 @@ export interface AgentSessionFactory {
   list(): Promise<AgentSessionListing[]>;
   /** Remove a conversation from the durable store. Resolves false when unknown. */
   delete(sessionId: string): Promise<boolean>;
+}
+
+/** Only when no native request crossed the delivery boundary. */
+export class DeliveryCancelledError extends Error {
+  constructor(message='Instruction cancelled by Stop before native delivery'){super(message);this.name='DeliveryCancelledError';}
 }

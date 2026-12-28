@@ -14,6 +14,20 @@ function shape(v:unknown,required:string[],optional:string[]=[]):asserts v is Ro
 function list(v:unknown,max:number):any[]{if(!Array.isArray(v)||v.length>max)fail();return v as any[];}
 function pick(v:Row,keys:string[]){return Object.fromEntries(keys.filter(k=>v[k]!==undefined).map(k=>[k,v[k]]));}
 const hash=(v:Buffer|string)=>createHash('sha256').update(v).digest('hex');
+
+function taskNote(v:unknown,path:string,taskId:string) {
+ const deleted=path.endsWith('.deleted');
+ shape(v,['version','file','target','revision',...(deleted?['deleted']:['key','value','at','requestId'])]);
+ if(v.version!==1||v.target!==taskId||!Number.isSafeInteger(v.revision)||v.revision<1||
+    typeof v.file!=='string'||path!==v.file+(deleted?'.deleted':'.json'))fail();
+ if(deleted){
+  if(v.deleted!==true)fail();
+  return {file:v.file,revision:v.revision,deleted:true};
+ }
+ if(typeof v.key!=='string'||v.key.length>64||typeof v.value!=='string'||v.value.length>800||
+    typeof v.at!=='string'||typeof v.requestId!=='string')fail();
+ return pick(v,['file','revision','key','value','at']);
+}
 function provenance(v:unknown){
  shape(v,['kind','at'],['conversationId','messageId','sourceBinding','revision','requestId','quote','start','end','fromBinding']);
  if(!['manual','user-message','restored','evidence'].includes(v.kind)||typeof v.at!=='string')fail();
@@ -77,6 +91,7 @@ function receipt(v:unknown,assignment:boolean){
  * opening SQLite, traversing other tasks, or loading an operational authority. */
 export async function collectMishuBackupSource(options:{root:string;taskId:string}):Promise<{sources:RecoverySource[];validate():Promise<void>}>{
  const root=resolve(options.root),taskId=options.taskId;
+ const prefix='r1/notes/'+hash(taskId)+'/';
  if(!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(taskId))fail();
  async function directory(path:string){const info=await lstat(path).catch((e:NodeJS.ErrnoException)=>{if(e.code!=='ENOENT')throw e;return undefined;});if(!info){const parent=dirname(path);if(parent!==path)await directory(parent);return false;}if(!info.isDirectory()||info.isSymbolicLink()||await realpath(path)!==path)throw new BackupError('unsafe_source','Unsafe MISHU source directory');return true;}
  const selectedName=(name:string)=>['state.json','memory.json','consolidation-v1.json'].includes(name)||/^memory\.backup-[a-f0-9]{64}\.json$/.test(name)||/^state\.v1\.[a-f0-9]{64}\.json$/.test(name);
@@ -85,8 +100,22 @@ export async function collectMishuBackupSource(options:{root:string;taskId:strin
  const operationalName=(name:string)=>['.pi-coffee-backup-source','diagnostic.json','rules.json','grant.key','usage-v1.json','watch','receipts','state.json.tmp'].includes(name)||/^writer\.sqlite(?:-(?:shm|wal|journal))?$/.test(name)||/^memory\.[a-f0-9-]{36}\.tmp$/.test(name)||/^usage-v1\.json\.[a-f0-9-]{36}\.tmp$/.test(name)||/^consolidation-v1\.json\.[a-f0-9-]{36}$/.test(name);
  async function names(){
   if(!await directory(root))return [] as string[];
-  const entries=await readdir(root);if(entries.some(name=>!selectedName(name)&&!operationalName(name)))fail();
+  const entries=await readdir(root);if(entries.some(name=>name!=='r1'&&!selectedName(name)&&!operationalName(name)))fail();
   const found=entries.filter(selectedName),receipts=join(root,'receipts');
+  if(entries.includes('r1')&&await directory(join(root,'r1'))){
+   const layout=await readdir(join(root,'r1'));
+   if(layout.some(name=>!['roles','notes'].includes(name)&&!/^roster\.sqlite(?:-(?:shm|wal|journal))?$/.test(name)))fail();
+   // Never traverse another task or inspect a role, roster or credential.
+   const local=join(root,'r1','notes',hash(taskId));
+   if(await directory(join(root,'r1','notes'))&&await directory(local)){
+    const files=new Set(await readdir(local));
+    for(const name of files){
+     if(!/^[a-f0-9-]{36}\.(?:json|deleted)$/.test(name))fail();
+     if(name.endsWith('.json')&&files.has(name.slice(0,-5)+'.deleted'))continue;
+     found.push(prefix+name);
+    }
+   }
+  }
   if(await directory(receipts)){
    const entries=await readdir(receipts);
    if(entries.some(name=>!/^identities\.sqlite(?:-(?:shm|wal|journal))?$/.test(name)&&!/^(?:receipts|assignments)-[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.jsonl(?:\.tmp|\.torn-[0-9]+)?$/.test(name)))fail();
@@ -98,8 +127,12 @@ export async function collectMishuBackupSource(options:{root:string;taskId:strin
   const path=join(root,name),before=await lstat(path);if(!before.isFile()||before.isSymbolicLink()||before.nlink!==1||before.size>MAX_MISHU_STATE_BYTES||await realpath(path)!==path)throw new BackupError('unsafe_source','Unsafe MISHU source file');
   const file=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW);try{const info=await file.stat();if(info.dev!==before.dev||info.ino!==before.ino||info.size!==before.size)throw new BackupError('capture_revoked','MISHU source changed');const bytes=Buffer.alloc(info.size+1);let length=0;while(length<bytes.length){const {bytesRead}=await file.read(bytes,length,bytes.length-length,length);if(!bytesRead)break;length+=bytesRead;}const after=await file.stat();if(length!==info.size||after.mtimeMs!==info.mtimeMs||after.size!==info.size)throw new BackupError('capture_revoked','MISHU source changed');const data=bytes.subarray(0,length);return {data,fingerprint:[String(info.dev),String(info.ino),String(info.size),hash(data)].join(':')};}finally{await file.close();}
  }
- const selected=await names(),fingerprints=new Map<string,string>(),archive={schemaVersion:1,kind:'mishu-notes-only',taskId,restorePolicy:{restoreAs:'historical-notes-archive',automaticContext:false,operationalAuthority:false,requireExplicitNoteAdoption:true},memory:[] as unknown[],history:[] as unknown[],consolidation:[] as unknown[],archivedReceipts:[] as unknown[],archivedAssignmentNotes:[] as unknown[]};let total=0;
+ const selected=await names(),fingerprints=new Map<string,string>(),archive={schemaVersion:1,kind:'mishu-notes-only',taskId,restorePolicy:{restoreAs:'historical-notes-archive',automaticContext:false,operationalAuthority:false,requireExplicitNoteAdoption:true},memory:[] as unknown[],taskMemory:[] as unknown[],history:[] as unknown[],consolidation:[] as unknown[],archivedReceipts:[] as unknown[],archivedAssignmentNotes:[] as unknown[]};let total=0;
  for(const name of selected){const {data,fingerprint}=await read(name);total+=data.length;if(total>MAX_MISHU_STATE_BYTES)throw new BackupError('resource_limit','MISHU note capture capacity exceeded');fingerprints.set(name,fingerprint);try{
+  if(name.startsWith(prefix)){
+   archive.taskMemory.push(taskNote(JSON.parse(data.toString('utf8')),name.slice(prefix.length),taskId));
+   continue;
+  }
   if(name.startsWith('receipts/')){const text=data.toString('utf8');if(text&&!text.endsWith('\n'))fail();const rows=text.split('\n').filter(Boolean).map(line=>receipt(JSON.parse(line),name.startsWith('receipts/assignments-')));if(name.startsWith('receipts/assignments-'))archive.archivedAssignmentNotes.push(...rows);else archive.archivedReceipts.push(...rows);}
   else{const value:unknown=JSON.parse(data.toString('utf8'));if(name.startsWith('memory'))archive.memory.push({snapshot:name,books:memory(value,taskId)});else if(name==='consolidation-v1.json')archive.consolidation.push(...consolidation(value,taskId));else{const history=historicalState(value,taskId);if(history)archive.history.push({snapshot:name,...history});}}
  }catch(error){if(error instanceof BackupError)throw error;fail();}}

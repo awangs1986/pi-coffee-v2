@@ -1,12 +1,13 @@
 import {it,expect} from 'vitest';
 const coffeeTools=async()=>({url:'http://127.0.0.1:1/coffee-tools',token:'synthetic'});
-const hint='Use Coffee Tools for testing, files and remote GUI. Run tests only on the designated remote machine, never on this Host.';
+const hint='Use Coffee Tools for remote tests and GUI. Never test on this Host. Check runner.inspect for current dedicated test policy, independent of personal access. Honor explicit SSH targets. Authorized SSH may use multiple servers concurrently.';
 const environment='You are running on a Linux server and the user interacts with you through a Web interface; before bulk deletion, overwriting data without a backup, interrupting services, or changing system security settings, explain the impact and obtain user consent, without asking again for actions the user has already explicitly authorized.';
 import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {hostSessionInstructions} from '../src/host/session-instructions.js';
+import {legacyAssistanceHints} from '../src/host/tool-registry/client.js';
 import {HostSession} from '../src/host/session.js';
 import {RunnerManager} from '../src/host/runners.js';
 import {RpcPiSessionFactory} from '../src/host/pi-adapter.js';
@@ -49,24 +50,30 @@ it('keeps real Pi Chat zero-system across turns/resume while Work retains its gu
    finally{await session.stop();}
    const resumed=new HostSession({id:sessionId,factory,beforeDelivery});await resumed.start();try{const requestId=randomUUID();await resumed.preparePrompt(requestId);await resumed.prompt(requestId,'Reply again.');await expect.poll(()=>requests.length,{timeout:10000}).toBe(base+3);await expect.poll(async()=>(await resumed.readNativeState()).isStreaming,{timeout:10000}).toBe(false);}finally{await resumed.stop();}
   }
-  const from=requests.length;
-  const factory=new RpcPiSessionFactory({coffeeTools,cwd:root,agentDir:agent,provider:'fixture',model:'fixture',sessionDir:join(root,'work-confirmed'),args:['--offline','--no-skills','--no-extensions'],env:{PI_OFFLINE:'1',PI_COFFEE_INITIAL_MODE:'work'}});
-  const work=new HostSession({id:randomUUID(),factory,beforeDelivery:async(_,__,id)=>id?.startsWith('web-sshme-')});
-  await work.start();
-  try{
-   for(const requestId of ['web-sshme-'+randomUUID(),randomUUID()]){
-    await work.preparePrompt(requestId);await work.prompt(requestId,'Read the log');
-    await expect.poll(async()=>(await work.readNativeState()).isStreaming,{timeout:10000}).toBe(false);
+  for(const mode of ['work','chat']){
+   const from=requests.length;
+   const factory=new RpcPiSessionFactory({coffeeTools:async()=>({...await coffeeTools(),assistanceOnly:mode==='chat'}),cwd:root,agentDir:agent,provider:'fixture',model:'fixture',sessionDir:join(root,mode+'-confirmed'),args:['--offline','--no-skills','--no-extensions'],env:{PI_OFFLINE:'1',PI_COFFEE_INITIAL_MODE:mode}});
+   const session=new HostSession({id:randomUUID(),factory,beforeDelivery:async(_,__,id)=>id?.startsWith('web-sshme-')});
+   await session.start();
+   try{
+    for(const requestId of ['web-sshme-'+randomUUID(),randomUUID()]){
+     await session.preparePrompt(requestId);await session.prompt(requestId,'Read the log');
+     await expect.poll(async()=>(await session.readNativeState()).isStreaming,{timeout:10000}).toBe(false);
+    }
+   }finally{await session.stop();}
+   const pair=requests.splice(from);
+   expect(pair).toHaveLength(2);
+   expect(JSON.stringify(pair[0])).toContain('confirmed SSHME');
+   expect(JSON.stringify(pair[0])).toContain('desktop.inspect');
+   expect(JSON.stringify(pair[0])).toContain('desktop.run');
+   expect(JSON.stringify(pair[0]).includes('PI_COFFEE_ASSIST_CLI')).toBe(mode==='chat');
+   if(mode==='work')expect(JSON.stringify(pair[0])).toContain('independent SSH administration');
+   expect(JSON.stringify(pair[1])).not.toMatch(/confirmed SSHME|PI_COFFEE_ASSIST_CLI/);
+   for(const payload of pair){
+    const users=payload.messages.filter((m:any)=>m.role==='user');
+    expect(JSON.stringify(users)).not.toMatch(/SSHME|runners\.json/);
+    if(mode==='chat')expect(payload.tools.map((t:any)=>t.function.name).sort()).toEqual(['bash','edit','read','write']);
    }
-  }finally{await work.stop();}
-  const pair=requests.splice(from);
-  expect(pair).toHaveLength(2);
-  expect(JSON.stringify(pair[0])).toContain('confirmed SSHME');
-  expect(JSON.stringify(pair[0])).not.toContain('PI_COFFEE_ASSIST_CLI');
-  expect(JSON.stringify(pair[1])).not.toContain('confirmed SSHME');
-  for(const payload of pair){
-   const users=payload.messages.filter((m:any)=>m.role==='user');
-   expect(JSON.stringify(users)).not.toMatch(/SSHME|runners\.json/);
   }
   for(const request of requests.slice(0,3)){const system=request.messages.filter((m:any)=>['system','developer'].includes(m.role)).map((m:any)=>m.content).join('\n');expect(system.split(environment)).toHaveLength(2);expect(system.split(hint)).toHaveLength(2);expect(request.tools.map((t:any)=>t.function.name).filter((n:string)=>n.startsWith('coffee_tools_')).sort()).toEqual(['coffee_tools_call','coffee_tools_search']);}
   for(const request of requests.slice(0,3)){expect(JSON.stringify(request.messages.filter((m:any)=>m.role==='user'))).not.toContain(pointer);expect(JSON.stringify(request)).not.toContain('SSHME');}
@@ -88,12 +95,13 @@ it.each(['work','chat'])('scopes the Codex confirmation to a single %s turn with
  const root=await mkdtemp(join(tmpdir(),'r9-confirm-')),log=join(root,'args.json');
  const factory=new CodexSessionFactory({coffeeTools:async()=>({...await coffeeTools(),assistanceOnly:mode==='chat'}),
   cwd:root,codexHome:join(root,'native'),cliPath:process.execPath,model:'gpt-fake',reasoningEffort:'medium',
-  commandArgs:[resolve('test/fixtures/fake-codex-app-server.mjs')],env:{RUNNER_ARGS_LOG:log,FAKE_DEVELOPER_INSTRUCTIONS:hint}});
+  commandArgs:[resolve('test/fixtures/fake-codex-app-server.mjs')],env:{RUNNER_ARGS_LOG:log,FAKE_DEVELOPER_INSTRUCTIONS:[hint,...legacyAssistanceHints].join('\n')}});
  const session=new HostSession({id:randomUUID(),factory,beforeDelivery:async(_id,_text,requestId)=>requestId?.startsWith('web-sshme-')});
  try{
   await session.start();
   const initial=JSON.parse(await readFile(log,'utf8'));
   expect(String(initial.developerInstructions).includes(hint)).toBe(mode==='work');
+  expect(String(initial.developerInstructions)).not.toMatch(/SSHME|desktop\.inspect/);
   for(const id of ['web-sshme-'+randomUUID(),randomUUID()]){
    const count=(await session.readNativeState()).messageCount;
    await session.preparePrompt(id);await session.prompt(id,'report speech instructions');
@@ -107,7 +115,10 @@ it.each(['work','chat'])('scopes the Codex confirmation to a single %s turn with
   expect(replies).toHaveLength(2);
   expect(replies[0].instructions).toContain('confirmed SSHME');
   expect(replies[0].instructions).toContain(mode==='work'?'Coffee Tools':'PI_COFFEE_ASSIST_CLI');
-  expect(replies[1].instructions).not.toContain('SSHME');
+  if(mode==='work')expect(replies[0].instructions).toContain('independent SSH administration');
+  expect(replies[0].instructions).toContain('desktop.inspect');
+  expect(replies[0].instructions).toContain('desktop.run');
+  expect(replies[1].instructions).not.toMatch(/SSHME|desktop\.inspect|desktop\.run/);
   expect(history.entries.filter(e=>e.kind==='user').map(e=>e.text)).toEqual(['report speech instructions','report speech instructions']);
  }finally{await session.stop();await factory.close();await rm(root,{recursive:true,force:true});}
 });

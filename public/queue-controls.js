@@ -21,6 +21,7 @@ export function initQueueControls({container,send,requestId,toast,canPromote}){
    const controls=element('span','queue-actions');
    for(const [kind,label] of [['edit','编辑'],['promote',item.held?'发送此条':item.status==='failed'?'重试发送':'立即插入'],['cancel','取消']]){
     if(item.readOnly&&kind!=='cancel')continue;
+    if(item.requestId?.startsWith('web-sshme-')&&(kind==='edit'||kind==='promote'&&item.status==='failed'&&!item.held))continue;
     if(kind==='promote'&&!canPromote())continue;
     const button=element('button','context-action',item.readOnly?'停止跟进':label);button.type='button';button.dataset.queueAction=kind;
     button.disabled=!connected||item.status==='sending'||[...pending.values()].some(p=>p.itemId===item.id);

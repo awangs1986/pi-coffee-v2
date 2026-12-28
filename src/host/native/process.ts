@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import {closeNativeChild,watchNativeWrapper} from './close-child.js';
 import { createInterface } from "node:readline";
 export interface NativeCommand { command: string; args?: string[]; env?: Record<string,string>; }
 export function nativeEnvironment(overrides: Record<string,string> = {}): NodeJS.ProcessEnv {
@@ -8,6 +9,7 @@ export function nativeEnvironment(overrides: Record<string,string> = {}): NodeJS
   const env = {...process.env};
   for (const key of Object.keys(env)) if (/^(COFFEE_TOOLS_|COFFEE_DESKTOP_|PI_COFFEE_|PI_SUBAGENTS_|PI_MCP_|PI_LSP_)/.test(key)) delete env[key];
   Object.assign(env, overrides);
+  delete env.PI_COFFEE_REPOSITORY_ROLLBACK_FENCE;
   return env;
 }
 export class NativeRequestError extends Error {
@@ -17,6 +19,8 @@ export class NativeRequestError extends Error {
 }
 /** One task-owned native child. No shell, credential inspection or browser lifetime ownership. */
 export class NativeProcess {
+  private readonly supervised:boolean;
+  private closing?:Promise<void>;
   readonly child: ChildProcessWithoutNullStreams;
   private sequence = 0;
   private pending = new Map<string|number,{resolve:(value:any)=>void;reject:(error:Error)=>void;timer:NodeJS.Timeout|undefined}>();
@@ -25,7 +29,13 @@ export class NativeProcess {
   onMessage?: (message:any)=>void|Promise<void>;
   onExit?: ()=>void;
   constructor(command:NativeCommand,args:string[],cwd:string,private jsonrpc=false) {
+    this.supervised=Boolean(command.env?.PI_COFFEE_CUSTODY_DIR);
     this.child=spawn(command.command,[...(command.args??[]),...args],{cwd,env:nativeEnvironment(command.env),stdio:"pipe",detached:process.platform!=="win32"});
+    watchNativeWrapper(this.child,this.supervised);
+    this.child.on("error",()=>this.fail(new Error("Native executable could not start")));
+    this.child.on("exit",()=>this.fail(new Error("Native process exited")));
+    if(!this.child.stdin||!this.child.stdout||!this.child.stderr)return;
+    this.child.stdin.on('error',()=>this.fail(new Error('Native process input closed')));
     this.child.stderr.on("data",()=>{}); // Native diagnostics may include provider data; never forward them to Web.
     const input=createInterface({input:this.child.stdout});
     input.on("line",line=>{
@@ -39,8 +49,6 @@ export class NativeProcess {
         } else this.messages=this.messages.then(()=>this.onMessage?.(message)).catch(()=>this.fail(new Error("Native event could not be processed")));
       } catch { this.fail(new Error("Invalid native protocol response")); }
     });
-    this.child.on("error",()=>this.fail(new Error("Native executable could not start")));
-    this.child.on("exit",()=>this.fail(new Error("Native process exited")));
   }
   send(value:unknown) {if(this.closed)throw new Error("Native process unavailable");this.child.stdin.write(JSON.stringify(this.jsonrpc?{jsonrpc:"2.0",...(value as object)}:value)+"\n");}
   call(method:string,params:unknown,timeout=30000):Promise<any> {
@@ -57,15 +65,9 @@ export class NativeProcess {
     for(const pending of this.pending.values()){clearTimeout(pending.timer);pending.reject(error);}this.pending.clear();
     this.onExit?.();
   }
-  async stop() {
+  stop() {
     this.onExit=undefined;
-    if(this.child.exitCode!==null)return;
-    await new Promise<void>(resolve=>{
-      const timer=setTimeout(()=>{try{this.kill("SIGKILL");}catch{}resolve();},1500);
-      this.child.once("exit",()=>{clearTimeout(timer);resolve();});
-      try{this.kill("SIGTERM");}catch{clearTimeout(timer);resolve();}
-    });
-    this.fail(new Error("Native process stopped"));
+    return this.closing??=closeNativeChild(this.child,this.supervised,1500)
+      .then(()=>this.fail(new Error("Native process stopped")));
   }
-  private kill(signal:NodeJS.Signals){if(this.child.pid && process.platform!=="win32")process.kill(-this.child.pid,signal);else this.child.kill(signal);}
 }

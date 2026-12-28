@@ -247,7 +247,7 @@ it('keeps an invalid native approval pending for a corrected answer',async()=>{
  const app=await start(undefined,true);await app.request({action:'conversation',workspaceKind:'project',projectId:app.projectId,id:'correct-approval',engine:'codex'});
  const client=await connect(app.host,'correct-approval');await client.next(f=>f.type==='opened');client.socket.send(JSON.stringify({v:1,type:'prompt',requestId:'ask',text:'ask approval'}));
  const pending=await client.next(f=>f.type==='event'&&f.event.type==='native_request');
- client.socket.send(JSON.stringify({v:1,type:'ui_response',id:pending.event.id,value:'invalid',requestId:'invalid'}));await client.next(f=>f.type==='error'&&f.requestId==='invalid');
+ client.socket.send(JSON.stringify({v:1,type:'ui_response',id:pending.event.id,value:'invalid',requestId:'invalid'}));expect(await client.next(f=>f.type==='error'&&f.requestId==='invalid')).toMatchObject({code:'operation_failed'});
  client.socket.send(JSON.stringify({v:1,type:'ui_response',id:pending.event.id,value:'decline',requestId:'valid'}));
  expect(await client.next(f=>(f.type==='event'&&f.event.type==='run_completed') || (f.type==='error'&&f.requestId==='valid'))).toMatchObject({event:{status:'completed'}});client.socket.close();
 });

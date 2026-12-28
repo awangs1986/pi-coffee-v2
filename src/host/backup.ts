@@ -83,6 +83,7 @@ export interface BackupCoordinatorOptions {
 export class BackupCoordinator {
  private readonly root:string;private readonly now:()=>number;
  private readonly tasks=new Map<string,{state:BackupTaskStatus['state'];reason?:string}>();
+ get captureInFlight(){return this.captures.size>0;}
  private readonly captures=new Map<string,AbortController>();private initialized?:Promise<void>;private readonly metadata=new Map<string,Promise<SealedCheckpoint|undefined>>();private inventory?:Promise<SealedCheckpoint[]>;
  constructor(private options:BackupCoordinatorOptions){this.root=resolve(options.root);this.now=options.now??Date.now;}
  private key(scope:string,taskId:string){if(!validScope(scope)||!safeId(taskId))throw new BackupError('invalid_identity','Invalid backup identity');return scope+'/'+taskId;}

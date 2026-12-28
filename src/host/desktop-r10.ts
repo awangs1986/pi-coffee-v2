@@ -1,4 +1,5 @@
-import {desktopRelease,DesktopArtifactError,verifyDesktopAssets,verifyDesktopContract,verifyDesktopInstall} from './desktop-artifacts.js';
+import {pathToFileURL} from 'node:url';
+import {desktopRelease,verifyDesktopPackage,type DesktopPackage,DesktopArtifactError,verifyDesktopAssets,verifyDesktopContract,verifyDesktopInstall} from './desktop-artifacts.js';
 import {registeredDisplays} from './desktop-display.js';
 import {DesktopJournal} from './desktop-journal.js';
 import type {DesktopBinding} from './desktop-provider.js';
@@ -15,10 +16,14 @@ interface Options {
  onReminder?:DesktopOptions['onReminder'];
 }
 
-// Selection is stable for this process. Changing the allowlist is an operator
-// decision at a drained boundary, never an implicit retry on a second provider.
-export async function createV2DesktopProvider({root,tasks,initializeTurn,processSnapshot,onReminder}:Options):Promise<ManagedProvider>{
- const {createDesktopProvider,createReports}=await import('@pi-coffee/desktop-provider');
+// Only a verified package can supply the external code. The Host keeps the
+// authorizer, journal, task allowlist and callback routing across generations.
+type DesktopModule=typeof import('@pi-coffee/desktop-provider');
+export async function createV2DesktopProvider(options:Options):Promise<ManagedProvider>{
+ return managedProvider(options,await import('@pi-coffee/desktop-provider'),desktopRelease.provider.version,process.env.COFFEE_DESKTOP_ASSETS);
+}
+async function managedProvider({root,tasks,initializeTurn,processSnapshot,onReminder}:Options,
+ {createDesktopProvider,createReports}:DesktopModule,version:string,assets?:string):Promise<ManagedProvider>{
  const listeners=new Set<WithdrawalListener>();
  const journal=await DesktopJournal.open(root);
  const stopped=(binding:DesktopBinding,receipt:Withdrawal)=>{
@@ -39,11 +44,17 @@ export async function createV2DesktopProvider({root,tasks,initializeTurn,process
  const allowed=tasks&&new Set(tasks);
  const accepts=(scope:string,task:string)=>!allowed||(!scope.includes('/')&&!task.includes('/')&&allowed.has(scope+'/'+task));
  const provider=await createDesktopProvider({
-  root,processSnapshot,onReminder,assets:process.env.COFFEE_DESKTOP_ASSETS,
+  root,processSnapshot,onReminder,assets,
   async resolve(b){
    if(!accepts(b.scope,b.task))return;
    const grant=await resolveAuthorizedWindowsTurn(b);
    if(!grant)return;
+   // The personal connection belongs to this approved turn only. A testing
+   // display lease, trusted document or process registration cannot follow it.
+   if(b.target.purpose==='sshme'){
+    const {runnerRoot,grantId,mode,current,withConnection}=grant;
+    return {purpose:'sshme',platform:'windows',runnerRoot,grantId,mode,current,withConnection,stopped:()=>retireTurn(b)};
+   }
    const {prepareDisplay,saveTarget,documentExecutable}=await initializeTurn?.(b,grant)??{};
    if(await resolveAuthorizedWindowsTurn(b)!==grant)return;
    const prepare:TurnDecision['prepareDisplay']=prepareDisplay&& (async(binding,signal)=>{
@@ -58,7 +69,7 @@ export async function createV2DesktopProvider({root,tasks,initializeTurn,process
   },
   async onStop(binding,receipt){stopped(binding,receipt);}
  });
- try{verifyDesktopContract(provider);}catch(error){
+ try{verifyDesktopContract(provider,version);}catch(error){
   try{await provider.shutdown();}finally{journal.close();}
   throw error;
  }
@@ -94,4 +105,20 @@ export async function configuredDesktopProvider(root:string,transfer?:TransferSe
   const reason=error instanceof DesktopArtifactError?error.message:'desktop_provider_unavailable';
   console.warn('[pi-coffee] '+reason+'; remote command and file tools remain available');
  }
+}
+
+// Trusted release controller only. The staged role is immutable. A distinct
+// package path gives each version its own ESM graph. Never probe a device.
+export async function loadDesktopPackage(approved:DesktopPackage,options:Options){
+ const assets=process.env.COFFEE_DESKTOP_ASSETS;
+ if(!assets||process.env.PI_COFFEE_DESKTOP_SSH==='off')throw Error('Desktop provider disabled');
+ const entry=await verifyDesktopPackage(approved);
+ await verifyDesktopAssets(assets);
+ const module:DesktopModule=await import(pathToFileURL(entry).href);
+ const tasks=process.env.PI_COFFEE_DESKTOP_TASKS?.split(',').map(s=>s.trim()).filter(Boolean);
+ const file=process.env.PI_COFFEE_DESKTOP_DISPLAY_FILE;
+ const initializeTurn=options.initializeTurn??(file?registeredDisplays(file,process.env.PI_COFFEE_DESKTOP_RDP_RUNTIME,module):undefined);
+ const provider=await managedProvider({...options,tasks,initializeTurn},module,approved.version,assets);
+ provider.delivery={release:desktopRelease.release,windowsPackageVersion:desktopRelease.assets[0].version};
+ return provider;
 }

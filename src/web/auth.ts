@@ -1,3 +1,5 @@
+import {digest,OAuthAttempts,type LoginGuard} from './oauth-state.js';
+import {json} from '../shared/http.js';
 import {conversationReturnTo,loginDestination} from './conversation-route.js';
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -39,6 +41,7 @@ export interface GiteaAuthOptions {
 
 export interface Principal {
   user: string;
+  session: string;
 }
 
 const STATE_TTL_MS = 10 * 60 * 1000;
@@ -59,7 +62,9 @@ export class GiteaAuth {
   // Cookies and revocations share a process lifetime; restart cannot revive a revoked cookie.
   private readonly epoch = randomBytes(16).toString("hex");
   private readonly generations = new Map<string, string>();
-  private readonly states = new Map<string, {issued:number;returnTo:string}>();
+  private readonly states = new OAuthAttempts<{returnTo:string}>();
+  // Keep only expiry metadata keyed by a digest, never the signed cookie.
+  private readonly issued=new Map<string,{user:string;expires:number;guard?:LoginGuard}>();
 
   constructor(options: GiteaAuthOptions) {
     this.giteaUrl = options.giteaUrl.replace(/\/+$/, "");
@@ -78,6 +83,13 @@ export class GiteaAuth {
   }
 
   originAllowed(request: IncomingMessage):boolean {return request.headers.origin===this.origin(request);}
+
+  private expire(key:string){
+    const row=this.issued.get(key);
+    if(!row)return;
+    this.issued.delete(key);
+    void row.guard?.revoke(row.user,[],[key]);
+  }
 
   /** The Browser User this request is authenticated as, if its cookie is valid. */
   principalOf(request: IncomingMessage): Principal | undefined {
@@ -98,19 +110,20 @@ export class GiteaAuth {
       return undefined;
     }
     if (typeof parsed !== "object" || parsed === null) return undefined;
-    const { u, exp, epoch, generation } = parsed as { u?: unknown; exp?: unknown; epoch?: unknown; generation?: unknown };
+    const { u, exp, epoch, generation, session } = parsed as { u?: unknown; exp?: unknown; epoch?: unknown; generation?: unknown; session?:unknown };
     const user = normalizeUsername(u);
-    if (user === undefined || typeof exp !== "number" || exp <= this.now() || epoch !== this.epoch || generation !== (this.generations.get(user) ?? "initial")) return undefined;
+    if (user === undefined || typeof exp !== "number" || epoch !== this.epoch || generation !== (this.generations.get(user) ?? "initial")) return undefined;
     // Revocation is the allow-list: removing a name logs that person out.
-    if (!this.allowed.has(user)) return undefined;
-    return { user };
+    if (exp<=this.now()||!this.allowed.has(user)){this.expire(digest(raw));return undefined;}
+    if (typeof session!=='string'||!this.issued.has(digest(raw))) return undefined;
+    return { user, session };
   }
 
   /**
    * Serve the `/login` page and the `/auth/*` routes. Returns false when the
    * path is not one of them so the caller continues with its own routing.
    */
-  async handle(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
+  async handle(request: IncomingMessage, response: ServerResponse, guard?: LoginGuard): Promise<boolean> {
     const url = new URL(request.url ?? "/", this.origin(request));
     switch (url.pathname) {
       case "/login":
@@ -120,14 +133,28 @@ export class GiteaAuth {
         this.startLogin(request, response);
         return true;
       case "/auth/callback":
-        await this.finishLogin(request, response, url);
+        await this.finishLogin(request, response, url, guard);
         return true;
       case "/auth/logout":
         // Only a POST clears the cookie, so a cross-site link cannot log people out.
         if (request.method === "POST") {
           if(!this.originAllowed(request)){response.writeHead(403);response.end();return true;}
-          const principal=this.principalOf(request);if(principal)this.generations.set(principal.user,randomBytes(16).toString("hex"));
-          response.writeHead(303, { "set-cookie": this.cookie("", 0, request), location: "/login", "cache-control": "no-store" });
+          response.setHeader('set-cookie',this.cookie("",0,request));
+          const principal=this.principalOf(request);
+          if(principal){
+            this.generations.set(principal.user,randomBytes(16).toString("hex"));
+            this.states.revoke(principal.user);
+            const keys:string[]=[];
+            for(const [key,row] of this.issued)if(row.user===principal.user){
+              keys.push(key);this.issued.delete(key);
+            }
+            if(guard&&!await guard.revoke(principal.user,[],keys)){
+              json(response,503,{error:'logout_unconfirmed'});return true;
+            }
+          }else if(guard&&!await guard.confirm(digest(parseCookies(request.headers.cookie)[this.cookieName]??''))){
+            json(response,503,{error:'logout_unconfirmed'});return true;
+          }
+          response.writeHead(303, { location: "/login", "cache-control": "no-store" });
         } else {
           response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
           response.end(page("退出登录", `<p>退出 PI Coffee 的登录？User VM 里正在运行的任务不会被打断。</p><form method="post" action="/auth/logout"><button class="btn" type="submit">退出</button></form>`));
@@ -149,8 +176,11 @@ export class GiteaAuth {
   private startLogin(request: IncomingMessage, response: ServerResponse): void {
     const state = randomBytes(16).toString("hex");
     const now = this.now();
-    for (const [key, issued] of this.states) if (issued.issued + STATE_TTL_MS < now) this.states.delete(key);
-    this.states.set(state, {issued:now,returnTo:conversationReturnTo(new URL(request.url??"/",this.origin(request)).searchParams.get("returnTo"))});
+    const previous=parseCookies(request.headers.cookie)[this.cookieName+'_oauth_state'];
+    const returnTo=conversationReturnTo(new URL(request.url??"/",this.origin(request)).searchParams.get("returnTo"));
+    if (!this.states.begin(state, {returnTo}, STATE_TTL_MS, now, {peer:request.socket.remoteAddress,previous})) {
+      response.writeHead(429,{'cache-control':'no-store'}).end();return;
+    }
     const target = new URL(`${this.giteaUrl}/login/oauth/authorize`);
     target.searchParams.set("client_id", this.clientId);
     target.searchParams.set("redirect_uri", this.redirectUri(request));
@@ -164,16 +194,15 @@ export class GiteaAuth {
     response.end();
   }
 
-  private async finishLogin(request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> {
+  private async finishLogin(request: IncomingMessage, response: ServerResponse, url: URL, guard?:LoginGuard): Promise<void> {
     const state = url.searchParams.get("state");
     const code = url.searchParams.get("code");
-    const issued = state === null ? undefined : this.states.get(state);
     const browserState = parseCookies(request.headers.cookie)[`${this.cookieName}_oauth_state`];
-    if (state === null || browserState !== state || issued === undefined || issued.issued + STATE_TTL_MS < this.now() || code === null) {
+    const issued = state && browserState === state ? this.states.claim(state, this.now()) : undefined;
+    if (!issued || code === null) {
       this.redirectWithError(response, "登录已过期或被中断，请重试。");
       return;
     }
-    this.states.delete(state);
     let login: string | undefined;
     try {
       login = await this.exchange(code, this.redirectUri(request));
@@ -187,11 +216,22 @@ export class GiteaAuth {
       response.end(page("无权访问", `<p>Gitea 帐号 <code>${escapeHtml(login ?? "?")}</code> 不在 PI Coffee 的允许名单里。</p><p><a class="btn" href="/auth/logout">换个帐号</a></p>`));
       return;
     }
+    for(const [key,row] of this.issued)if(row.expires<=this.now())this.expire(key);
+    if (guard&&this.states.current(issued,user,this.now())&&!await guard.ready(user)) {
+      json(response,503,{error:'logout_unconfirmed'});return;
+    }
+    if (!this.states.current(issued, user, this.now())) {
+      this.redirectWithError(response, "登录已过期或被中断，请重试。");
+      return;
+    }
     const exp = this.now() + this.ttlMs;
-    const payload = Buffer.from(JSON.stringify({ u: user, exp, epoch: this.epoch, generation: this.generations.get(user) ?? "initial" }), "utf8").toString("base64url");
+    if(this.issued.size>=1000){json(response,429,{error:'session_capacity'});return;}
+    const payload = Buffer.from(JSON.stringify({ u: user, exp, epoch: this.epoch, session:randomBytes(16).toString("hex"), generation: this.generations.get(user) ?? "initial" }), "utf8").toString("base64url");
+    const raw=`${payload}.${this.sign(payload)}`;
+    this.issued.set(digest(raw),{user,expires:exp,guard});
     response.writeHead(303, {
       "set-cookie": [
-        this.cookie(`${payload}.${this.sign(payload)}`, Math.floor(this.ttlMs / 1000), request),
+        this.cookie(raw, Math.floor(this.ttlMs / 1000), request),
         this.cookie("", 0, request, `${this.cookieName}_oauth_state`),
       ],
       location: issued.returnTo,

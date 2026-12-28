@@ -2,8 +2,10 @@
 import {randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {rename,readFile} from 'node:fs/promises';
+import {rename,readFile,readdir} from 'node:fs/promises';
 import {HostServer} from '../dist/src/host/server.js';
+import {WebServer} from '../dist/src/web/server.js';
+import {GiteaAuth} from '../dist/src/web/auth.js';
 import {relocateColdCheckpoint} from '../dist/src/host/cold-enrollment-mapping.js';
 import {RestoreCoordinator} from '../dist/src/host/restore.js';
 import {BackupRepository} from '../dist/src/host/backup-repository.js';
@@ -21,6 +23,9 @@ await discoverAgents(releaseAgentIds);
 import {CodexSessionFactory} from '../dist/plugin/runtime/codex/codex-adapter.js';
 import {RpcPiSessionFactory} from '../dist/plugin/runtime/pi/pi-adapter.js';
 import {Workspaces} from '../dist/src/host/workspaces.js';
+import {PersonalBackup} from '../dist/src/host/personal-backup.js';
+import {treeDigest} from '../dist/src/host/restore-files.js';
+import {readRestoreConflict,restoreConflict} from '../dist/src/host/restore-conflict.js';
 
 const cliPath=resolve(process.argv[2]),root=await mkdtemp(join(tmpdir(),'v2-codex-'));
 const userRoot=join(root,'user');
@@ -60,10 +65,33 @@ stream_max_retries = 0
 `);
 await configure();
 const env={HOME:home,CODEX_HOME:home,CODEX_SQLITE_HOME:home};
-let workspaces=new Workspaces(join(userRoot,'work'));
+const taskRoot=join(userRoot,'tasks');
+let workspaces=new Workspaces(join(userRoot,'work'),{taskRoot});
+// The CLI wrapper can exit before its writer descendants. Keep custody outside
+// both source trees so moving the synthetic account cannot reset writer proof.
+const origin=await PersonalBackup.open(join(root,'origin-backup'));
+let {custody,fence}=origin;
+async function writersSettled(stage){
+ const before=(await custody.state()).state;
+ // A quiescent receipt is durably written just before the supervisor releases
+ // its lock. Poll only that read barrier, never the restore operation.
+ await until(async()=>{
+   const {state}=await custody.state();
+   if(state!=='quiescent')return state;
+   let cut;
+   try{cut=await fence.lease();cut.assertValid();return 'released';}
+   catch(error){if(error.code==='writers_active')return 'active';throw error;}
+   finally{cut?.release();}
+ },state=>state==='released',stage+' writer release');
+ const files=await readdir(home);
+ console.log(JSON.stringify({stage,before,after:'quiescent',
+   wal:files.filter(file=>file.endsWith('.sqlite-wal')).length,
+   shm:files.filter(file=>file.endsWith('.sqlite-shm')).length}));
+}
 const options={cliPath,codexHome:home,env,sandbox:'read-only',approvalPolicy:'never',model:'gpt-6.2-sol',reasoningEffort:'medium'};
-const createFactory=()=>new NativeAgentFactory({agentIds:releaseAgentIds,pi:new RpcPiSessionFactory({cwd:root,sessionDir:join(root,'pi')}),workspaces,
-  codex:{command:cliPath,env},legacyCodex:new CodexSessionFactory({...options,cwd:root,mappingFile:join(root,'legacy.json')}),
+const createFactory=(piRoot=join(root,'pi'),piCwd=root)=>new NativeAgentFactory({agentIds:releaseAgentIds,commandCustody:custody,writerFence:fence,
+  pi:new RpcPiSessionFactory({cwd:piCwd,sessionDir:piRoot,nativeCustody:custody,writerFence:fence}),workspaces,
+  codex:{command:cliPath,env},legacyCodex:new CodexSessionFactory({...options,cwd:root,nativeCustody:custody,mappingFile:join(root,'legacy.json')}),
   codexSessionOptions:id=>({...options,allowEmptyRecovery:()=>workspaces.canRecoverEmptyCodex(id),mappingFile:join(userRoot,id+'.json')})});
 const factory=createFactory();
 
@@ -74,7 +102,7 @@ import {CombinedNativeRecoveryAdapter} from '../dist/src/host/combined-recovery.
 import {SessionManager} from '@earendil-works/pi-coding-agent';
 import {PiNativeRecoveryAdapter} from '../dist/src/host/pi-recovery.js';
 import {GroupedRecoveryAdapter} from '../dist/src/host/grouped-recovery.js';
-import {BackupCoordinator,WriterAdmissionFence} from '../dist/src/host/backup.js';
+import {BackupCoordinator} from '../dist/src/host/backup.js';
 const scope='alice',taskId='fc-codex-backup';
 try {
  const e=await factory.engineAvailability('codex',true);
@@ -89,20 +117,25 @@ try {
  assert.ok(result.nativeRunId);
  assert.equal(history.entries.filter(e=>e.kind==='assistant').length,1);
  await session.stop();await factory.close();
- const fence=new WriterAdmissionFence({writerClasses:['native'],uncoveredWriters:[],probe:async()=>({known:true,active:false})});
+ await writersSettled('source');
 
  const sessionDir=join(userRoot,'pi-fc');await mkdir(sessionDir,{mode:0o700});
  const task=await workspaces.createChatConversation('a-pi','pi');
  const pm=SessionManager.create(task.cwd,sessionDir);pm.appendMessage({role:'user',content:'synthetic note',timestamp:1000});
+ pm.appendMessage({role:'user',content:'synthetic follow-up',timestamp:2000});
+ const piHistory=pm.buildSessionContext().messages.map(message=>[message.role,message.content]);
+ assert.equal(piHistory.length,2);
  await workspaces.setNativeBinding('a-pi',{state:'bound',id:pm.getSessionId()});
  const agentDir=join(userRoot,'pi-config');await mkdir(agentDir,{mode:0o700});
- function createAdapters(){
- const common={scope,workspaces,sourceCustody:async()=>({known:true}),fence};
+ const sourceWork=workspaces.root;
+ origin.registerSources(scope,async()=>[sourceWork,taskRoot,home,sessionDir,agentDir]);
+ function createAdapters(personal){
+ const common={scope,workspaces,sourceCustody:()=>personal.sourceProof(),fence};
  const pi=new PiNativeRecoveryAdapter({...common,agentDir,sessionDir,restoreConfiguration:true});
  const codex=new CodexNativeRecoveryAdapter({...common,codexHome:home,cliVersion,restoreConfiguration:true});
  return new CombinedNativeRecoveryAdapter({workspaces,pi,codex,fence});
  }
- const combo=createAdapters();
+ const combo=createAdapters(origin);
  let both=false;
  const inventory=async()=>[ {scope,taskId:'a-pi',engine:'pi'}, ...(both?[{scope,taskId,engine:'codex'}]:[]) ];
  const grouped=new GroupedRecoveryAdapter({groupId:'personal',fence,inventory,resolve:(s,id)=>combo.resolve(s,id)});
@@ -110,11 +143,34 @@ try {
  const before=await coord.capture(scope,'a-pi','pi');
  assert.equal(before.state,'protected');
  both=true;
+ await origin.uncoordinatedWriter();
+ const marker=join(origin.root,'unmanaged-writer-seen');
+ const warning=await treeDigest(marker);
+ const blocked=await coord.capture(scope,'a-pi','pi');
+ assert.equal(blocked.state,'unavailable');
+ assert.equal(blocked.checkpointId,before.checkpointId);
+ assert.equal((await origin.sourceProof()).known,false);
+ // The probe owns this entire synthetic source and there is no scheduler.
+ // Both native clients have stopped before the isolated operator decision.
+ const qualification=await origin.requalify(async()=>{
+   assert.equal(requests,1);
+   assert.equal((await custody.state()).state,'quiescent');
+   assert.equal(await treeDigest(marker),warning);
+   return true;
+ });
+ assert.ok(qualification.known && qualification.requalifiedAt);
  const mix=await coord.capture(scope,'a-pi','pi');
  assert.equal(mix.state,'protected',mix.reason);
  assert.notEqual(before.checkpointId,mix.checkpointId);
  await writeFile(join(task.cwd,'note.txt'),'pi revision 2');
  await writeFile(join((await workspaces.lookup(taskId)).cwd,'note.txt'),'codex revision 2');
+ const attachments=new Map();
+ for(const id of ['a-pi',taskId]){
+   const input=join(await workspaces.inboxDirectory(id),'attachment.bin');
+   await writeFile(input,Buffer.from(randomUUID()),{mode:0o600,flag:'wx'});
+   const workspace=(await workspaces.lookup(id)).cwd;
+   attachments.set(id,{input,digest:await treeDigest(input),workspace,tree:await treeDigest(workspace)});
+ }
  const second=await coord.capture(scope,taskId,'codex');
  assert.equal(second.state,'protected',second.reason);
  assert.equal(requests,1);
@@ -123,6 +179,9 @@ try {
  const material=join(root,'relocated-point'),target=join(root,'mounted-user');
  await mkdir(material,{mode:0o700});
  const point=await coord.sealedCheckpoint(scope,taskId);
+ assert.equal(point.manifest.checkpointId,second.checkpointId);
+ assert.ok(Date.parse(point.manifest.captureAt)>=qualification.requalifiedAt);
+ assert.equal(await treeDigest(marker),warning);
  const relocated=await relocateColdCheckpoint(point,point.manifest.members.map(({scope,taskId})=>({
    scope,taskId,roots:[{from:userRoot,to:target}]})),material);
  assert.ok(relocated.rewrites.some(r=>r.field==='session_meta.runtime_workspace_roots'&&r.to.startsWith(target+'/')));
@@ -136,7 +195,9 @@ try {
  const key=await repository.exportRecoveryPackage(),keyfile=join(root,'offline-key');
  await repository.verifyRecoveryPackage(key);
  await writeFile(keyfile,key,{mode:0o600});
- const job=await repository.backup([{scope,taskId}]);
+ const job=await repository.backup([{scope,taskId,expectedCheckpointId:second.checkpointId}]);
+ assert.equal(job.state,'succeeded');
+ assert.equal(job.verification,'repository-read');
  const run=promisify(execFile);
  // The metadata store is versioned by PRAGMA, not by SQLx. A future layout
  // must not advance either member's recovery point.
@@ -154,7 +215,11 @@ try {
  await run(process.execPath,['scripts/package-recovery.mjs','--restic',restic,'--output',kit]);
  const cli=async(name,...args)=>{
    const res=await run(process.execPath,[join(kit,'src',name+'-cli.js'),...args],{
-     cwd:kit,env:{HOME:root,PATH:'/usr/bin:/bin'},timeout:120000});
+     cwd:kit,env:{HOME:root,PATH:'/usr/bin:/bin'},timeout:120000}).catch(error=>{
+       // execFile exceptions contain argv, absolute paths and the entire stderr.
+       const detail=name==='restore'&&readRestoreConflict(args[0],error.stderr);
+       throw Error(detail?'recovery '+detail.stage+': '+detail.code:'isolated '+name+' CLI failed');
+     });
    return JSON.parse(res.stdout);
  };
  const offline=(command,...args)=>cli('backup',command,'--root',rescued,...args);
@@ -163,7 +228,11 @@ try {
  // and the independent recovery kit are used to import the job.
  await rename(userRoot,join(root,'original'));
  await mkdir(userRoot,{mode:0o700});
- workspaces=new Workspaces(join(userRoot,'work'));
+ await mkdir(taskRoot,{mode:0o700});
+ workspaces=new Workspaces(join(userRoot,'work'),{taskRoot});
+ // The destination has independent custody and cannot inherit source approval.
+ const destination=await PersonalBackup.open(join(root,'destination-backup'));
+ ({custody,fence}=destination);
  // The installed Pi plugin provisions these two empty, private directories.
  for(const folder of [sessionDir,agentDir])await mkdir(folder,{mode:0o700});
  assert.ok((await offline('offline-open','--recovery',keyfile,'--destination',disk,'--binary',join(kit,'restic'))).opened);
@@ -173,6 +242,7 @@ try {
  await offline('offline-import','--snapshot',catalog[0].snapshotId);
  console.log('sealed mixed job imported through offline CLI');
  const recovered=new BackupRepository({root:join(rescued,'repository-runtime'),coordinator:new BackupCoordinator({root:join(rescued,'checkpoints')})});
+ assert.equal((await workspaces.list()).conversations.length,0);
  let neighbor;
  if(process.argv.includes('--neighbor')){
    // A different healthy task has already begun using the replacement disk.
@@ -187,18 +257,58 @@ try {
      await until(()=>session.getState(),s=>requests===2&&!s.isStreaming,'neighbor settled');
      neighbor={id:(await workspaces.lookup('neighbor')).nativeBinding.id,
        messages:(await session.getHistory()).entries.map(e=>[e.kind,e.text])};
+     await assert.rejects(fence.lease(),{code:'writers_active'});
      await session.stop();
    }finally{await other.close();}
+   await writersSettled('neighbor');
+   const otherTask=await workspaces.lookup('neighbor');
+   await writeFile(join(otherTask.cwd,'neighbor.txt'),randomUUID(),{mode:0o600,flag:'wx'});
+   neighbor.workspace=await treeDigest(otherTask.cwd);
  }
- const adapter=createAdapters(),authorize=async(actor,s)=>actor==='fixtureadmin'&&s===scope;
+ const requestBaseline=requests;
+ assert.equal(requestBaseline,neighbor?2:1);
+ const adapter=createAdapters(destination),authorize=async(actor,s)=>actor==='fixtureadmin'&&s===scope;
  const restore=new RestoreCoordinator({root:join(rescued,'operations'),repository:recovered,authorize,
    scope:async()=>({workspaces,adapter})});
- const localFactory={list:async()=>[],delete:async()=>false,create:async()=>{throw Error('unexpected prompt');}};
+ // Keep the exact first failure for diagnosis without printing error text,
+ // native rows or retrying an operation whose outcome might be unknown.
+ for(const method of ['request','operate']){
+   const invoke=restore[method].bind(restore);
+   restore[method]=async(...args)=>{
+     try{return await invoke(...args);}
+     catch(error){
+       const stage=method==='request'?'request':args[2].action==='plan'?'plan':'confirm';
+       const frames=String(error.stack).match(/\b(?:codex-restore|codex-recovery|restore|backup-repository|grouped-recovery)\.js:\d+:\d+/g);
+       console.error(JSON.stringify({stage,code:restoreConflict(error.code,stage).code,frames:frames?.slice(0,6)}));
+       throw error;
+     }
+   };
+ }
+ // Use the real native readers against the restored locations. Rendering must
+ // not create a new native session or issue a provider request.
+ let readers;
+ const localFactory={list:async()=>[],delete:async()=>false,create:async()=>{throw Error('unexpected prompt');},
+   readHistory:async id=>{assert.ok(readers);return readers.readHistory(id);}};
  const token=randomUUID();
  const host=new HostServer({host:'127.0.0.1',port:0,token,requireUser:true,factory:localFactory,
-   scopeForUser:()=>({workspaces,factory:localFactory}),
+   scopeForUser:user=>{assert.equal(user,scope);return {workspaces,factory:localFactory};},
    backup:{personal:true,administrator:'fixtureadmin',scopes:[scope],coordinator:coord,repository:recovered,restore}});
  await host.start();
+ const code=randomUUID(),access=randomUUID(),webOrigin='http://recovery.test';
+ let exchanged=false;
+ const auth=new GiteaAuth({giteaUrl:'http://gitea.test',publicUrl:webOrigin,allowedUsers:[scope],
+   clientId:'fixture',clientSecret:randomUUID(),fetch:async(url,options)=>{
+     if(String(url).endsWith('/access_token')){
+       assert.ok(!exchanged&&JSON.parse(options.body).code===code);
+       exchanged=true;
+       return Response.json({access_token:access});
+     }
+     assert.ok(exchanged&&String(url).endsWith('/api/v1/user')&&
+       new Headers(options.headers).get('authorization')==='token '+access);
+     return Response.json({login:scope});
+   }});
+ const web=new WebServer({port:0,host:'127.0.0.1',hostUrl:'ws://127.0.0.1:'+host.address().port+'/host',
+   hostToken:token,auth});
  try {
    const profile=join(root,'profile');
    await writeFile(profile,JSON.stringify({schema:3,scope,token,endpoint:'http://127.0.0.1:'+host.address().port}),{mode:0o600});
@@ -209,13 +319,60 @@ try {
        '--revision',String(preview.revision),'--digest',preview.digest);
      assert.equal(published.state,'completed',published.failure);
    }
- } finally {await host.close();}
+   readers=createFactory(sessionDir,task.cwd);
+   await web.start();
+   const base='http://127.0.0.1:'+web.address().port;
+   const page=id=>base+'/api/conversations/'+encodeURIComponent(id)+'/page';
+   assert.equal((await fetch(page(taskId),{headers:{'x-pi-coffee-user':scope}})).status,401);
+   const start=await fetch(base+'/auth/login',{redirect:'manual'});
+   assert.equal(start.status,302);
+   const state=new URL(start.headers.get('location')).searchParams.get('state');
+   assert.ok(state);
+   const callback=await fetch(base+'/auth/callback?'+new URLSearchParams({state,code}),
+     {redirect:'manual',headers:{cookie:start.headers.get('set-cookie').split(';')[0]}});
+   assert.equal(callback.status,303);
+   const headers={cookie:callback.headers.getSetCookie().find(h=>h.startsWith('pi_coffee_session=')).split(';')[0],origin:webOrigin};
+   const account=await fetch(base+'/auth/me',{headers});
+   assert.equal(account.status,200);
+   assert.equal((await account.json()).user,scope);
+   const response=await fetch(base+'/api/workspace',{headers});
+   assert.equal(response.status,200);
+   const visible=(await response.json()).conversations.map(task=>task.id).sort();
+   assert.deepEqual(visible,['a-pi',taskId,...(neighbor?['neighbor']:[])].sort());
+   const messages=entries=>entries.filter(([kind])=>kind==='user'||kind==='assistant');
+   const expectedPages=[['a-pi',piHistory],[taskId,history.entries.map(e=>[e.kind,e.text])]];
+   if(neighbor)expectedPages.push(['neighbor',neighbor.messages]);
+   for(const [id,entries] of expectedPages){
+     const expected=messages(entries);
+     assert.ok(expected.length>0);
+     // The first read starts the cold index audit. Keep plaintext out of a
+     // timeout or assertion failure, even for a synthetic conversation.
+     await until(async()=>{
+       const result=await fetch(page(id),{headers});
+       assert.equal(result.status,200);
+       const body=await result.json();
+       assert.equal(body.conversationId,id);
+       if(body.sourceFreshness!=='current')return false;
+       const actual=messages(body.entries.map(e=>[e.kind,e.text]));
+       return actual.length===expected.length&&actual.every(([kind,text],i)=>
+         kind===expected[i][0]&&text===expected[i][1]);
+     },Boolean,'authenticated restored timeline');
+   }
+   assert.equal(requests,requestBaseline);
+ } finally {await web.close();await host.close();await readers?.close();}
+ for(const [id,expected] of attachments){
+   const restored=await workspaces.lookup(id);
+   assert.equal(restored.cwd,expected.workspace);
+   assert.equal(join(restored.taskRoot,'attachments','attachment.bin'),expected.input);
+   assert.equal(await treeDigest(expected.input),expected.digest);
+   assert.equal(await treeDigest(restored.cwd),expected.tree);
+ }
  assert.equal((await workspaces.lookup(taskId)).nativeBinding.id,originalId);
  assert.equal((await workspaces.lookup('a-pi')).nativeBinding.id,pm.getSessionId());
  assert.equal(await readFile(join(task.cwd,'note.txt'),'utf8'),'pi revision 2');
  assert.equal(await readFile(join(nativeTask.cwd,'note.txt'),'utf8'),'codex revision 2');
  const restoredPi=(await SessionManager.list(task.cwd,sessionDir)).find(t=>t.id===pm.getSessionId());
- assert.equal(SessionManager.open(restoredPi.path).buildSessionContext().messages[0].content,'synthetic note');
+ assert.deepEqual(SessionManager.open(restoredPi.path).buildSessionContext().messages.map(message=>[message.role,message.content]),piHistory);
  const reopened=createFactory();
  try {
    const resumed=await reopened.create({sessionId:taskId});
@@ -223,13 +380,17 @@ try {
    await resumed.stop();
    if(neighbor){
      assert.equal((await workspaces.lookup('neighbor')).nativeBinding.id,neighbor.id);
+     assert.equal(await treeDigest((await workspaces.lookup('neighbor')).cwd),neighbor.workspace);
      const other=await reopened.create({sessionId:'neighbor'});
      assert.deepEqual((await other.getHistory()).entries.map(e=>[e.kind,e.text]),neighbor.messages);
      await other.stop();
    }
-   assert.equal(requests,neighbor?2:1);
+   assert.equal(requests,requestBaseline);
  }finally{await reopened.close();}
- console.log('original IDs, updated files and native histories restored; no replay; neighbor checked:',!!neighbor);
+ console.log(JSON.stringify({stage:'personal-recovery',target:neighbor?'with-neighbor':'empty',
+   sourceRequalified:true,warningRetained:true,repositoryRead:true,originalBindings:2,workspaceTrees:2,authenticatedTimelines:neighbor?3:2,
+   attachments:attachments.size,piMessages:piHistory.length,codexEntries:history.entries.length,
+   requests,additionalRequestsDuringRecovery:requests-requestBaseline,neighborPreserved:neighbor?true:null}));
 }finally{
  await factory.close();server.closeAllConnections();server.close();
  await rm(root,{recursive:true,force:true});

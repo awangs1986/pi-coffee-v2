@@ -8,9 +8,10 @@ import {lowRiskPlan} from './lib/verification-risk.mjs';
 import {processObservation,observedVerification} from './lib/process-observation.mjs';
 import {optionalArtifacts,dependencyArtifacts,sha256} from './lib/artifacts.mjs';
 import {sourceIdentity} from './lib/source-identity.mjs';
+import {acceptanceProgress} from './lib/verification-progress.mjs';
 const args=process.argv.slice(2),take=name=>{const i=args.indexOf(name);return i<0?undefined:args[i+1];};
 async function save(file,value){await mkdir(dirname(file),{recursive:true,mode:0o700});const tmp=file+'.'+randomUUID();await writeFile(tmp,JSON.stringify(value,null,2)+'\n',{mode:0o600});await rename(tmp,file);}
-let activeChild,interruption,forceTimer,result,receipt,started=false;
+let activeChild,interruption,forceTimer,result,receipt,progress,started=false;
 const signalChild=signal=>{if(activeChild?.pid)try{process.kill(process.platform==='win32'?activeChild.pid:-activeChild.pid,signal);}catch{}};
 const interrupt=signal=>{if(interruption)return;interruption=signal;signalChild(signal);forceTimer=setTimeout(()=>signalChild('SIGKILL'),5000);forceTimer.unref();};
 process.on('SIGINT',interrupt);process.on('SIGTERM',interrupt);
@@ -24,26 +25,37 @@ try {
  const identity=await sourceIdentity(repo);result={version:1,...identity,risk,...(risk==='low'?{baseCommit}:{}),planSha256:createHash('sha256').update(raw).digest('hex'),node:process.version,status:'running',steps:[]};
  const reviewFile=take('--require-review');
  if(reviewFile){const reviewBytes=await readFile(resolve(reviewFile)),review=JSON.parse(reviewBytes);if(review.status!=='passed'||review.sourceFingerprint!==identity.sourceFingerprint)throw Error('Review does not match current source');result.reviewSha256=sha256(reviewBytes);}
- let cached;try{cached=JSON.parse(await readFile(receipt,'utf8'));}catch{}
+ const log=take('--acceptance-log'),archive=take('--resume');
+ if(args.includes('--resume')&&(!archive||!log)||args.includes('--acceptance-log')&&(!log||args.includes('--reuse')))
+  throw Error('Invalid verification log');
+ let cached;try{cached=JSON.parse(await readFile(receipt,'utf8'));}catch(e){if(log&&e.code!=='ENOENT')throw e;}
  if(args.includes('--reuse')&&cached?.status==='passed'&&cached.commit===identity.commit&&cached.sourceFingerprint===identity.sourceFingerprint&&cached.planSha256===result.planSha256&&cached.node===process.version&&(!reviewFile||cached.reviewSha256===result.reviewSha256)&&JSON.stringify(cached.artifacts)===JSON.stringify(await optionalArtifacts(resolve(repo,'dist')))&&JSON.stringify(cached.dependencies)===JSON.stringify(await dependencyArtifacts(resolve(repo,'node_modules')))&&cached.steps?.length===plan.steps.length&&cached.steps.every((step,i)=>step.name===plan.steps[i].name&&step.exitCode===0)){console.log('VERIFY reused '+identity.tree);process.exit(0);}
  if(cached?.status==='running'&&(await observedVerification(cached)).status!=='interrupted')throw Error('Verification already running or unobservable');
- if(cached)await save(receipt+'.previous.json',cached);
+ if(log){
+  if(!!archive!==!!cached)throw Error('Explicit retry required');
+  progress=await acceptanceProgress({file:resolve(log),archive:archive&&resolve(archive),repo,reviewFile,receipt,plan,result});
+ }else if(cached)await save(receipt+'.previous.json',cached);
  Object.assign(result,{runId:randomUUID(),owner:await processObservation(),startedAt:new Date().toISOString(),updatedAt:new Date().toISOString()});
  await save(receipt,result);started=true;
- for(const step of plan.steps){
+ for(const step of plan.steps.slice(result.steps.length)){
   if(interruption)break;
   result.activeStep=step.name;result.updatedAt=new Date().toISOString();await save(receipt,result);
-  console.log('VERIFY '+step.name);
+  if(progress)await progress.output.writeFile('VERIFY '+step.name+'\n');
+  else console.log('VERIFY '+step.name);
   const argv=step.argv.map(value=>value==='$NODE'?process.execPath:value);
-  const exitCode=await new Promise(resolve=>{const child=spawn(argv[0],argv.slice(1),{cwd:repo,stdio:'inherit',shell:false,detached:process.platform!=='win32'});activeChild=child;if(interruption)signalChild(interruption);child.once('error',()=>resolve(1));child.once('close',code=>{signalChild('SIGKILL');activeChild=undefined;resolve(code??1);});});
+  const stdio=progress?['inherit',progress.output.fd,progress.output.fd]:'inherit';
+  const exitCode=await new Promise(resolve=>{const child=spawn(argv[0],argv.slice(1),{cwd:repo,stdio,shell:false,detached:process.platform!=='win32'});activeChild=child;if(interruption)signalChild(interruption);child.once('error',()=>resolve(1));child.once('close',code=>{signalChild('SIGKILL');activeChild=undefined;resolve(code??1);});});
   result.steps.push({name:step.name,exitCode});result.updatedAt=new Date().toISOString();
+  if(!exitCode)await progress?.passed();
   if(interruption)break;
   await save(receipt,result);
-  if(exitCode){result.status='failed';await save(receipt,result);process.exitCode=exitCode;break;}
+  if(exitCode){result.status='failed';process.exitCode=exitCode;break;}
  }
  if(interruption){result.status='interrupted';result.signal=interruption;process.exitCode=interruption==='SIGINT'?130:143;}
- if(result.status==='running'){if((await sourceIdentity(repo)).sourceFingerprint!==identity.sourceFingerprint)throw Error('Source changed during verification');result.status='passed';result.artifacts=await optionalArtifacts(resolve(repo,'dist'));result.dependencies=await dependencyArtifacts(resolve(repo,'node_modules'));await save(receipt,result);}
+ if(result.status==='running'){if((await sourceIdentity(repo)).sourceFingerprint!==identity.sourceFingerprint)throw Error('Source changed during verification');result.status='passed';result.artifacts=await optionalArtifacts(resolve(repo,'dist'));result.dependencies=await dependencyArtifacts(resolve(repo,'node_modules'));}
  if(interruption){result.status='interrupted';result.signal=interruption;process.exitCode=interruption==='SIGINT'?130:143;}
- result.finishedAt=new Date().toISOString();result.updatedAt=result.finishedAt;delete result.activeStep;await save(receipt,result);
-} catch {if(started){result.status=interruption?'interrupted':'failed';result.reason='verification_incomplete';result.finishedAt=new Date().toISOString();await save(receipt,result);}console.error('Verification failed: invalid plan, source or receipt.');process.exitCode=1;}
-finally{clearTimeout(forceTimer);signalChild('SIGKILL');process.off('SIGINT',interrupt);process.off('SIGTERM',interrupt);}
+ result.finishedAt=new Date().toISOString();result.updatedAt=result.finishedAt;delete result.activeStep;
+ await progress?.finish();
+ await save(receipt,result);
+} catch (e){if(started){result.status=interruption?'interrupted':'failed';result.reason='verification_incomplete';result.finishedAt=new Date().toISOString();await save(receipt,result);}console.error('Verification failed: '+(e.verificationField??'invalid plan, source or receipt')+'.');process.exitCode=1;}
+finally{clearTimeout(forceTimer);signalChild('SIGKILL');await progress?.output.close();process.off('SIGINT',interrupt);process.off('SIGTERM',interrupt);}

@@ -56,7 +56,15 @@ export function validateMishuState(v:unknown):asserts v is {version:1|2;chats:Re
 }
 /** No source bytes, IDs, credentials or parser snippets enter diagnostics. */
 export async function diagnoseMishuState(root:string,error:unknown){const safe=error instanceof MishuStateError?error:new MishuStateError('storage-unavailable');await writeFile(join(root,'diagnostic.json'),JSON.stringify({mode:'read-only',code:safe.code,at:new Date().toISOString(),recovery:'Keep state.json and migration backups private. Use a compatible version or repair an offline copy; never replace live authority with an older backup.'}),{mode:0o600,flush:true}).catch(()=>undefined);return safe;}
+// A legacy reader cannot apply membership withdrawals or deletion markers
+// from r1. Only a proven absence of that namespace permits the old reader.
+export async function canLoadLegacyMishu(root:string){
+ try{await lstat(join(root,'r1'));return false;}
+ catch(error){return (error as NodeJS.ErrnoException).code==='ENOENT';}
+}
 export async function readMishuState(root:string){
+ // Check again under the common writer lease in case startup raced r1.
+ if(!await canLoadLegacyMishu(root))throw new MishuStateError('unsupported-version');
  const file=join(root,'state.json');const info=await lstat(file);if(!info.isFile()||info.isSymbolicLink())throw new MishuStateError('invalid-state');if(info.size>MAX_MISHU_STATE_BYTES)throw new MishuStateError('storage-capacity');
  const handle=await open(file,'r');let bytes:Buffer;try{const fresh=await handle.stat();if(fresh.size>MAX_MISHU_STATE_BYTES)throw new MishuStateError('storage-capacity');bytes=await handle.readFile();}finally{await handle.close();}
  let state:unknown;try{state=JSON.parse(bytes.toString('utf8'));}catch{throw new MishuStateError('invalid-state');}validateMishuState(state);

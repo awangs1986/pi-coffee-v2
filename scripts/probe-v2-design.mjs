@@ -71,7 +71,7 @@ const server=createServer(async(req,res)=>{
   if(path==='/api/release')return reply(res,{
     webVersion:'2.0.2',hostVersion:'2.0.2',frontendVersion:'2.0.2',
     webBackendCommit:'abcdef0',hostBackendCommit:'abcdef0',frontendCommit:'abcdef0',
-    desktopPlugin:{availability:'registered',release:'R14.1',version:'0.13.1',windowsPackageVersion:'0.9.3'},
+    desktopPlugin:{availability:'registered',release:'R14.2',version:'0.13.2',windowsPackageVersion:'0.9.4'},
     hostPlugins:[{name:'pi-coffee-lsp',state:'selected',installedVersion:'0.4.8',effectiveVersion:'0.4.8',artifactVersion:'0.4.8'}],
   });
   if(path==='/api/engines')return reply(res,{chatEngines:['pi','codex'],engines:[{id:'pi',available:true},{id:'codex',available:true,modelCatalog:true}]});
@@ -120,11 +120,13 @@ sockets.on('connection',ws=>{
     if(frame.type==='list_sessions')send({type:'sessions',sessions:tasks});
     if(frame.type==='open'){
       ws.task=frame.sessionId;
-      send({type:'opened',engine:'codex',sessionId:ws.task,state:{},capabilities:{models:true,stats:true,stop:true,followUp:true}});
+      send({type:'opened',engine:'codex',sessionId:ws.task,state:{},capabilities:{models:true,stats:true,stop:true,followUp:true,commands:true}});
       send({type:'history',sessionId:ws.task,entries:ws.task==='work'?history:[{kind:'user',text:'你好'}]});
     }
     if(['get_models','get_model_catalog'].includes(frame.type))send({type:frame.type.slice(4),requestId:frame.requestId,sessionId:ws.task,engine:'codex',models,
       current:models[Number(ws.task==='chat')],thinkingLevel:'medium',thinkingLevels:['medium'],context:{preset:'272k'}});
+    if(frame.type==='agent_command'&&frame.name==='goal')send({type:'agent_command_result',name:'goal',
+      requestId:frame.requestId,sessionId:ws.task,text:'{"goal":null}'});
     if(frame.type==='prompt')prompts.push(frame);
   });
 });
@@ -206,18 +208,40 @@ try{
     await q('#agent-name').filter({hasText:'gpt-6.3-astra'}).waitFor();
     await q('#branch-diff').waitFor();
     await shot('work');
+    const session=[...sockets.clients].find(ws=>ws.task==='work'&&ws.readyState===1);
+    const notify=(cursor,event)=>session.send(JSON.stringify({v:1,type:'event',sessionId:'work',cursor,event}));
+    const now=Date.now();
+    notify(1,{type:'goal_updated',goal:{status:'active',objective:'完善搜索体验并核对界面布局',timeUsedSeconds:187}});
+    notify(2,{type:'subagent_count',count:2,subagentsAt:now,subagents:[
+      {id:'one',name:'界面检查',model:'gpt-6.3-astra',tokens:12541,startedAt:now-68500,status:'running'},
+      {id:'two',name:'搜索逻辑',model:'gpt-6.1-terra',tokens:8020,startedAt:now-39600,status:'running'},
+      {id:'three',name:'代码审查',model:'gpt-6.3-astra',tokens:17292,startedAt:now-157000,endedAt:now-12000,status:'completed'}
+    ]});
+    await q('#subagent-toggle').filter({hasText:'2 个运行中'}).waitFor();
+    await q('#goal-objective').filter({hasText:'完善搜索体验'}).waitFor();
+    assert.match(await q('#title').textContent(),/组件库/);
+    await shot('subagents-collapsed');
+    await q('#subagent-toggle').click();
+    await q('#subagent-details').filter({hasText:'12,541'}).waitFor();
+    await fits('#subagent-details');await fits('#goal-status');await fits('#send');
+    assert.ok(await page.evaluate(()=>{
+      const rect=id=>document.getElementById(id).getBoundingClientRect();
+      const panel=document.getElementById('subagent-details');
+      return rect('goal-status').bottom<=rect('subagent-bar').top&&rect('subagent-bar').bottom<=rect('composer-card').top
+        &&panel.scrollWidth<=panel.clientWidth+1;
+    }));
+    await shot('subagents');
+    await q('#subagent-toggle').press('Escape');
+    await q('#subagent-details').waitFor({state:'hidden'});
+    notify(3,{type:'subagent_count',count:0,subagents:[]});
+    await q('#subagent-bar').waitFor({state:'hidden'});
+    await q('#goal-status').waitFor({state:'visible'});
+    notify(4,{type:'goal_updated',goal:null});
+    await q('#goal-status').waitFor({state:'hidden'});
     if(width===1440){
-      const session=[...sockets.clients].find(ws=>ws.task==='work'&&ws.readyState===1);
-      const count=(cursor,value)=>session.send(JSON.stringify({v:1,type:'event',sessionId:'work',cursor,event:{type:'subagent_count',count:value}}));
-      count(1,3);
-      await q('#title.running-subagents').filter({hasText:'3'}).waitFor();
-      assert.equal(await q('#title').evaluate(n=>getComputedStyle(n).animationName),'none');
-      await shot('subagents');
-      count(2,0);
-      await q('#title').filter({hasText:'组件库'}).waitFor();
       // The current turn may start before a refreshed session listing arrives.
       const event=(cursor,type)=>session.send(JSON.stringify({v:1,type:'event',sessionId:'work',cursor,event:{type,status:'completed'}}));
-      event(3,'run_started');
+      event(5,'run_started');
       await q('#topbar-state .running-cat').waitFor();
       await q('#thread .thinking .task-cat').waitFor();
       await q('[data-session-id="work"] .sidebar-running-cat').waitFor();
@@ -225,7 +249,7 @@ try{
       await page.emulateMedia({reducedMotion:'no-preference'});
       await checkCat(page,'#topbar-state .running-cat');
       await shot('running');
-      event(4,'run_completed');
+      event(6,'run_completed');
       await q('#topbar-state .running-cat').waitFor({state:'detached'});
       assert.equal(await q('#thread .thinking .task-cat').count(),0);
       assert.equal(await q('[data-session-id="work"] .sidebar-running-cat').count(),0);
@@ -264,7 +288,7 @@ try{
     await q('#release-status summary').filter({hasText:'Host 插件'}).click();
     const desktop=q('#release-status .plugin-versions section').first();
     await desktop.waitFor({state:'visible'});
-    assert.match(await desktop.innerText(),/桌面助手 · R14\.1[\s\S]*Host 插件 0\.13\.1[\s\S]*Windows 助手包 0\.9\.3/);
+    assert.match(await desktop.innerText(),/桌面助手 · R14\.2[\s\S]*Host 插件 0\.13\.2[\s\S]*Windows 助手包 0\.9\.4/);
     assert.ok(await desktop.evaluate(el=>el.scrollWidth<=el.clientWidth));
     await page.waitForFunction(()=>{
       const menu=document.querySelector('#brand-menu').getBoundingClientRect();

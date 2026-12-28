@@ -1,9 +1,13 @@
 import {importCodexImage} from '../codex/images.js';
+import {classifyOpenFailure,NativeLaunchError,unavailableAgent} from '../native-launch.js';
 import {homedir} from 'node:os';
 import {relative,resolve} from 'node:path';
 import {checkPreparation} from '../preparation-execution.js';
 import type {ForkPreparationControl} from '../fork.js';
-import type {NativeWriterCustody} from '../native-custody.js';
+import {isNativeWriterCustody,type NativeWriterCustody} from '../native-custody.js';
+import {sha,treeDigest} from '../restore-files.js';
+import {rollbackSnapshot} from '../executor-rollback.js';
+import type {ExecutorRelease,ExecutorReplacement,HandoffBinding,HandoffContext,HandoffTarget} from '../executor-handoff.js';
 import type {ManagedNativeCustody} from '../managed-native.js';
 import {BackupError,type WriterAdmissionFence} from '../backup.js';
 import {PhysicalWriterFence,physicalFenceCoversCustody} from '../physical-writer-fence.js';
@@ -32,11 +36,18 @@ import { nativeEnvironment, type NativeCommand } from "./process.js";
 
 export type BoundCodexOptions=Omit<CodexSessionFactoryOptions,'nativeCustody'|'cwd'|'onBound'|'envForSession'|'preparation'>;
 export interface NativeAgentOptions {
+  scopeUser?:string;
+  /** Optional trusted, task-owned MCP route. Never populated by HTTP or CLI arguments. */
+  antigravityTools?:(taskId:string)=>Promise<import('../tool-registry/client.js').CoffeeEndpoint|undefined>;
   /** Product entry points can restrict the directory and execution to a release roster. */
   agentIds?:readonly AgentEngine[];
   codexSessionOptions?:(id:string,cwd:string,onBound:(nativeId:string)=>Promise<void>,environment?:()=>Promise<Record<string,string>>,preparation?:boolean)=>BoundCodexOptions;commandCustody?:NativeWriterCustody;managedCustody?:ManagedNativeCustody;beforeNativeExecution?:(engine:AgentEngine)=>Promise<void>; writerFence?:WriterAdmissionFence; beforeUnmanagedNative?:()=>Promise<void>; instructions?:(id?:string)=>Promise<string|undefined>; pi:AgentSessionFactory;workspaces:Workspaces;codex?:NativeCommand;claude?:NativeCommand;cursor?:NativeCommand;grok?:NativeCommand;antigravity?:NativeCommand;codexSessionFactory?:(id:string,cwd:string,onBound:(nativeId:string)=>Promise<void>,environment?:()=>Promise<Record<string,string>>,preparation?:boolean)=>AgentSessionFactory;legacyCodex?:AgentSessionFactory;codexSummary?:(cwd:string,id:string)=>Promise<import("../agent-adapter.js").AgentSessionListing|undefined>;codexListings?:(cwd:string)=>Promise<import("../agent-adapter.js").AgentSessionListing[]>; }
 /** Routes only by the durable Task binding; browser-provided native IDs are never accepted. */
 export class NativeAgentFactory implements AgentSessionFactory {
+  private readonly writers=new Map<string,ReturnType<NativeWriterCustody['taskWriters']>>();
+  private readonly pinned=new Map<string,()=>Promise<AgentSession>>();
+  private readonly admissions=new Map<ExecutorRelease['engine'],{release:ExecutorRelease;existing:Set<string>}>();
+  private readonly launched=new Map<string,ExecutorRelease>();
   private readonly imageImports=new Map<string,Promise<string|undefined>>();
   private imageImportsActive=0;
   private readonly imageImportWaiters:Array<()=>void>=[];
@@ -129,7 +140,10 @@ export class NativeAgentFactory implements AgentSessionFactory {
   private hasCodexFactory(){return Boolean(this.options.codexSessionOptions||this.options.codexSessionFactory);}
   private async buildCodexFactory(id:string,cwd:string,onBound:(nativeId:string)=>Promise<void>,environment?:()=>Promise<Record<string,string>>,preparation?:boolean,interactiveTaskId?:string):Promise<AgentSessionFactory> {
     if(this.options.codexSessionOptions){const configured=this.options.codexSessionOptions(id,cwd,onBound,environment,preparation);
-      return new BuiltinCodexFactory({...configured,cwd,
+      // Only interactive sessions get the new task's pinned CLI. Keep
+      // credentials, account policy, mapping and callbacks on the Host.
+      const selected=interactiveTaskId&&!preparation?this.launched.get('codex:'+interactiveTaskId):undefined;
+      return new BuiltinCodexFactory({...configured,...(selected?{cliPath:selected.cli.path,commandArgs:undefined}:{}),cwd,
       onBound:async(_id,value)=>onBound(value),envForSession:environment,preparation,nativeCustody:this.options.commandCustody});}
     if(!this.options.codexSessionFactory)throw Error('Native Codex factory unavailable');const release=await this.admit(false);try{return this.options.codexSessionFactory(id,cwd,onBound,environment,preparation);}finally{release?.();}
   }
@@ -143,6 +157,55 @@ export class NativeAgentFactory implements AgentSessionFactory {
 
   private async withFactory<T>(factory:AgentSessionFactory,run:()=>Promise<T>){const release=await this.admit(this.factoryCovered(factory),'native');try{return await run();}finally{release?.();}}
   private async readFactory<T>(factory:AgentSessionFactory,run:()=>Promise<T>){if(this.factoryCovered(factory))return run();return this.withFactory(factory,run);}
+  isolatedChat(root:string, runtime?:{extensions:string[];env:Record<string,string>}) {
+    this.registry.require('pi');
+    const chat = this.options.pi.isolatedChat?.(root, runtime);
+    if (!chat) throw Error('Isolated Chat unavailable');
+    return {
+      open: async (id:string, options:{requireExisting:boolean}) => {
+        await this.options.beforeNativeExecution?.('pi');
+        return this.withFactory(this.options.pi, () => chat.open(id,options));
+      },
+      read: (id:string) => this.readFactory(this.options.pi, () => chat.read(id)),
+    };
+  }
+  restrictedChat(root:string) {
+    this.registry.require('codex');
+    const options = this.options.codexSessionOptions;
+    if (!this.options.codex || !options) throw Error('Restricted native Chat unavailable');
+    const cwd = join(root, 'chat');
+    const create = (id:string, onBound:(value:string)=>Promise<void>, model?:string, context?:(text:string)=>Promise<string>) => {
+      const account = options(id, cwd, onBound, undefined, true);
+      return new BuiltinCodexFactory({...account, cwd, mappingFile:join(root,'thread.json'),
+        nativeCustody:this.options.commandCustody, model:model ?? account.model,
+        instructions:undefined, coffeeTools:undefined, mishuContext:undefined, preparation:true,
+        foregroundContext:context, onBound:async (_,value) => onBound(value)});
+    };
+    return {
+      open: async (id:string, input:{model?:string; nativeId?:string; context(text:string):Promise<string>}) => {
+        await this.options.beforeNativeExecution?.('codex');
+        let bound = input.nativeId;
+        const factory = create(id, async value => {
+          if (!/^[a-f0-9-]{36}$/.test(value) || bound && value !== bound) throw Error('Restricted Chat binding changed');
+          bound = value;
+        }, input.model, input.context);
+        const release = await this.admit(this.factoryCovered(factory), 'native');
+        const finish = async () => {try {await factory.close();} finally {release?.();}};
+        try {
+          const session = await factory.create({sessionId:input.nativeId ?? id, requireExisting:!!input.nativeId});
+          if (!bound) throw Error('No confirmed native Chat');
+          const stop = session.stop.bind(session);
+          session.stop = async () => {try {await stop();} finally {await finish();}};
+          return {session, nativeId:bound};
+        } catch(error) {await finish(); throw error;}
+      },
+      read: async (nativeId:string) => {
+        const factory = create(nativeId, async () => {throw Error('Passive read cannot bind a thread');});
+        try {return await this.readFactory(factory, () => factory.readHistory(nativeId));}
+        finally {await factory.close();}
+      },
+    };
+  }
   private async legacyListings(){const factory=this.registry.get('codex')?this.options.legacyCodex:undefined;return factory?this.withFactory(factory,()=>factory.list()).catch(()=>[]):[];}
   async extractMemory(id:string,input:{sessionFile:string;prompt:string;provider:string;model:string;signal:AbortSignal}){
     const source=await this.options.workspaces.lookup(id);
@@ -200,13 +263,178 @@ export class NativeAgentFactory implements AgentSessionFactory {
       },sourceId,targetId,mode,_history,control);
     }finally{release?.();}
   }
+  executorAdmission(engine:ExecutorRelease['engine']){
+    const route=this.admissions.get(engine);
+    return route&&sha(JSON.stringify(route.release));
+  }
+  private async verifyAdmission(release:ExecutorRelease){
+    const {engine,cli}=release;
+    this.registry.require(engine);
+    if(this.closing||!isNativeWriterCustody(this.options.commandCustody)||!release.version||
+       !cli?.path||Object.keys(release).some(key=>!['engine','version','cli','extensions'].includes(key)))
+      throw Error('Executor admission unavailable');
+    if(engine==='codex'){
+      if(!this.options.codexSessionOptions||!this.options.codex||release.extensions?.length)
+        throw Error('Unverified Codex launch authority');
+      const {verifyCodexExecutable}=await import('../../../plugin/runtime/codex/codex-executor.js');
+      await verifyCodexExecutable(cli);
+      return;
+    }
+    if(engine!=='pi'||!(this.options.pi instanceof RpcPiSessionFactory)||
+       piFactoryWriterBinding(this.options.pi)?.custody!==this.options.commandCustody||
+       piFactoryWriterBinding(this.options.pi)?.fence!==this.options.writerFence)
+      throw Error('Unverified Pi launch authority');
+    for(const item of [cli,...release.extensions??[]]){
+      if(!/^[a-f0-9]{64}$/.test(item.sha256)||await treeDigest(item.path)!==item.sha256)
+        throw Error('Executor artifact changed');
+    }
+    return this.options.pi.forRelease(release);
+  }
+  async prepareExecutorAdmission(input:ExecutorRelease){
+    const release=structuredClone(input),{engine}=release;
+    const prior=this.admissions.get(engine);
+    await this.verifyAdmission(release);
+    const existing=new Set((await this.options.workspaces.list()).conversations.map(row=>row.id));
+    return ()=>{
+      if(this.closing||this.admissions.get(engine)!==prior)throw Error('Admission changed');
+      this.admissions.set(engine,{release,existing});
+    };
+  }
+  async prepareExecutor(target:HandoffTarget,input:ExecutorRelease,fallback?:ExecutorRelease):Promise<ExecutorReplacement>{
+    return this.buildExecutor(target,input,fallback);
+  }
+  async restoreExecutor(binding:HandoffBinding,release:ExecutorRelease,sourceDigest:string){
+    const replacement=await this.buildExecutor(binding,release,undefined,{binding,sourceDigest});
+    return replacement.route!.commit;
+  }
+  private async buildExecutor(target:HandoffTarget,input:ExecutorRelease,previous?:ExecutorRelease,
+    cold?:{binding:HandoffBinding;sourceDigest:string}):Promise<ExecutorReplacement>{
+    const {taskId,user,engine}=target;
+    const {workspaces,commandCustody:nativeCustody,pi,codexSessionOptions}=this.options;
+    const group=cold?nativeCustody?.taskWriters():this.writers.get(taskId);
+    const release=structuredClone(input),fallback=structuredClone(previous);
+    const qualified=(artifact:ExecutorRelease)=>artifact?.engine===engine&&typeof artifact.version==='string'&&
+      artifact.version.trim()&&Object.keys(artifact).every(key=>['engine','version','cli','extensions'].includes(key))&&
+      (engine==='pi'?artifact.extensions?.length:!artifact.extensions?.length);
+    if(this.closing||user!==this.options.scopeUser||!isNativeWriterCustody(nativeCustody)||!group||(!cold&&!group.observed)||
+       !qualified(release)||fallback!==undefined&&(!qualified(fallback)||fallback.version===release.version))
+      throw Error('Unqualified native executor');
+    const task=await workspaces.lookup(taskId);
+    if(!task||(task.engine??'pi')!==engine)throw Error('Unknown native binding');
+    // A newly started resident has no in-memory launch set. Require the
+    // complete incumbent custody ledger to be quiet before its first open.
+    const writers=async()=>(await (group.observed?group.state():nativeCustody.state())).state;
+    const {version}=release;
+    const common={workspaces,user,taskId,writers};
+    type Adapter=ExecutorReplacement & {
+      sourceDigest():string;
+      restore(binding:HandoffBinding):Promise<void>;
+      reopen(binding:HandoffBinding):Promise<AgentSession>;
+    };
+    let adapter:Adapter,prior:Adapter|undefined;
+    let released:((context:HandoffContext)=>Promise<void>)|undefined;
+    if(engine==='pi'){
+      const provenance=piFactoryWriterBinding(pi);
+      if(!(pi instanceof RpcPiSessionFactory)||provenance?.custody!==nativeCustody||
+         provenance.fence!==this.options.writerFence)throw Error('Unverified Pi launch authority');
+      const old=fallback&&await pi.preparePiExecutor({...common,version:fallback.version,
+        cli:fallback.cli,extensions:fallback.extensions!});
+      prior=old;
+      adapter=await pi.preparePiExecutor({...common,version,cli:release.cli,extensions:release.extensions!,fallback:old});
+    }else{
+      if(!codexSessionOptions)throw Error('Codex runtime unavailable');
+      const generation=task.takeoverSegments?.at(-1)?.id??task.contextReset?.id??'original';
+      const id=generation==='original'?taskId:taskId+'-'+generation;
+      const runtime=codexSessionOptions(id,task.cwd,async()=>{throw Error('No thread rebinding');});
+      const {CodexExecutorReplacement}=await import('../../../plugin/runtime/codex/codex-executor.js');
+      const codexHome=resolve(runtime.codexHome??process.env.CODEX_HOME??join(homedir(),'.codex'));
+      const base={...common,nativeCustody,runtime:{...runtime,codexHome}};
+      const old=fallback&&new CodexExecutorReplacement({...base,version:fallback.version,cli:fallback.cli});
+      prior=old;
+      const evidence=new WeakMap<HandoffContext,{launches:number;snapshot?:string}>();
+      const roots=[codexHome,resolve(runtime.env?.CODEX_SQLITE_HOME??process.env.CODEX_SQLITE_HOME??codexHome),
+        task.cwd,task.taskRoot??task.cwd];
+      if(old)released=async ctx=>{
+        const launches=group.launchCount;
+        evidence.set(ctx,{launches,snapshot:await rollbackSnapshot(roots)});
+      };
+      adapter=new CodexExecutorReplacement({...base,version,cli:release.cli,fallback:old,
+        verifyRollback:async ctx=>{
+          // The session has just rechecked controls, repository, tools and
+          // commands under the task lock. An app-server launch can have
+          // external effects even if no rollout bytes changed. Refuse it.
+          const before=evidence.get(ctx);
+          evidence.delete(ctx);
+          const unchanged=!!before?.snapshot&&before.snapshot===await rollbackSnapshot(roots);
+          return {compatible:!!old&&!!before,unchanged,pending:before?.launches!==group.launchCount};
+        }});
+    }
+    let pinned:HandoffBinding|undefined;
+    if(cold){
+      if(this.writers.has(taskId)||await writers()!=='quiescent')throw Error('Unconfirmed cold writer');
+      await adapter.restore(cold.binding);
+      if(adapter.sourceDigest()!==cold.sourceDigest||await writers()!=='quiescent')throw Error('Cold executor evidence changed');
+      pinned=cold.binding;
+    }
+    const routeFor=(artifact:ExecutorRelease,selected:Adapter)=>{
+      const digest=sha(JSON.stringify(artifact));
+      const identify=(session:AgentSession)=>{
+        session.executorVersion=artifact.version;
+        session.executorDigest=digest;
+        session.matchesExecutor=async other=>sha(JSON.stringify(other))===digest;
+        return session;
+      };
+      const reopen=async()=>{
+        if(!pinned||await writers()!=='quiescent')throw Error('Pinned executor is not quiescent');
+        return identify(await group.run(()=>selected.reopen(pinned!)));
+      };
+      return {identify,digest,sourceDigest:()=>selected.sourceDigest(),commit:()=>{
+        this.writers.set(taskId,group);
+        this.pinned.set(taskId,reopen);
+      }};
+    };
+    const route=routeFor(release,adapter),rollbackRoute=fallback&&prior?routeFor(fallback,prior):undefined;
+    const open=async(ctx:HandoffContext,selected:typeof route,launch:()=>Promise<AgentSession|undefined>)=>{
+      const end=await this.admit(this.covered(engine),'native');
+      try{
+        if(await writers()!=='quiescent')throw Error('Unconfirmed executor writer');
+        const session=await group.run(launch);
+        if(!session)throw Error('Executor unavailable');
+        const stop=session.stop.bind(session);
+        if(end)session.stop=async()=>{try{await stop();}finally{end();}};
+        pinned={...target,cwd:ctx.cwd,workspaceKind:ctx.workspaceKind,recoveryGeneration:ctx.recoveryGeneration};
+        return selected.identify(session);
+      }catch(error){end?.();throw error;}
+    };
+    return {
+      engine,version,route,rollbackRoute,rollbackVersion:adapter.rollbackVersion,
+      preflight:async(ctx,matches)=>{
+        if(this.closing||this.writers.get(taskId)!==group)throw Error('Native owner changed');
+        await this.options.beforeNativeExecution?.(engine);
+        if(fallback&&(!prior||!rollbackRoute||!await matches?.(fallback)))throw Error('Unverified previous executor');
+        await prior?.preflight(ctx);
+        await adapter.preflight(ctx);
+      },
+      writers:async(ctx,phase)=>{
+        const state=await adapter.writers(ctx,phase);
+        if(phase==='source'&&state==='quiescent')await released?.(ctx);
+        return state;
+      },
+      resume:ctx=>open(ctx,route,()=>adapter.resume(ctx)),
+      rollback:rollbackRoute?ctx=>open(ctx,rollbackRoute,()=>adapter.rollback!(ctx)):undefined,
+    };
+  }
+
   async resetTaskRuntime(id:string){
     for(const [key,factory] of this.codexFactories){if(key.startsWith(id+':')){await factory.close?.();this.codexFactories.delete(key);}}
   }
   async cancelTakeovers(){this.closing=true;for(const controller of this.audits.keys())controller.abort();await Promise.allSettled(this.audits.values());for(const controller of this.preparations.keys())controller.abort();await Promise.allSettled([...this.preparations.values()].map(s=>s.stop()));}
   async close(){this.readinessCache.clear();await this.cancelTakeovers();await Promise.allSettled([...this.imageImports.values()]);await Promise.all([...this.codexFactories.values()].map(f=>f.close?.()));await this.options.legacyCodex?.close?.();await this.registry.close();}
   private async codexFactory(id:string,cwd:string){
-    const generation=id+':'+(this.generation.get(id)??'original');let factory=this.codexFactories.get(generation);
+    const generation=id+':'+(this.generation.get(id)??'original');
+    const selected=this.launched.get('codex:'+id);
+    const cacheKey=selected?generation+':'+sha(JSON.stringify(selected)):generation;
+    let factory=this.codexFactories.get(cacheKey);
     if(!factory&&this.hasCodexFactory()){
       let nativeId=(await this.options.workspaces.lookup(id))?.nativeBinding?.id;
       factory=await this.buildCodexFactory((this.generation.get(id)??'original')==='original'?id:generation.replace(':','-'),cwd,async value=>{
@@ -214,11 +442,15 @@ export class NativeAgentFactory implements AgentSessionFactory {
         else await this.options.workspaces.setNativeBinding(id,{state:'bound',id:value});
         nativeId=value;
       },()=>this.options.workspaces.runtimeEnvironment(id),false,id);
-      this.codexFactories.set(generation,factory);
+      this.codexFactories.set(cacheKey,factory);
     }
     return factory;
   }
   async supportsDispatchCorrelation(sessionId:string){const task=await this.options.workspaces.lookup(sessionId);return Boolean(task&&(task.engine??'pi')==='pi'&&await this.options.pi.supportsDispatchCorrelation?.(task.nativeBinding?.id??sessionId));}
+  async supportsReadOnlyInquiry(id:string){
+    const task=await this.options.workspaces.lookup(id);
+    return Boolean(task && (task.engine??"pi")==="pi" && await this.options.pi.supportsReadOnlyInquiry?.(task.nativeBinding?.id??id));
+  }
   async readRunEvidence(sessionId:string,runId?:string):Promise<import('../agent-adapter.js').AgentRunEvidence>{
     const task=await this.options.workspaces.lookup(sessionId);
     const unknown={supported:false,freshness:'unknown' as const,state:'uncertain' as const,runId,reason:'Engine has no verified passive run evidence capability'};
@@ -264,6 +496,13 @@ export class NativeAgentFactory implements AgentSessionFactory {
     return this.registry.require(engine).capabilities;
   }
   engineDirectory(){return this.registry.directory();}
+  engineObservations():EngineAvailability[]{
+    return this.engineDirectory().map(({id,name,enabled})=>{
+      const cached=this.readinessCache.get(id);
+      return cached?structuredClone(cached.result):{id,name,available:false,
+        status:enabled?'unverified':'not_configured'};
+    });
+  }
   async commandCatalog(engine:AgentEngine){
     const plugin=this.registry.require(engine);
     if(!plugin.commands)throw Error('Agent command discovery unavailable');
@@ -300,7 +539,11 @@ export class NativeAgentFactory implements AgentSessionFactory {
       const result=await plugin.probe();
       return {...result,id:engine,name};
     }catch(error){
-      return {id:engine,name,available:false,status:'unavailable',reason:error instanceof Error?error.message:'Native launch denied'};
+      const cause=classifyOpenFailure(engine,error);
+      return {id:engine,name,available:false,status:'unavailable',
+        ...((cause instanceof Error&&'reasonCode' in cause&&cause.reasonCode==='source_group_lock_changed')
+          ?{reasonCode:'source_group_lock_changed' as const,reason:'Source group lock identity changed. Native writes are blocked until storage is verified.'}
+          :{reasonCode:'native_prepare_failed' as const,reason:'Native launch denied. Check runtime and storage readiness.'})};
     }
   }
   async prepareTakeover(id:string,operation:TakeoverState,history:AgentHistory){
@@ -419,10 +662,21 @@ export class NativeAgentFactory implements AgentSessionFactory {
     const task=await this.options.workspaces.lookup(sessionId);
     if(task){
       this.registry.require(task.engine??'pi');
-      await this.options.beforeNativeExecution?.(task.engine??'pi');
+      const engine=task.engine??'pi';
+      try{await this.options.beforeNativeExecution?.(engine);}
+      catch(error){
+        this.readinessCache.delete(engine);
+        const cause=classifyOpenFailure(engine,error);
+        if(cause instanceof NativeLaunchError)throw cause;
+        throw new NativeLaunchError(engine,'native_prepare_failed');
+      }
     }
     const segment=task?.takeoverSegments?.at(-1);
-    let session:AgentSession;try{session=await this.createNative(sessionId);}catch(error){this.readinessCache.delete(task?.engine??'pi');throw error;}
+    let session:AgentSession;try{session=await this.createNative(sessionId);}catch(error){
+      const engine=task?.engine??'pi';
+      this.readinessCache.delete(engine);
+      throw classifyOpenFailure(engine,error);
+    }
     const read=session.readRunEvidence?.bind(session);
     if(read){
       // The adapter may remain open when an out-of-band task binding changes.
@@ -434,7 +688,7 @@ export class NativeAgentFactory implements AgentSessionFactory {
         return valid?evidence:{supported:true,freshness:'unknown',state:'uncertain',runId,capabilities:evidence.capabilities,reason:'Live native binding changed; no run was adopted'};
       };
     }
-    if(!segment)return session;
+    if(!segment||this.pinned.has(sessionId))return session;
     try{return withPriorHistory(session,async()=>priorHistory(await this.options.workspaces.dataRoot(sessionId),segment));}
     catch(error){await session.stop();throw error;}
   }
@@ -448,6 +702,8 @@ export class NativeAgentFactory implements AgentSessionFactory {
     const task=await this.options.workspaces.lookup(sessionId);
     if(task?.preparationId)await this.options.workspaces.assertPreparationReady(task);
     if(task?.fork&&task.fork.status!=='completed')throw new Error(task.fork.error??'Fork preparation is not complete');
+    const pinned=this.pinned.get(sessionId);
+    if(pinned)return pinned();
     if(!task){
       if(this.options.legacyCodex&&(await this.legacyListings()).some(s=>s.id===sessionId)){
         this.registry.require('codex');
@@ -461,16 +717,41 @@ export class NativeAgentFactory implements AgentSessionFactory {
       return this.options.pi.create({sessionId,workspaceSessionId:sessionId});
     }
     const engine=task.engine??'pi',plugin=this.registry.require(engine);
-    if(engine!=='pi'){
+    const route=engine==='pi'||engine==='codex'?this.admissions.get(engine):undefined;
+    const launchKey=engine+':'+sessionId;
+    const selected=this.launched.get(launchKey)??(route&&!route.existing.has(sessionId)?route.release:undefined);
+    if(engine!=='pi'&&!selected){
       const readiness=await this.engineAvailability(engine);
-      if(!readiness.available)throw Error(readiness.reason??'Agent unavailable');
+      if(!readiness.available)throw unavailableAgent(readiness);
     }
     if(task.nativeBinding?.state==='starting'&&!task.nativeBinding.id)
       throw Error('Native start was uncertain; inspect it before recovery. No prompt was replayed.');
     // Pi resolves its workspace per RPC, including historical file-backed conversations.
     const cwd=engine==='pi'?task.cwd:await this.options.workspaces.file(sessionId,'');
     const env=engine==='pi'?{}:await this.options.workspaces.runtimeEnvironment(sessionId);
-    return plugin.open({sessionId,task,cwd,env});
+    const open=async()=>{
+      if(selected&&selected.engine!==engine)throw Error('Executor binding changed');
+      const selectedPi=selected?await this.verifyAdmission(selected):undefined;
+      if(selected)this.launched.set(launchKey,selected);
+      const session=await plugin.open({sessionId,task,cwd,env,selectedPi});
+      if(selected){
+        try{
+          const identity=session.executionIdentity?.();
+          const bound=await this.options.workspaces.lookup(sessionId);
+          if(!bound||(bound.engine??'pi')!==engine||!identity||identity.engine!==engine||identity.state!=='connected'||
+             !identity.nativeId||identity.nativeId!==(bound.nativeBinding?.id??(engine==='pi'?sessionId:undefined))||
+             !await session.matchesExecutor?.(selected))
+            throw Error('Executor launch unverified');
+          session.executorVersion=selected.version;
+          session.executorDigest=sha(JSON.stringify(selected));
+        }catch(error){await session.stop();throw error;}
+      }
+      return session;
+    };
+    if(!this.options.commandCustody||(engine!=='pi'&&engine!=='codex'))return open();
+    let group=this.writers.get(sessionId);
+    if(!group){group=this.options.commandCustody.taskWriters();this.writers.set(sessionId,group);}
+    return group.run(open);
   }
   async list() {const release=this.options.codexSummary||this.options.codexListings?await this.admit(false):undefined;try{return await this.listAdmitted();}finally{release?.();}}
   private async listAdmitted() {

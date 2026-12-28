@@ -20,7 +20,7 @@ it('offers only recent unarchived conversations, using real turn activity rather
  const summaries=[{id:old.id,name:'Old',updatedAt:date(96)},{id:recent.id,name:'Recent',updatedAt:date(1)},{id:renamedOld.id,name:'New name only',updatedAt:date(0)},{id:archived.id,name:'Archived',updatedAt:date(0)},{id:activeOld.id,name:'Long-lived project',updatedAt:date(240)}].map(s=>({...s,createdAt:date(240),messageCount:2,preview:'Synthetic',running:false}));
  summaries.unshift(...historical.map(c=>({id:c.id,name:'Historical',updatedAt:date(96),createdAt:date(240),messageCount:2,preview:'Synthetic',running:false})));
  const factory={create:pi.create.bind(pi),list:async()=>summaries,delete:pi.delete.bind(pi)};
- const host=new HostServer({port:0,token:'fixture',factory,workspaces});
+ const host=new HostServer({mishuEnabled:true,mishuLegacy:true,port:0,token:'fixture',factory,workspaces});
  try{
   await host.start();await fetch(`http://127.0.0.1:${host.address().port}/api/mishu`,{method:'POST',headers:{authorization:'Bearer fixture','content-type':'application/json'},body:JSON.stringify({action:'select',id:source.id,selected:true})});
   const runtime=await host.mishuRuntime(undefined,source.id);

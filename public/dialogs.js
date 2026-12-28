@@ -19,6 +19,8 @@ export function createDialogManager(background, fallback) {
   }
   document.addEventListener('keydown',event=>{
     const current=top();if(!current)return;
+    // A native account dialog may temporarily sit above a repository sheet.
+    if(event.target?.closest?.('dialog[open]'))return;
     if(current.nonModal&&!current.node.contains(event.target))return;
     if(event.isComposing || event.keyCode===229)return;
     if(event.key==='Escape'){event.preventDefault();event.stopImmediatePropagation();current.cancel();return;}
@@ -30,6 +32,6 @@ export function createDialogManager(background, fallback) {
       if(!current.node.contains(document.activeElement) || event.shiftKey && document.activeElement===first || !event.shiftKey && document.activeElement===last){event.preventDefault();(event.shiftKey?last:first).focus();}
     }
   },true);
-  document.addEventListener('focusin',event=>{const current=top();if(current && !current.nonModal && !current.node.contains(event.target))focusables(current.node)[0]?.focus();});
+  document.addEventListener('focusin',event=>{const current=top();if(current && !current.nonModal && !current.node.contains(event.target) && !event.target?.closest?.('dialog[open]'))focusables(current.node)[0]?.focus();});
   return {show,hide,active:()=>!!top()};
 }

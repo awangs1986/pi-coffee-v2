@@ -93,7 +93,10 @@ async function download(link,file,expected){
 async function waitForPageIndex(context,base){
   for(let n=0;n<50;n++){
     const response=await context.request.get(base+'/api/conversations/'+id+'/page');
-    if(response.ok()&&(await response.json()).sourceFreshness==='current')return;
+    if(response.ok()){
+      const snapshot=await response.json();
+      if(snapshot.sourceFreshness==='current'&&snapshot.lastSourceCheckAt&&snapshot.entries.at(-1)?.id===records.at(-1).id)return;
+    }
     await new Promise(r=>setTimeout(r,80));
   }
   throw Error('Synthetic index did not converge');
@@ -127,7 +130,7 @@ try {
   browser=await chromium.launch({headless:true,...(process.env.BROWSER_EXECUTABLE?{executablePath:process.env.BROWSER_EXECUTABLE}:{})});
   const context=await browser.newContext({acceptDownloads:true});
   assert.equal((await context.request.get(base+'/api/conversations/'+id+'/deliveries')).status(),401);
-  await login(context,base,'fixture');await waitForPageIndex(context,base);
+  await login(context,base,'fixture');
   const visitor=await browser.newContext();await login(visitor,base,'visitor');
   assert.equal((await visitor.request.get(base+'/api/conversations/'+id+'/deliveries?key=pi-message%3A1')).status(),404);
   await visitor.close();results.accountScope=true;
@@ -150,12 +153,29 @@ try {
     return route.continue();
   });
   const route=base+'/conversations/'+id;
+  await waitForPageIndex(context,base);
   await page.goto(route);
   const last=page.locator('[data-delivery-key="pi-message:52"]');
+  // A long answer can put earlier lazy images far outside the viewport.
+  // View them in order. Keep the exact dimensions and retry checks below.
+  for(const selector of [
+    '.msg.user img[data-workspace-path$="sent.png"]',
+    '[data-delivery-key="pi-message:49"] .answer-images img',
+    '[data-delivery-key="pi-message:52"] .answer-images img[data-workspace-path$="pixel.png"]'
+  ]){
+    const image=page.locator(selector).first();
+    await image.waitFor({state:'attached'});
+    await image.evaluate(node=>node.scrollIntoView({block:'center'}));
+    await page.waitForFunction(s=>document.querySelector(s)?.naturalWidth>0,selector);
+  }
   await page.waitForFunction(()=>{
     const delivered=document.querySelector('[data-delivery-key="pi-message:52"] .answer-images img[data-workspace-path$="pixel.png"]');
     const linked=document.querySelector('[data-delivery-key="pi-message:49"] .answer-images img');
     const uploaded=document.querySelector('.msg.user img[data-workspace-path$="sent.png"]');
+    // The long answer separates these native lazy images by several screens.
+    // Visit each pending preview in the same 12 s window as the decode check.
+    const pending=[delivered,linked,uploaded].find(image=>image?.hasAttribute('src')&&!image.complete);
+    pending?.closest('.workspace-image')?.scrollIntoView({block:'nearest'});
     return delivered?.naturalWidth===1 && linked?.naturalWidth===23 && uploaded?.naturalWidth===1;
   });
   assert.equal(await last.locator('details[open]').count(),0);
@@ -202,6 +222,7 @@ try {
   for(const mode of ['compact','detailed']){
     const pref=await context.request.post(base+'/api/workspace',{headers:{origin:base},data:{action:'conversation_display',mode}});assert.equal(pref.status(),200);
     for(const sync of [2,1]){
+      if(sync===2)await waitForPageIndex(context,base);
       protocol=null;lastMode=null;await page.goto(route+(sync===1?'?syncProtocol=1':''));
       await waitUntil(()=>protocol===sync && lastMode===mode,'Selected history protocol and display mode');
       const older=sync===2?page.locator('.history-page-trigger'):page.locator('details.history-older summary');

@@ -219,12 +219,19 @@ describe('read-only sync seam',()=>{
   const send=(frame:any)=>ws.send(JSON.stringify({v:1,conversationId:'c',bindingEpoch,...frame}));send({type:'prompt',requestId:'first',text:'first'});await vi.waitFor(()=>expect(session.prompt).toHaveBeenCalledTimes(1));send({type:'prompt',mode:'follow_up',requestId:'queued-stable',text:'queued'});await vi.waitFor(()=>expect(frames.some(f=>f.type==='ack'&&f.requestId==='queued-stable')).toBe(true));const item=frames.filter(f=>f.type==='queue_state').at(-1).items[0];expect(item.requestId).toBe('queued-stable');send({type:'queue_action',id:item.id,revision:item.revision,requestId:'edit',action:'edit',text:'edited'});await vi.waitFor(()=>expect(frames.some(f=>f.type==='ack'&&f.requestId==='edit')).toBe(true));session.emit({type:'run_completed'});await vi.waitFor(()=>expect(session.prompt).toHaveBeenCalledTimes(2));expect(session.prompt.mock.calls[1][0]).toBe('edited');
   const response=await fetch(`http://127.0.0.1:${host.address().port}/api/conversations/c/commands?requestId=queued-stable`,{headers:{authorization:'Bearer secret'}});expect((await response.json()).commands[0]).toMatchObject({requestId:'queued-stable',state:'running'});ws.close();await once(ws,'close');
  });
- it.each(['accepted','delivering'])('public Stop bypasses a suspended %s receipt and never delivers the late prompt',async(state)=>{
+ it.each(['accepted','delivering','targeted admission'])('public Stop bypasses a suspended %s receipt and never delivers the late prompt',async(state)=>{
   const {factory,session}=fake();const dir=await root();const seed=new ConversationIndex({root:dir,userScope:'',factory,auditIntervalMs:0});await seed.reconcile('c',[],{checkedAt:new Date().toISOString(),sourceFreshness:'current'});await seed.close();
-  const original=ConversationIndex.prototype.command;let release!:()=>void,blocked=false;const gate=new Promise<void>(resolve=>release=resolve);const spy=vi.spyOn(ConversationIndex.prototype,'command').mockImplementation(async function(id,requestId,next,mode){if(requestId==='suspended'&&next===state){blocked=true;await gate;}return original.call(this,id,requestId,next,mode);});
+  const original=ConversationIndex.prototype.command;let release!:()=>void,blocked=false;const gate=new Promise<void>(resolve=>release=resolve);const spy=vi.spyOn(ConversationIndex.prototype,'command').mockImplementation(async function(id,requestId,next,mode){if(requestId==='suspended'&&next===(state==='targeted admission'?'accepted':state)){blocked=true;await gate;}return original.call(this,id,requestId,next,mode);});
   try{
     const host=new HostServer({port:0,token:'secret',factory,conversationIndexRoot:dir});servers.push(host);await host.start();await primeV2(host,factory);const {ws,frames}=await socket(host);ws.send(JSON.stringify({v:1,type:'open',sessionId:'c',syncProtocol:2}));await vi.waitFor(()=>expect(frames.some(f=>f.type==='history')).toBe(true));const bindingEpoch=frames.find(f=>f.type==='opened').bindingEpoch;
-    const send=(frame:any)=>ws.send(JSON.stringify({v:1,conversationId:'c',bindingEpoch,...frame}));send({type:'prompt',requestId:'suspended',text:'must never deliver'});await vi.waitFor(()=>expect(blocked).toBe(true));send({type:'prompt',requestId:'queued-before-stop',text:'also must never deliver'});send({type:'abort',requestId:'urgent-stop'});await vi.waitFor(()=>expect(session.abort).toHaveBeenCalledTimes(1));expect(frames.some(f=>f.type==='ack'&&f.requestId==='urgent-stop')).toBe(true);expect(session.prompt).not.toHaveBeenCalled();
+    const send=(frame:any)=>ws.send(JSON.stringify({v:1,conversationId:'c',bindingEpoch,...frame}));send({type:'prompt',requestId:'suspended',text:'must never deliver'});await vi.waitFor(()=>expect(blocked).toBe(true));send({type:'prompt',requestId:'queued-before-stop',text:'also must never deliver'});if(state==='targeted admission'){
+     send({type:'abort',requestId:'wrong-stop',promptRequestId:'queued-before-stop'});
+     await vi.waitFor(()=>expect(frames.find(f=>f.requestId==='wrong-stop')).toMatchObject({type:'error'}));
+     expect(session.abort).not.toHaveBeenCalled();
+     expect(frames.some(f=>f.type==='ack'&&f.requestId==='suspended')).toBe(false);
+     send({type:'abort',requestId:'urgent-stop',promptRequestId:'suspended',preserveQueue:true});
+    }else send({type:'abort',requestId:'urgent-stop'});
+    await vi.waitFor(()=>expect(session.abort).toHaveBeenCalledTimes(1));expect(frames.some(f=>f.type==='ack'&&f.requestId==='urgent-stop')).toBe(true);expect(session.prompt).not.toHaveBeenCalled();
     release();await vi.waitFor(()=>expect(frames.some(f=>f.type==='error'&&f.requestId==='suspended')).toBe(true));await vi.waitFor(()=>expect(frames.some(f=>f.type==='error'&&f.requestId==='queued-before-stop')).toBe(true));expect(session.prompt).not.toHaveBeenCalled();ws.close();await once(ws,'close');
   }finally{release();spy.mockRestore();}
  });
@@ -297,3 +304,58 @@ it('Web recovers one broken Host socket while reading a page without repeating a
   expect(calls).toEqual(['GET '+path,'GET '+path,'GET '+path]);
  }finally{await web.close();upstream.closeAllConnections();await new Promise<void>(resolve=>upstream.close(()=>resolve()));}
 });
+
+it('keeps an uncertain first Pi prompt scoped and rejects changed input under its ID', async () => {
+  const home = await root();
+  const scopes = new Map<string, {factory: any; workspaces: Workspaces}>();
+  const received: string[] = [];
+  for (const user of ['alice', 'bob']) {
+    const workspaces = new Workspaces(join(home, user, 'projects'));
+    await workspaces.createChatConversation('shared-task', 'pi');
+    const {factory, session} = fake();
+    session.prompt = async (text: string) => {
+      received.push(user + ':' + text);
+      throw Error('Native reply channel closed');
+    };
+    scopes.set(user, {factory, workspaces});
+  }
+  const launch = async () => {
+    const host = new HostServer({port: 0, token: 'secret', requireUser: true, factory: fake().factory,
+      scopeForUser: user => scopes.get(user)!});
+    servers.push(host);
+    await host.start();
+    return host;
+  };
+  let host = await launch();
+  const submit = async (user: string, text: string) => {
+    const {ws, frames} = await socket(host, user);
+    try {
+      ws.send(JSON.stringify({v: 1, type: 'open', sessionId: 'shared-task'}));
+      await expect.poll(() => frames.some(frame => frame.type === 'history')).toBe(true);
+      ws.send(JSON.stringify({v: 1, type: 'prompt', requestId: 'first', text}));
+      await expect.poll(() => frames.some(f => f.type === 'error' && f.requestId === 'first')).toBe(true);
+      return frames.filter(f => f.requestId === 'first');
+    } finally {
+      ws.close();
+      await once(ws, 'close');
+    }
+  };
+  const read = async (user: string) => {
+    const url = 'http://127.0.0.1:' + host.address().port + '/api/conversations/shared-task/commands?requestId=first';
+    const response = await fetch(url, {headers: {authorization: 'Bearer secret', 'x-pi-coffee-user': user}});
+    expect(response.status).toBe(200);
+    return (await response.json()).commands;
+  };
+  expect((await submit('alice', 'original'))[0]).toMatchObject({type: 'ack'});
+  const receipt = await read('alice');
+  expect(receipt).toMatchObject([{requestId: 'first', state: 'uncertain'}]);
+  expect(JSON.stringify(receipt)).not.toMatch(/original|digest|nativeRunId/i);
+  expect(await read('bob')).toEqual([]);
+  await host.close();
+  host = await launch();
+  expect((await submit('alice', 'different'))[0]).toMatchObject({type: 'error', message: expect.stringContaining('different input')});
+  expect((await submit('alice', 'original'))[0]).toMatchObject({type: 'error', message: expect.stringContaining('already accepted')});
+  expect(await read('alice')).toEqual(receipt);
+  expect((await submit('bob', 'other'))[0]).toMatchObject({type: 'ack'});
+  expect(received).toEqual(['alice:original', 'bob:other']);
+}, 20000);

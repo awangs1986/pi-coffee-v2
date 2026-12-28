@@ -32,8 +32,18 @@ async function fixture(seed=false,existing=false,wrongRoots=false,enrollmentMode
  await writeFile(preload,"import {access} from 'node:fs/promises';import {setTimeout} from 'node:timers/promises';const deadline=Date.now()+10000;while(!(await access("+JSON.stringify(gate)+").then(()=>true,()=>false))){if(Date.now()>deadline)throw Error('gate timeout');await setTimeout(10);}");
  const seedExtension=join(control,'seed.mjs');if(seed)await writeFile(seedExtension,"export default pi=>pi.registerCommand('fixture-seed',{handler:async(text,ctx)=>{ctx.sessionManager.appendMessage({role:'user',content:text,timestamp:Date.now()});const leaf=ctx.sessionManager.appendCustomEntry('fixture-seed',{});ctx.sessionManager.appendCustomEntry('fixture-end',{});await ctx.navigateTree(leaf,{summarize:false});}});",{mode:0o400});
  let child:ReturnType<typeof spawn>,output='',base='';
- const launch=async()=>{output='';await rm(gate,{force:true});child=spawn(process.execPath,['--import',preload,resolve('dist/src/main.js'),'host'],{env:{PATH:process.env.PATH,HOME:root,PI_OFFLINE:'1',PI_COFFEE_WORKDIR:native?join(data,'alice'):join(data,'work'),...(native?{PI_COFFEE_CODEX_COMMAND:join(process.env.PI_COFFEE_TEST_CODEX_ROOT!,'node_modules','.bin','codex'),PI_COFFEE_CODEX_HOME:native.home,CODEX_SQLITE_HOME:native.sql}:{}),PI_COFFEE_SESSION_DIR:join(data,'sessions'),PI_COFFEE_AGENT_DIR:join(data,'pi'),PI_COFFEE_BACKUP_ROOT:join(root,'backup'),PI_COFFEE_ORDINARY_SOURCE_PROFILE:profile,PI_COFFEE_BACKUP_BROKER_CLIENT:client,PI_COFFEE_TMP_ROOT:join(root,'tmp'),PI_COFFEE_HOST_BIND:'127.0.0.1',PI_COFFEE_HOST_PORT:'0',PI_COFFEE_HOST_TOKEN:'fixture',PI_COFFEE_TRANSFER_BIND:'127.0.0.1',PI_COFFEE_TRANSFER_PORT:'0',PI_COFFEE_EXTENSIONS:[resolve('node_modules/pi-coffee-harness'),...seed?[seedExtension]:[]].join(':'),PI_COFFEE_IDLE_TIMEOUT_MS:'100',...extraEnv},stdio:['ignore','pipe','pipe']});child.stdout!.on('data',chunk=>output+=chunk);child.stderr!.on('data',chunk=>output+=chunk);
+ const launch=async(coldHandoff=false,confirmation?:string):Promise<void>=>{output='';await rm(gate,{force:true});child=spawn(process.execPath,['--import',preload,resolve('dist/src/main.js'),'host',...(confirmation?['--confirm-stopped-host-group-scheduler-and-writers',confirmation]:[])],{env:{PATH:process.env.PATH,HOME:root,PI_OFFLINE:'1',PI_COFFEE_WORKDIR:native?join(data,'alice'):join(data,'work'),...(native?{PI_COFFEE_CODEX_COMMAND:join(process.env.PI_COFFEE_TEST_CODEX_ROOT!,'node_modules','.bin','codex'),PI_COFFEE_CODEX_HOME:native.home,CODEX_SQLITE_HOME:native.sql}:{}),PI_COFFEE_SESSION_DIR:join(data,'sessions'),PI_COFFEE_AGENT_DIR:join(data,'pi'),PI_COFFEE_BACKUP_ROOT:join(root,'backup'),PI_COFFEE_ORDINARY_SOURCE_PROFILE:profile,PI_COFFEE_BACKUP_BROKER_CLIENT:client,PI_COFFEE_TMP_ROOT:join(root,'tmp'),PI_COFFEE_HOST_BIND:'127.0.0.1',PI_COFFEE_HOST_PORT:'0',PI_COFFEE_HOST_TOKEN:'fixture',PI_COFFEE_TRANSFER_BIND:'127.0.0.1',PI_COFFEE_TRANSFER_PORT:'0',PI_COFFEE_EXTENSIONS:[resolve('node_modules/pi-coffee-harness'),...seed?[seedExtension]:[]].join(':'),PI_COFFEE_IDLE_TIMEOUT_MS:'100',...extraEnv},stdio:['ignore','pipe','pipe']});child.stdout!.on('data',chunk=>output+=chunk);child.stderr!.on('data',chunk=>output+=chunk);
  policy.hostClients=[await identity(child.pid!),await identity(process.pid)];await writeFile(keyPolicy,JSON.stringify(policy));await writeFile(gate,'enrolled');
+ // The fixture owns these pre-seeded stores and the previously killed Host.
+ // Require the same maintenance boundary as a real cold migration.
+ if(coldHandoff){
+  try{
+   await expect.poll(()=>child.exitCode,{timeout:15000}).toBe(1);
+   const challenge=output.match(/Host handoff required: ([0-9a-f]{64})/)?.[1];
+   expect(challenge,output).toBeDefined();
+   return launch(false,challenge);
+  }catch(error){await stop();throw error;}
+ }
  // A cold source must finish the bounded native audit (up to 30s)
  // before Host.listen(). This is startup readiness, not a capture deadline.
  const startupMs=enrollmentMode==='existing' ? 35000 : 15000;
@@ -42,9 +52,9 @@ async function fixture(seed=false,existing=false,wrongRoots=false,enrollmentMode
  };
  const stopProcess=async(process:ReturnType<typeof spawn>)=>{if(process.exitCode===null&&process.signalCode===null){const done=once(process,'exit');let forced=false;const timer=setTimeout(()=>{forced=true;process.kill('SIGKILL');},15000);process.kill('SIGTERM');try{await done;if(forced)throw Error('Synthetic Host did not shut down within its test budget');}finally{clearTimeout(timer);}}};
  const stop=async()=>{if(child)await stopProcess(child);await stopProcess(key);await rm(root,{recursive:true,force:true});if(native)await rm(native.root,{recursive:true,force:true});};
- await launch();
+ await launch(Boolean(native||coldPi));
  const restart=async(beforeStart?:()=>Promise<void>)=>{await stopProcess(child);await beforeStart?.();await launch();};
- const crashRestart=async()=>{const done=once(child,'exit');child.kill('SIGKILL');await done;await launch();};
+ const crashRestart=async()=>{const done=once(child,'exit');child.kill('SIGKILL');await done;await launch(true);};
  const post=async(path:string,body:unknown)=>{const response=await fetch(base+path,{method:'POST',signal:AbortSignal.timeout(30000),headers:{authorization:'Bearer fixture','x-pi-coffee-actor':'fixtureadmin','content-type':'application/json'},body:JSON.stringify(body)});return {status:response.status,body:await response.json()};};
  return {root,data,control,sourceSocket,post,get base(){return base;},stop,restart,crashRestart,native,client:new BackupRepositoryClient({socket:keySocket,serviceUid:process.getuid!(),actor:'fixtureadmin',dataScope:LEGACY_BACKUP_SCOPE,authorityRevision:1}),output:()=>output};
 }

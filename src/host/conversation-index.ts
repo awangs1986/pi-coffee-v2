@@ -1,6 +1,7 @@
 import { Worker } from 'node:worker_threads';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import type { WriterAdmissionFence } from './backup.js';
 import type { AgentSessionFactory } from './agent-adapter.js';
 import type { JsonValue, ServerFrame } from '../shared/protocol.js';
 
@@ -10,7 +11,7 @@ export interface ConversationMeta {
   lastSourceCheckAt: string|null; runState: 'unknown'|'running'|'settled'|'interrupted';
 }
 export class ConversationIndexError extends Error {
-  constructor(readonly code: string, readonly meta?: ConversationMeta) { super(code==='request_already_accepted'?'This request was already accepted and was not sent again. Inspect its command receipt before retrying.':code==='command_ledger_full'?'Command receipt storage is full. Create a new conversation; existing request IDs remain protected.':code); }
+  constructor(readonly code: string, readonly meta?: ConversationMeta) { super(code==='request_input_conflict'?'This request ID was already accepted for different input. Inspect its original receipt.':code==='request_already_accepted'?'This request was already accepted and was not sent again. Inspect its command receipt before retrying.':code==='command_ledger_full'?'Command receipt storage is full. Create a new conversation; existing request IDs remain protected.':code); }
 }
 /** A shared, bounded pool. Timeouts do not release a slot still executing work. */
 class IndexPool {
@@ -44,8 +45,8 @@ function boundedWeight(value:unknown):number {
   while(pending.length&&bytes<=256*1024){const item=pending.pop();if(++visited>2048)return 256*1024+1;if(typeof item==='string')bytes+=item.length*3+16;else if(item&&typeof item==='object'){const keys=Object.keys(item);if(keys.length>2048)return 256*1024+1;bytes+=keys.length*16;for(const key of keys)pending.push((item as any)[key]);}else bytes+=16;}
   return bytes;
 }
-interface Actor {tail:Promise<any>;bytes:number;audit?:Promise<void>;lastAccess:number;lastAudit:number;deleted:boolean;auditsSuspended?:boolean;}
-export interface ConversationIndexOptions { root:string; factory:AgentSessionFactory; userScope:string; onChange?:(meta:ConversationMeta)=>void; auditIntervalMs?:number; retainBytes?:number; }
+interface Actor {tail:Promise<any>;commandRevision?:number;bytes:number;audit?:Promise<void>;lastAccess:number;lastAudit:number;deleted:boolean;auditsSuspended?:boolean;}
+export interface ConversationIndexOptions { root:string; commandRoot?:string; commandFence?:WriterAdmissionFence; factory:AgentSessionFactory; userScope:string; onChange?:(meta:ConversationMeta)=>void; auditIntervalMs?:number; retainBytes?:number; }
 /** Per-conversation single writer; no native Session ownership and no prompt delivery. */
 export class ConversationIndex {
   private actors=new Map<string,Actor>();
@@ -64,7 +65,7 @@ export class ConversationIndex {
       for(const [id,actor] of [...this.actors].sort((a,b)=>a[1].lastAudit-b[1].lastAudit)){if(Date.now()-actor.lastAccess>10*60_000&&!actor.bytes&&!actor.audit){this.actors.delete(id);continue;}if(!actor.deleted&&!actor.audit)this.scheduleAudit(id);}
     },interval);this.timer.unref();}
   }
-  private path(id:string){return join(this.options.root,createHash('sha256').update(this.options.userScope+'\0'+id).digest('hex')+'.sqlite');}
+  private path(id:string,root=this.options.root){return join(root,createHash('sha256').update(this.options.userScope+'\0'+id).digest('hex')+'.sqlite');}
   private actor(id:string,touch=true):Actor {
     if(this.closing||this.closed)throw new ConversationIndexError('index_closed');
     let actor=this.actors.get(id);
@@ -76,11 +77,18 @@ export class ConversationIndex {
     void work.then(()=>this.pending.delete(work),()=>this.pending.delete(work));
     return work;
   }
-  private request(id:string,action:string,args:any={}) {if(this.closed)return Promise.reject(new ConversationIndexError('index_closed'));return this.track(pool.request(this.path(id),action,{...args,id,ownerGeneration:this.ownerGeneration,retainBytes:this.options.retainBytes??4*1024*1024}));}
+  private request(id:string,action:string,args:any={}) {if(this.closed)return Promise.reject(new ConversationIndexError('index_closed'));return this.track(pool.request(this.path(id),action,{...args,id,commandPath:this.options.commandRoot ? this.path(id,this.options.commandRoot) : undefined,ownerGeneration:this.ownerGeneration,retainBytes:this.options.retainBytes??4*1024*1024}));}
   private async write(id:string,action:string,args:any,weight=0,touch=true):Promise<ConversationMeta> {
     const actor=this.actor(id,touch);if(actor.bytes+weight>256*1024)return Promise.reject(new ConversationIndexError('index_overloaded'));
     actor.bytes+=weight;
-    const work=actor.tail.then(()=>{if(actor.deleted)throw new ConversationIndexError('conversation_deleted');if(action==='reconcile'&&actor.auditsSuspended)throw new ConversationIndexError('audit_suspended');return this.request(id,action,args);});
+    if(action==='command'||action==='recover')actor.commandRevision=(actor.commandRevision??0)+1;
+    const work = actor.tail.then(() => {
+      if (actor.deleted) throw new ConversationIndexError('conversation_deleted');
+      if (action === 'reconcile' && actor.auditsSuspended) throw new ConversationIndexError('audit_suspended');
+      const write = () => this.request(id, action, args);
+      return action === 'command' && this.options.commandFence
+        ? this.options.commandFence.runWriter('platform', write) : write();
+    });
     actor.tail=work.catch(()=>undefined).finally(()=>{actor.bytes-=weight;});
     return this.track(work.then(meta=>{this.options.onChange?.(meta);return meta;}));
   }
@@ -104,9 +112,15 @@ export class ConversationIndex {
     return page;
   }
   changes(id:string,args:any) {this.actor(id);return this.request(id,'changes',args);}
-  command(id:string,requestId:string,state:string,mode?:string){return this.write(id,'command',{requestId,state,mode});}
+  command(id:string,requestId:string,state:string,mode?:string,inputDigest?:string){return this.write(id,'command',{requestId,state,mode,inputDigest});}
   nativePromptAccepted(id:string,requestId:string,nativeRunId:string) {
     return this.write(id,'command',{requestId,state:'native_accepted',nativeRunId});
+  }
+  async commandsReady(id:string,generation=''):Promise<boolean>{
+    const actor=this.actor(id),revision=actor.commandRevision;
+    await actor.tail;
+    const ready=await this.request(id,'commandsReady',{generation});
+    return ready===true&&revision===actor.commandRevision;
   }
   commands(id:string,args:any={}){this.actor(id);return this.request(id,'commands',args);}
   content(id:string,args:any) {this.actor(id);return this.request(id,'content',args);}

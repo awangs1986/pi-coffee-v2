@@ -1,3 +1,4 @@
+import './fixtures/mishu-windows.js';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';

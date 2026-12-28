@@ -32,15 +32,15 @@ Host 实现 LocalSend v2 文件传输。首次部署可先关闭。需要上传�
 
 ### 测试机与 Windows 桌面
 
-在「远程计算机 · 测试服务器」中配置自己获授权的目标。命令和文件操作可以先独立验证。SSH 能登录并不保证 GUI 会话已解锁。手动指定测试机时核对机器身份，避免把请求发向上一台设备。
+在「配置测试服务器」中仅填写专用测试机。保存后，Work 可以在这台机器上执行测试、操作桌面和清理测试数据。升级后旧的桌面确认开关不再生效。若要停止使用，请清除测试机配置。个人协助 `/sshme` 与专用测试机独立。命令和文件操作可以先独立验证。SSH 能登录并不保证 GUI 会话已解锁。手动指定测试机时核对机器身份，避免把请求发向上一台设备。
 
-需要图形访问时，另行取得由设备端项目授权分发的匹配包。在 Host 私有目录放置原始 `coffee-093.zip`，保持压缩包原样。该文件应匹配下方的 SHA-256。
+需要图形访问时，另行取得由设备端项目授权分发的匹配包。在 Host 私有目录放置原始 `coffee-094.zip`，保持压缩包原样。该文件应匹配下方的 SHA-256。
 
 ```text
-de5337f11c24efd5e4e081e752d2f6029fcd51d051f38e0dbb921c12bfcbb1fa
+9d999d8c72c02d8a35262553ac15664e9fcb36b4bdfee5dabe914c41a86e1d16
 ```
 
-设置 `COFFEE_DESKTOP_ASSETS` 为该目录的绝对路径，设置 `PI_COFFEE_DESKTOP_SSH=on`，在维护窗口重启 Host 并核实设备和任务授权。检查左上角「Host 插件」是否显示 R14.1、Host 插件 0.13.1 和 Windows 助手包 0.9.3。未注册时检查安装包摘要、权限和 [Provider 清单](../src/host/desktop-artifacts.ts)。不要绕过校验。独立设备包没有随本快照公开。
+设置 `COFFEE_DESKTOP_ASSETS` 为该目录的绝对路径，设置 `PI_COFFEE_DESKTOP_SSH=on`，在维护窗口重启 Host 并核实设备和任务授权。检查左上角「Host 插件」是否显示 R14.2、Host 插件 0.13.2 和 Windows 助手包 0.9.4。未注册时检查安装包摘要、权限和 [Provider 清单](../src/host/desktop-artifacts.ts)。不要绕过校验。独立设备包没有随本快照公开。
 
 操作断线后先观察，核对事件号、原始回执及文件状态。首次请求的结果仍未知时，避免重复点击、发送、保存或覆盖。报告查询不会启动真实桌面。
 
@@ -76,3 +76,7 @@ journalctl --user -u pi-coffee@web.service -u pi-coffee@host.service -n 60 --no-
 3. 停止接收新请求，确认网关退出，再停止需要升级的后台服务。遇到超时先核对 PID、进程组和监听端口，未知状态不得继续。将 `current` 链接切到已核验目录。
 4. 先启动 Host，再启动 Web。检查新版本、登录、现有任务列表、原生引擎与受影响的功能。失败时按相反顺序停服，切回旧目录和匹配的外部资源。不要直接用旧快照覆盖新增数据。
 5. 浏览器版本、Web 网关和 Host 版本可能不同。按实际运行角色逐一核对。只换网页不能启用需要新 Host 的功能。
+
+## 可选的受管部署
+
+仅安装源码不会启用独立运维服务或在线切换。迁移前请阅读[运行手册](deployment/coffee-supervisor.md)、[首次接管与退出](deployment/supervisor-handover.md)及[组合发布](deployment/rolling-service.md)。[发布验收](deployment/release-ready.md)面向拥有独立测试环境与私有 Gitea 的维护者。公开快照不含站点收据或生产配置。

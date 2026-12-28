@@ -32,7 +32,7 @@ export class ConversationDisplay {
     }
   }
   protocol(frame) {if(frame.sessionId===this.id)this.indexed=frame.syncProtocol===2;}
-  history(frame) {
+  history(frame,{retainNative=false}={}) {
     if(frame.sessionId!==this.id)return false;
     const id=this.id,generation=this.generation;
     this.indexed=frame.syncProtocol===2;
@@ -45,7 +45,8 @@ export class ConversationDisplay {
     }else{
       this.mode='native';this.hasIndex=false;
       // Cancel queued indexed renders before the compatibility renderer takes over.
-      this.view.select(id);this.status.update({conversationId:id,state:'idle'});this.renderNative(frame);
+      this.status.update({conversationId:id,state:'idle'});
+      if(!retainNative){this.view.select(id);this.renderNative(frame);}
     }
     return true;
   }

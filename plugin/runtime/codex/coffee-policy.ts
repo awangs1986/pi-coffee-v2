@@ -1,5 +1,6 @@
 import type {CodexAppServer,Obj} from './rpc.js';
 import {codexTools,operationNames} from '../../../src/host/tool-registry/client.js';
+import {nativeGui} from '../../../src/shared/desktop-policy.js';
 
 const object=(v:unknown):v is Obj=>!!v&&typeof v==='object'&&!Array.isArray(v);
 // An MCP process may start after thread/start or thread/resume returns.
@@ -13,6 +14,7 @@ export async function coffeeInventory(server:Pick<CodexAppServer,'request'|'aliv
     const rows=status.data.filter(row=>object(row)&&row.name==='coffee_tools') as Obj[];
     const tools=rows[0]?.tools;
     if(rows.length===1&&!rows[0].toolsError&&object(tools)&&!Object.hasOwn(tools,'call')&&
+       !Object.entries(tools).some(([name,tool])=>nativeGui(name)||object(tool)&&nativeGui(tool.name))&&
        codexTools.every(({name})=>Object.hasOwn(tools,name)&&object(tools[name])))return true;
    }
   }catch{/* Allow a transient metadata failure while this server is starting. */}

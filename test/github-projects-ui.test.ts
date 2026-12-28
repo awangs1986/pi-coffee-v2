@@ -10,8 +10,9 @@ const REPOS=[
   {id:'102',fullName:'acme/tools',private:false,archived:false,defaultBranch:'trunk',cloneUrl:'https://github.com/acme/tools.git',webUrl:'https://github.com/acme/tools',canPush:true,description:'Build helpers'},
   {id:'103',fullName:'acme/readonly',private:true,archived:false,defaultBranch:'main',cloneUrl:'https://github.com/acme/readonly.git',webUrl:'https://github.com/acme/readonly',canPush:false},
 ];
-type Options={accounts?:boolean;github?:boolean;task?:Record<string,unknown>|null;reposError?:string;registrationGate?:Promise<void>;branchGate?:Promise<void>};
-async function setup({accounts=false,github=true,task=null,reposError,registrationGate,branchGate}:Options={}){
+const personal={id:'personal',login:'personal-user'},work={id:'work',login:'work-user'};
+type Options={accounts?:boolean;linked?:typeof personal[];listRepos?:(id:string)=>Promise<typeof REPOS>;github?:boolean;task?:Record<string,unknown>|null;reposError?:string;registrationGate?:Promise<void>;branchGate?:Promise<void>};
+async function setup({accounts=false,linked=[personal,work],listRepos,github=true,task=null,reposError,registrationGate,branchGate}:Options={}){
   document.documentElement.innerHTML=readFileSync('public/index.html','utf8');
   Object.defineProperty(window,'matchMedia',{value:()=>({matches:false,addEventListener(){}}),configurable:true});Element.prototype.scrollTo=vi.fn();
   const projects:any[]=[{id:'p',name:'demo',branch:'main',webUrl:'https://gitea.example/owner/demo'}];
@@ -23,7 +24,7 @@ async function setup({accounts=false,github=true,task=null,reposError,registrati
   vi.stubGlobal('WebSocket',Socket);vi.stubGlobal('open',vi.fn());
   const json=(value:unknown,ok=true)=>({ok,status:ok ? 200 : 409,json:async()=>value});
   vi.stubGlobal('fetch',vi.fn(async(url:any,init:any)=>{
-    if(url==='/api/github-accounts')return json({accounts:[{id:'personal',login:'personal-user'},{id:'work',login:'work-user'}],oauthConfigured:true});
+    if(url==='/api/github-accounts')return json({accounts:linked.slice(),oauthConfigured:true});
     if(url==='/api/engines')return json({engines:[{id:'pi',name:'Pi',available:true},{id:'codex',name:'Codex',available:true}]});
     if(url==='/api/me')return json(null);
     if(url==='/auth/me')return json({auth:false});
@@ -33,6 +34,7 @@ async function setup({accounts=false,github=true,task=null,reposError,registrati
     if(body.action==='project'){await registrationGate;const project={id:'new-gitea',name:body.name,branch:'main'};projects.push(project);return json(project);}
     if(body.action==='gitea_repos')return json([{id:'88',fullName:'fixtureadmin/ArenaModels',defaultBranch:'trunk',canPush:true}]);
     if(body.action==='gitea_project'){const project={id:'gitea-88',repoId:'88',name:body.repository,branch:'trunk',forge:'gitea'};projects.push(project);return json(project);}
+    if(body.action==='github_repos'&&listRepos)return json(await listRepos(body.accountId));
     if(body.action==='github_repos')return reposError ? json({error:reposError},false) : json(REPOS.map(repo=>({...repo,...(projects.some(p=>p.repoId===repo.id) ? {projectId:'github-'+repo.id} : {})})));
     if(body.action==='github_project'){
       await registrationGate;
@@ -145,7 +147,7 @@ it('names GitHub in the strip and PR flow of a GitHub task',async()=>{
   expect(q('#task-project').textContent).toBe('acme/app');expect(q('#task-project').title).toBe('在 GitHub 打开 acme/app');
   expect(q('#pull-request').title).toBe('提交并推送当前改动，然后创建 GitHub PR');
   q<HTMLButtonElement>('#pull-request').click();await vi.advanceTimersByTimeAsync(20);
-  expect(q('#modal-text').textContent).toBe('为当前任务分支创建 GitHub PR；合并在 GitHub 中完成。');
+  expect(q('#modal-text').textContent).toBe('acme/app · coffee/vm/task-1 → main\n为当前任务分支创建 GitHub PR；合并在 GitHub 中完成。');
   expect(hidden('#project-create')).toBe(true);expect(hidden('.project-create-wrap')).toBe(true);
 });
 
@@ -199,7 +201,67 @@ it('keeps the GitHub source visible with a configuration explanation when unavai
   expect(app.requests.some(r=>r.action==='github_repos')).toBe(false);
 });
 
-it('requires an explicit connected account before listing or registering GitHub repositories',async()=>{
+it('shows the only connected account, lists immediately and binds that exact account on registration',async()=>{
+ const app=await setup({accounts:true,linked:[work]});
+ q<HTMLButtonElement>('[data-task-source="github"]').click();await vi.advanceTimersByTimeAsync(20);
+ expect(q('#github-account-row').hidden).toBe(false);
+ expect(q<HTMLSelectElement>('#github-account-select').value).toBe('work');
+ expect(app.requests.filter(r=>r.action==='github_repos')).toEqual([{action:'github_repos',accountId:'work'}]);
+ expect(app.requests.some(r=>r.action==='github_project')).toBe(false);
+ rows().find(row=>row.dataset.repo==='acme/tools')!.click();await vi.advanceTimersByTimeAsync(30);
+ expect(app.requests.find(r=>r.action==='github_project')).toMatchObject({accountId:'work',repository:'acme/tools'});
+ expect(q<HTMLSelectElement>('#project-select').value).toBe('github-102');
+});
+
+it('keeps the account picker usable after adding a Gitea repo even with no GitHub rows yet',async()=>{
+ const app=await setup({accounts:true});await chooseWork();await selectProject('__add_gitea__');
+ rows()[0].click();await vi.advanceTimersByTimeAsync(30);await selectProject('__add_github__');
+ const account=q<HTMLSelectElement>('#github-account-select');
+ expect(account.disabled).toBe(false);
+ expect(q('#github-list').textContent).not.toContain('仓库列表不可用');
+ expect(rows()).toHaveLength(0);
+ const search=q<HTMLInputElement>('#github-search');search.value='tools';search.dispatchEvent(new Event('input'));
+ account.value='work';account.dispatchEvent(new Event('change'));await vi.advanceTimersByTimeAsync(30);
+ expect(search.value).toBe('tools');
+ expect(rows().map(row=>row.dataset.repo)).toEqual(['acme/tools']);
+ expect(app.requests.filter(r=>r.action==='github_repos')).toEqual([{action:'github_repos',accountId:'work'}]);
+});
+
+it('returns from account management to the original picker after connecting, without creating a task',async()=>{
+ const linked:typeof personal[]=[];
+ const app=await setup({accounts:true,linked});await chooseWork();await selectProject('__add_github__');
+ const dialog=q<HTMLDialogElement>('#github-accounts-dialog');
+ dialog.showModal=()=>{dialog.open=true;};
+ dialog.close=()=>{dialog.open=false;dialog.dispatchEvent(new Event('close'));};
+ expect(q('#github-list').textContent).toContain('连接 GitHub');
+ expect(app.requests.some(r=>r.action==='github_repos')).toBe(false);
+ q<HTMLInputElement>('#github-search').value='tools';
+ q<HTMLButtonElement>('#github-account-manage').click();await vi.advanceTimersByTimeAsync(20);
+ expect(dialog.open).toBe(true);linked.push(work);
+ q<HTMLButtonElement>('#github-accounts-close').click();await vi.advanceTimersByTimeAsync(30);
+ expect(hidden('#github-modal')).toBe(false);
+ expect(rows().map(row=>row.dataset.repo)).toEqual(['acme/tools']);
+ expect(app.requests.filter(r=>r.action==='github_repos')).toEqual([{action:'github_repos',accountId:'work'}]);
+ expect(app.requests.some(r=>['github_project','conversation'].includes(r.action))).toBe(false);
+});
+
+it('discards stale lists and never retargets a revoked selection to the sole remaining account',async()=>{
+ let complete!:(rows:typeof REPOS)=>void;
+ const pending=new Promise<typeof REPOS>(resolve=>{complete=resolve;});
+ const linked=[personal,work];
+ const app=await setup({accounts:true,linked,listRepos:async id=>id==='personal'?pending:[REPOS[1]]});
+ await chooseWork();await selectProject('__add_github__');
+ const account=q<HTMLSelectElement>('#github-account-select');
+ const pick=async(id:string)=>{account.value=id;account.dispatchEvent(new Event('change'));await vi.advanceTimersByTimeAsync(20);};
+ await pick('personal');await pick('work');complete([REPOS[0]]);await vi.advanceTimersByTimeAsync(20);
+ expect(rows().map(row=>row.dataset.repo)).toEqual(['acme/tools']);
+ const stale=rows()[0];linked.shift();await pick('personal');stale.click();await vi.advanceTimersByTimeAsync(20);
+ expect(account.value).toBe('');expect(account.disabled).toBe(false);expect(rows()).toHaveLength(0);
+ expect(app.requests.filter(r=>r.action==='github_repos')).toHaveLength(2);
+ expect(app.requests.some(r=>r.action==='github_project')).toBe(false);
+});
+
+it('requires an explicit account choice among multiple connected accounts before listing or registering',async()=>{
  const app=await setup({accounts:true});await chooseWork();await selectProject('__add_github__');
  expect(app.requests.filter(r=>r.action==='github_repos')).toHaveLength(0);
  const account=q<HTMLSelectElement>('#github-account-select');expect([...account.options].map(o=>o.textContent)).toEqual(['请选择 GitHub 账号','personal-user','work-user']);

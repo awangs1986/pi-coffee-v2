@@ -36,7 +36,10 @@ export function cliProbe(context:AgentContext,id:AgentEngine,config:NativeComman
       if(killed||code==='ETIMEDOUT')return unavailable('native_probe_timeout','Native CLI version check timed out');
       return unavailable('native_probe_failed','Native CLI version check failed');
     }
-    if(!supported.test(version))return {version,available:false,status:'unsupported',reasonCode:'native_version_unsupported',reason:'Unsupported native CLI version; use the verified release'};
+    if(!supported.test(version))return {
+      ...(/^(?:codex-cli )?\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(version)?{version}:{}),
+      available:false,status:'unsupported',reasonCode:'native_version_unsupported',reason:'Unsupported native CLI version; use the verified release'
+    };
     try{
       const ready=await authenticate(config);
       return {version,available:ready,status:ready?'ready':'login_required',modelCatalog,

@@ -107,8 +107,6 @@
 .topbar-state {color:var(--coffee)}
 .topbar-state:has(.task-cat) {height:24px;background:var(--coffee-soft);padding:0 8px 0 6px;border-radius:99px;font-size:12px}
 .topbar-state .task-cat {width:17px}
-#title.running-subagents {color:var(--busy);font-size:18px;font-weight:700;font-variant-numeric:tabular-nums;animation:subagent-active 1.8s ease-in-out infinite}
-@keyframes subagent-active {50%{color:var(--coffee);opacity:.7}}
 .more-actions,#header-options {display:contents}
 #header-more,#project-value,#branch-value {display:none}
 #header-options .sync-state {max-width:17cqw}
@@ -303,9 +301,9 @@ kbd {border-radius:4px;padding:2px 4px;font:11px var(--mono);background:var(--bg
   .agent-menu-list {max-height:calc(100dvh - 100px)}
 }
 @media(prefers-reduced-motion:reduce) {
-  #title.running-subagents,.session-item.waiting .badge,.sidebar {animation:none;transition:none}
+  .session-item.waiting .badge,.sidebar {animation:none;transition:none}
 }
-[data-theme=white] :is(#title.running-subagents,.session-item.waiting .badge,.sidebar) {animation:none;transition:none}
+[data-theme=white] :is(.session-item.waiting .badge,.sidebar) {animation:none;transition:none}
 .project-group:is(:hover,:focus-within) .project-group-count {visibility:hidden}
 .artifact-row {display:flex;align-items:center;gap:12px;padding:10px 2px;border-bottom:1px solid var(--border)}
 .artifact-name {flex:1;min-width:0;overflow-wrap:anywhere;background:transparent;border:none;text-align:left;color:var(--text);font-size:13px}
@@ -336,3 +334,127 @@ button.artifact-name {cursor:pointer;color:var(--coffee)}
 @container(max-width:540px){
   .welcome .source-context {display:none}
 }
+
+/* Task repository selector. Its independent layer keeps the composer width unchanged. */
+#task-repositories-trigger {
+  flex:none;display:grid;place-items:center;width:24px;height:26px;margin-left:-4px;
+  border:0;background:transparent;border-radius:6px;color:var(--text-2);cursor:pointer;
+}
+#task-repositories-trigger:hover,#task-repositories-trigger[aria-expanded=true] {background:var(--active);color:var(--text)}
+#task-repositories-trigger[aria-expanded=true] svg {transform:rotate(180deg)}
+#task-repositories.modal-backdrop {background:transparent}
+.repo-sheet.modal {
+  position:absolute;left:var(--anchor-x,12px);bottom:var(--anchor-y,12px);
+  display:flex;flex-direction:column;padding:8px;width:min(376px,calc(100vw - 24px));max-height:min(610px,calc(100dvh - var(--anchor-y,12px) - 12px));
+  background:var(--surface);border:1px solid var(--border-strong);border-radius:16px;
+  color:var(--text);box-shadow:var(--shadow-soft);font-size:13px;
+}
+.repo-sheet header {display:flex;align-items:center;gap:4px;padding:0 2px 4px 8px}
+.repo-sheet header h2 {flex:1;font-size:13px;line-height:1.5;color:var(--text-2);margin:0;font-weight:600}
+.repo-sheet header .icon-btn {font-size:20px;width:28px;height:28px}
+#task-repositories-body {min-height:0;overflow:auto;overscroll-behavior:contain}
+#task-repositories-notice:not([hidden]) {padding:8px 10px;margin:0 0 6px;border-radius:8px;color:var(--warn);background:var(--bg-subtle);overflow-wrap:anywhere}
+.repo-sheet .repo-main {border:1px solid var(--border);border-radius:10px;padding:10px 11px;background:var(--bg-side);overflow-wrap:anywhere}
+.repo-sheet .repo-head {display:flex;flex-wrap:wrap;align-items:center;gap:6px;color:var(--coffee);font-size:12px;font-weight:600}
+.repo-head .repo-badge {background:var(--coffee-soft);padding:2px 6px;border-radius:6px}
+.repo-sheet .repo-main strong {display:block;font-size:15px;line-height:1.4;margin:6px 0 3px}
+.repo-sheet .repo-summary {font-size:12px;color:var(--text-2);line-height:1.5;overflow-wrap:anywhere}
+.repo-sheet .repo-buttons {display:flex;flex-wrap:wrap;gap:5px;margin-top:10px}
+.repo-sheet .repo-buttons>* {font:inherit;font-size:12px;background:var(--surface);border-radius:7px;border:1px solid var(--border-strong);padding:5px 8px;color:var(--text);cursor:pointer;text-decoration:none}
+.repo-sheet .repo-row {
+  display:flex;text-align:left;align-items:center;width:100%;gap:8px;padding:9px;border-radius:8px;
+  background:transparent;cursor:pointer;border:0;color:inherit;font:inherit;overflow-wrap:anywhere;
+}
+.repo-sheet .repo-row span {min-width:0;flex:1}
+.repo-sheet .repo-row small {display:block;line-height:1.5;color:var(--text-3);margin-top:2px;font-size:12px}
+.repo-sheet .repo-row::after {content:"›";margin-left:auto;color:var(--text-3);font-size:16px}
+.repo-sheet button:disabled {cursor:default;opacity:.58}
+.repo-sheet .repo-row:not(:disabled):hover,.repo-sheet .repo-buttons>*:hover {background:var(--hover)}
+.repo-sheet .repo-row:focus-visible,.repo-sheet .repo-buttons>*:focus-visible,#task-repositories-trigger:focus-visible {outline:2px solid var(--focus);outline-offset:-2px}
+.repo-sheet .repo-heading {margin:4px 0 0;padding:10px 9px 3px;border-top:1px solid var(--border);color:var(--text-3);font-size:12px}
+.repo-sheet .repo-hint {color:var(--text-3);font-size:12px;padding:6px 9px;line-height:1.5;margin:0}
+.repo-sheet input[type=search] {box-sizing:border-box;margin:3px 0 7px;padding:8px 9px;width:100%;font:inherit;color:var(--text);background:var(--bg-subtle);border:1px solid var(--border-strong);border-radius:8px}
+@media(max-width:560px),(max-height:500px){
+  #task-repositories.modal-backdrop {background:rgb(15 10 6 / 25%)}
+  .repo-sheet.modal {left:12px;bottom:12px;max-height:calc(100dvh - 24px);width:calc(100vw - 24px)}
+  .repo-sheet .repo-row {min-height:42px}
+}
+.repo-sheet .repo-recent {display:flex;align-items:center;gap:5px}
+.repo-sheet .repo-recent .repo-row {min-width:0}
+.repo-sheet .repo-row[hidden] {display:none}
+.repo-sheet .repo-copy {flex:none;font:inherit;font-size:12px;color:var(--coffee);background:transparent;border:0;border-radius:6px;padding:6px;cursor:pointer}
+.repo-sheet .repo-copy:hover {background:var(--hover)}
+.repo-sheet .repo-path {font-size:12px;color:var(--text-3);margin-top:5px}
+.repo-sheet .repo-path summary {cursor:pointer}
+.repo-sheet .repo-path code {user-select:all;font-family:var(--mono)}
+
+.repo-sheet .repo-observed {display:block;color:var(--text-3);font-size:11px;margin-top:7px}
+
+/* Independent rows, aligned with the message composer. */
+.composer-wrap > :is(.goal-status,.subagent-bar) {
+  width:min(var(--composer-width),100%);margin:0 auto 6px;
+}
+.subagent-bar {font-size:12px;color:var(--text-2);container-type:inline-size}
+.subagent-bar[hidden],.subagent-bar [hidden] {display:none}
+#subagent-toggle {
+  display:flex;align-items:center;gap:7px;width:100%;min-height:32px;
+  padding:5px 9px;background:none;border:0;border-radius:9px;
+  font:inherit;cursor:pointer;color:inherit;text-align:left;
+}
+#subagent-toggle:hover {background:var(--hover)}
+#subagent-toggle:focus-visible,#subagent-details:focus-visible {outline:2px solid var(--focus);outline-offset:-2px}
+.subagent-label {font-weight:550;color:var(--text);white-space:nowrap}
+#subagent-summary {flex-shrink:0;max-width:50%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
+#subagent-model {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-3)}
+#subagent-action {margin-left:auto;white-space:nowrap;color:var(--text-3)}
+#subagent-toggle svg {flex:none}
+.subagent-bar[data-live=true] :is(#subagent-summary,#subagent-toggle svg:first-child) {color:var(--busy)}
+#subagent-toggle[aria-expanded=true] {background:var(--bg-subtle);border-radius:10px 10px 0 0}
+#subagent-toggle[aria-expanded=true] .subagent-chevron {transform:rotate(180deg)}
+#subagent-details {
+  overflow:auto;overscroll-behavior:contain;max-height:min(240px,26dvh);
+  border:1px solid var(--border);border-radius:0 0 10px 10px;background:var(--surface);
+}
+#subagent-details table {width:100%;border-collapse:separate;border-spacing:0;table-layout:fixed;text-align:left;font-size:inherit}
+#subagent-details :is(th,td) {padding:8px 10px;vertical-align:middle;overflow-wrap:anywhere;font-weight:400}
+#subagent-details thead th {position:sticky;top:0;background:var(--surface);color:var(--text-3);font-size:11.5px}
+#subagent-details tbody :is(th,td) {border-top:1px solid var(--border)}
+#subagent-details thead th:first-child {width:24%}
+#subagent-details thead th:nth-child(2) {width:13%}
+#subagent-details thead th:nth-child(3) {width:30%}
+#subagent-details tr :nth-child(n+4) {text-align:right;font-variant-numeric:tabular-nums}
+#subagent-details tbody th {color:var(--text);font-weight:500}
+#subagent-details [data-field=status] {white-space:nowrap;color:var(--text-3)}
+#subagent-details [data-status=running] [data-field=status] {color:var(--busy)}
+#subagent-details [data-status=completed] [data-field=status] {color:var(--ok)}
+#subagent-details [data-status=failed] [data-field=status] {color:var(--danger)}
+#subagent-details [data-field=status]::before {
+  content:"";display:inline-block;width:6px;height:6px;margin-right:5px;vertical-align:2px;
+  border-radius:50%;background:currentColor;
+}
+#subagent-note {font-size:12px;margin:8px 10px;color:var(--text-3)}
+@container (max-width:580px) {
+  #subagent-toggle {flex-wrap:wrap}
+  #subagent-model {order:1;flex-basis:100%;text-align:left;padding-inline-start:21px}
+  #subagent-toggle {min-height:36px;padding-inline:5px;gap:5px}
+  #subagent-details :is(table,tbody,thead) {display:block}
+  #subagent-details tr {display:grid;grid-template-columns:minmax(0,1fr) 68px 86px;align-items:center;padding:6px 9px;gap:3px 6px}
+  #subagent-details thead {position:sticky;top:0;z-index:1;background:var(--surface)}
+  #subagent-details thead th {position:static}
+  #subagent-details thead tr th,#subagent-details tbody tr :is(th,td) {padding:0;width:auto;border:0;min-width:0}
+  #subagent-details tbody tr {border-top:1px solid var(--border)}
+  #subagent-details thead th:is(:nth-child(2),:nth-child(3)) {position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden}
+  #subagent-details [data-field=model] {grid-column:1 / 3;grid-row:2;font-size:11.5px;color:var(--text-3)}
+  #subagent-details [data-field=status] {grid-column:3;grid-row:2;text-align:right}
+  #subagent-details [data-field=duration] {grid-column:2;grid-row:1}
+  #subagent-details [data-field=tokens] {grid-column:3;grid-row:1}
+}
+
+.goal-actions {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.goal-actions [hidden],.goal-status [hidden] {display:none}
+.goal-actions .goal-clear,.goal-status .goal-clear {color:var(--danger)}
+.goal-actions button:disabled,.goal-status button:disabled {opacity:.55;cursor:default}
+.slash-goal-actions {padding-inline:10px}
+.slash-goal-actions .context-action {font-size:13px;line-height:32px;padding-inline:8px}
+.slash-goal-actions .goal-switch {color:var(--accent)}
+.modal-actions.goal-actions .primary {margin-inline-start:auto}

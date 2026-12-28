@@ -66,7 +66,7 @@ async function setup(openSocket=false){
  }
  const proof=await upload();
  const consume=(requestId:string)=>alice.sshme.assistance(first.id,'Read file'+proof.manifest,requestId);
- return {assist,assistant,consume,proof,upload,connect,post,path:join(first.cwd,proof.files[0].path),root};
+ return {hostBase:'http://127.0.0.1:'+host.address().port,assist,assistant,consume,proof,upload,connect,post,path:join(first.cwd,proof.files[0].path),root};
 }
 
 it('binds the authenticated upload and its final name to one SSHME request without forwarding proof',async()=>{
@@ -115,4 +115,18 @@ it.each(['rewrite','replace','symlink','revoke','revoke-ws'])('refuses delivery 
  }
  await expect(consume(result.body.requestId)).rejects.toThrow();
  await expect(consume(result.body.requestId)).rejects.toThrow();
+});
+
+it('reads a detached upload receipt for the same account and task without issuing assistance',async()=>{
+ const {hostBase,proof,connect,path}=await setup();
+ const {uploadId}=proof.files[0];
+ const read=(user:string,task:string)=>fetch(hostBase+'/api/conversations/'+task+
+   '/upload-receipt?'+new URLSearchParams({uploadId,fileId:'f'}),
+   {headers:{authorization:'Bearer fixture','x-pi-coffee-user':user}}).then(r=>r.json());
+ expect(await read('alice','task-a')).toMatchObject({conversationId:'task-a',state:'published',fileId:'f',...proof.files[0]});
+ expect(await read('bob','task-a')).toMatchObject({state:'unknown'});
+ expect(await read('alice','task-b')).toMatchObject({state:'unknown'});
+ await writeFile(path,'changed');
+ expect(await read('alice','task-a')).toMatchObject({state:'unknown'});
+ expect(connect).not.toHaveBeenCalled();
 });

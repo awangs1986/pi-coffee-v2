@@ -1,4 +1,4 @@
-import { CodexSubagents } from "./subagents.js";
+import { CodexSubagents, childNotice } from "./subagents.js";
 import {NativeQuestions} from "../../../src/host/native/questions.js";
 import type { AgentSession, AgentHistory, AgentModels } from "../../../src/host/agent-adapter.js";
 import type { HistoryEntry, ImageInput, UiResponse, SessionState } from "../../../src/shared/protocol.js";
@@ -6,7 +6,7 @@ import { NativeProcess, type NativeCommand } from "../../../src/host/native/proc
 import { projectTurns } from "./translate.js";
 
 export class CodexSession implements AgentSession {
-  private readonly children = new CodexSubagents(count => this.emit({type:'subagent_count',count}));
+  private readonly children = new CodexSubagents((count, subagents) => this.emit({type:'subagent_count',count,subagents}));
   private listeners=new Set<(event:unknown)=>void>();
   private threadId="";
   private turnId?:string;
@@ -38,7 +38,8 @@ export class CodexSession implements AgentSession {
     const p=message.params??{};
     const id=p.threadId??p.thread?.id;
     if(id && id!==this.threadId){
-      this.children.child(id,message.method,p.status?.type??p.thread?.status?.type,p.thread?.parentThreadId===this.threadId,p.turn?.id);
+      const notice = childNotice(message.method,p);
+      if(notice && typeof id==='string')this.children.child(id,message.method,notice.status,notice.parent===this.threadId,notice.turnId,notice.fields);
       return;
     }
     if(id===this.threadId)this.children.parent(message.method,p,this.threadId);
@@ -82,7 +83,7 @@ export class CodexSession implements AgentSession {
     }
     this.count=entries.length;return {entries,leafId:entries.at(-1)?.id??null};
   }
-  async getState():Promise<SessionState>{return {isStreaming:this.streaming,messageCount:this.count,runningSubagents:this.children.count};}
+  async getState():Promise<SessionState>{return {isStreaming:this.streaming,messageCount:this.count,runningSubagents:this.children.count,subagents:this.children.details};}
   async backgroundState(){
     const {thread}=await this.process.call("thread/read",{threadId:this.threadId,includeTurns:this.hasPrompt || Boolean(this.initialThread?.turns?.length)});
     let active=this.streaming?1:0,known=thread.status?.type==="idle";

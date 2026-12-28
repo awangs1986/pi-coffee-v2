@@ -4,6 +4,8 @@ import type {DesktopBinding,DesktopProvider} from './desktop-provider.js';
 
 export type Mode='view'|'background'|'control';
 export interface DesktopAuthority {
+ /** Older grants are for testing only. SSHME must supply its own turn grant. */
+ purpose?:DesktopBinding['target']['purpose'];
  runnerRoot:string;
  grantId:string;
  mode:Mode;
@@ -42,7 +44,10 @@ export function retireTurn(binding:DesktopBinding){
 }
 export async function resolveAuthorizedWindowsTurn(binding:DesktopBinding){
  const grant=active.get(binding);
- if(!grant||binding.target.purpose!=='testing'||binding.signal.aborted||
-    !await binding.current()||!await grant.current()||binding.signal.aborted)return;
+ const purpose=binding.target.purpose;
+ if(!grant||!['testing','sshme'].includes(purpose)||(grant.purpose??'testing')!==purpose||
+    purpose==='sshme'&&(!grant.grantId||typeof grant.withConnection!=='function')||
+    binding.signal.aborted||!await binding.current()||!await grant.current()||
+    active.get(binding)!==grant||binding.target.purpose!==purpose||binding.signal.aborted)return;
  return grant;
 }

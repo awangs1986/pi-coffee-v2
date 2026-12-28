@@ -11,7 +11,9 @@ it.skipIf(!process.env.PI_COFFEE_TEST_RESTIC)('automatically retains verified da
   await f.restore.operate('fixtureadmin',f.plan.id,{action:'publish',revision:f.plan.revision,digest:f.plan.digest});
   await f.store.archive('neighbor',true);await f.store.deleteWorkspace('neighbor','neighbor',async()=>{},true);
   const coordinator=new BackupCoordinator({root:join(f.root,'checkpoints')});
-  let now=Date.now();const create=()=>new BackupJobRunner({root:join(f.root,'schedule'),repository:f.repository,coordinator,now:()=>now});
+  // Retry offsets total 135 minutes. Anchor them inside one UTC schedule
+  // day, even when the test starts shortly before midnight.
+  let now=new Date().setUTCHours(12,0,0,0);const create=()=>new BackupJobRunner({root:join(f.root,'schedule'),repository:f.repository,coordinator,now:()=>now});
   const factory={list:async()=>[],delete:async()=>false,create:async()=>{throw Error('No provider');}};
   host=new HostServer({port:0,token:'schedule-fixture',requireUser:true,factory,scopeForUser:()=>({factory,workspaces:f.store}),backup:{personal:true,coordinator,repository:f.repository,scopes:['alice']}});await host.start();
   const tokenFile=join(f.root,'host-token');await writeFile(tokenFile,'schedule-fixture',{mode:0o600});

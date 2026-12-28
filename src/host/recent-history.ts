@@ -1,20 +1,27 @@
 import {createHash,randomUUID} from 'node:crypto';
 import type {AgentHistory,HistoryDisplayPage,AgentSession} from './agent-adapter.js';
 import {compactEntry} from './conversation-projection.js';
+import {withHistorySlot,historyObservation} from './recent-history-queue.js';
 import {answerFileReferences} from '../../public/answer-file-references.js';
 type Mode='compact'|'detailed';
 type Batch={owner:string;binding:string;mode:Mode;records:string[];next:string|null;bytes:number;expires:number};
-const batches=new Map<string,Batch>();let retained=0,reading=0;
+type Read={work:Promise<HistoryDisplayPage>;controller:AbortController;readers:number};
+const batches=new Map<string,Batch>();let retained=0;
 const MAX_BYTES=64*1024*1024,TTL=600_000;
 function remove(id:string){const b=batches.get(id);if(b){retained-=b.bytes;batches.delete(id);}}
 function sweep(){for(const [id,b] of batches)if(b.expires<=Date.now())remove(id);}
 const collector=setInterval(sweep,60_000);collector.unref();
 /** Bounded display cache, never a native-store replacement or execution owner. */
 export class RecentHistoryPager {
- private owner=randomUUID();private pending=new Map<string,Promise<HistoryDisplayPage>>();private closed=false;
- constructor(private session:AgentSession){}
+ private owner=randomUUID();private pending=new Map<string,Read>();private closed=false;
+ constructor(private session:AgentSession,private readonly scope:symbol=Symbol(),private readonly revision:()=>number=()=>0){}
  private binding(){const value=this.session.getHistoryBinding?.();if(typeof value!=="string"||!value||value.length>1024)throw Error("history_page_unavailable");return value;}
- close(){this.closed=true;for(const [id,b] of batches)if(b.owner===this.owner)remove(id);}
+ close(){
+  this.closed=true;
+  for(const read of this.pending.values())read.controller.abort(Error('history_page_expired'));
+  this.pending.clear();
+  for(const [id,b] of batches)if(b.owner===this.owner)remove(id);
+ }
  private token(token:string,mode?:Mode){
   sweep();const match=/^([a-f0-9-]{36})\.(\d+)$/.exec(token);const b=match?batches.get(match[1]):undefined;
   const offset=match?Number(match[2]):-1;
@@ -22,24 +29,58 @@ export class RecentHistoryPager {
   batches.delete(match![1]);batches.set(match![1],b);return {id:match![1],b,offset};
  }
  content(token:string){const {b,offset}=this.token(token);if(offset>=b.records.length)throw Error('history_page_expired');return {entry:JSON.parse(b.records[offset])};}
- page(mode:Mode,cursor?:string):Promise<HistoryDisplayPage>{
-  if(cursor){const {id,b,offset}=this.token(cursor,mode);if(offset>0)return Promise.resolve(this.window(id,b,offset));if(!b.next)throw Error('history_page_expired');return this.read(mode,b.next);}
-  return this.read(mode);
+ page(mode:Mode,cursor?:string,viewer?:AbortSignal):Promise<HistoryDisplayPage>{
+  if(this.closed||viewer?.aborted)throw Error('history_page_expired');
+  if(cursor){
+   const {id,b,offset}=this.token(cursor,mode);
+   if(offset>0){historyObservation('cached');return Promise.resolve(this.window(id,b,offset));}
+   if(!b.next)throw Error('history_page_expired');
+   return this.read(mode,b.next,viewer,cursor);
+  }
+  return this.read(mode,undefined,viewer);
  }
- private read(mode:Mode,cursor?:string){
-  const binding=this.binding(),key=JSON.stringify([binding,mode,cursor]);const pending=this.pending.get(key);if(pending)return pending;
-  if(reading>=2)throw Error('history_read_busy');reading++;
-  const work=(async()=>{
-   const page=await this.session.getHistoryPage!(cursor);
-   if(this.closed||this.binding()!==binding)throw Error('history_page_expired');
+ private read(mode:Mode,cursor?:string,viewer?:AbortSignal,token?:string){
+  const binding=this.binding(),key=JSON.stringify([binding,this.revision(),mode,cursor]);
+  let read=this.pending.get(key);
+  if(!read){
+   const controller=new AbortController();
+   const work=withHistorySlot(this.scope,controller.signal,async signal=>{
+    // A compact, eviction or rebind may have happened while waiting.
+    if(this.closed||this.binding()!==binding)throw Error('history_page_expired');
+    if(token)this.token(token,mode);
+    const page=await this.session.getHistoryPage!(cursor,signal);
+    signal.throwIfAborted();
+    if(this.closed||this.binding()!==binding)throw Error('history_page_expired');
+    return this.retain(binding,mode,page);
+   }).finally(()=>{if(this.pending.get(key)?.controller===controller)this.pending.delete(key);});
+   read={work,controller,readers:0};
+   this.pending.set(key,read);
+  }else historyObservation('shared');
+  const shared=read;
+  shared.readers++;
+  if(!viewer)return shared.work;
+  // Other HTTP viewers or a WS open may still need this exact page.
+  const detach=()=>{
+   historyObservation('detached');
+   if(--shared.readers===0&&this.pending.get(key)===shared){
+    this.pending.delete(key);
+    shared.controller.abort(Error('history_page_expired'));
+   }
+  };
+  viewer.addEventListener('abort',detach,{once:true});
+  return shared.work.finally(()=>viewer.removeEventListener('abort',detach));
+ }
+ private retain(binding:string,mode:Mode,page:HistoryDisplayPage){
    const records:string[]=[];let bytes=0;
    for(const entry of page.entries){if(mode==='compact'&&!compactEntry(entry))continue;const record=JSON.stringify(entry);bytes+=Buffer.byteLength(record)*3+256;if(bytes>MAX_BYTES)throw Error('history_page_too_large');records.push(record);}
    const next=page.olderCursor??null;bytes+=(next?.length??0)*3;
-   if(bytes>MAX_BYTES)throw Error('history_page_too_large');sweep();
+   if(bytes>MAX_BYTES)throw Error('history_page_too_large');
+   const id=randomUUID(),batch={owner:this.owner,binding,mode,records,next,bytes,expires:Date.now()+TTL};
+   const result=this.window(id,batch,records.length);
+   sweep();
    while(batches.size>=256||retained+bytes>MAX_BYTES){const oldest=batches.keys().next().value;if(!oldest)break;remove(oldest);}
-   const id=randomUUID(),batch={owner:this.owner,binding,mode,records,next,bytes,expires:Date.now()+TTL};batches.set(id,batch);retained+=bytes;
-   return this.window(id,batch,records.length);
-  })().finally(()=>{reading--;this.pending.delete(key);});this.pending.set(key,work);return work;
+   batches.set(id,batch);retained+=bytes;
+   return result;
  }
  private window(id:string,b:Batch,end:number):HistoryDisplayPage{
   const entries:AgentHistory['entries']=[];let bytes=0,index=end;

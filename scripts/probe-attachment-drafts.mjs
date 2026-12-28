@@ -11,12 +11,13 @@ const root=resolve('public'),tasks=['a','b','c'].map(id=>({id,name:'Synthetic '+
 const models=new Map([['a','gpt-6.1-sol'],['b','gpt-6-luna']]);
 const heldAuth=new Set(),heldWorkspace=new Set(),mutations=[],frames=[],prepareCalls=[],uploadCalls=[],promptCalls=[],heldUploads=[];
 const preparedUploads=new Map();let holdUploads=false;
-let holdAuth=false,holdWorkspace=false,holdModels=false;
+let maintenance=false,holdAuth=false,holdWorkspace=false,holdModels=false;
 const reply=(res,data)=>{res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(data));};
 const identity={auth:true,user:'synthetic-model-preview-user'};
 const server=createServer(async(req,res)=>{
   const path=new URL(req.url,'http://localhost').pathname;
-  if(path==='/auth/me'){if(holdAuth){heldAuth.add(res);return;}reply(res,identity);return;}
+  if(path==='/api/maintenance'){reply(res,maintenance?{blocked:true,error:'host_maintenance'}:{blocked:false});return;}
+  if(path==='/auth/me'){res.setHeader('X-PI-Coffee-Maintenance','1');if(holdAuth){heldAuth.add(res);return;}reply(res,identity);return;}
   if(path==='/api/me'){reply(res,null);return;}
   if(path==='/api/engines'){reply(res,{engines:[{id:'codex',available:true}]});return;}
   if(path==='/api/workspace'){let raw='';for await(const chunk of req)raw+=chunk;const body=raw?JSON.parse(raw):{};if(body.action==='files'){reply(res,{url:'http://127.0.0.1:'+server.address().port,sessionId:body.id,scope:'synthetic-'+body.id,token:'fixture',maxFileBytes:256*1024*1024});return;}if(body.action==='changes'){reply(res,{state:'local',files:[]});return;}if(body.action==='grant'){res.writeHead(404);res.end('{}');return;}if(holdWorkspace){heldWorkspace.add(res);return;}reply(res,{projects:[],conversations:tasks,sidebar:{assignments:{},collapsed:[]}});return;}
@@ -68,6 +69,25 @@ try{
   await page.locator('#prompt').fill('Synthetic draft A');
   await page.locator('#file').setInputFiles({name:'draft-a.txt',mimeType:'text/plain',buffer:Buffer.from('Synthetic attachment A')});
   await page.locator('#attachments .upload-name').filter({hasText:'draft-a.txt'}).waitFor();
+  await page.evaluate(()=>{window.originalDocument=document;});
+  maintenance=true;
+  await page.locator('#conn-banner').filter({hasText:'维护'}).waitFor({timeout:10000});
+  if(!await page.locator('#send').isDisabled()||await page.locator('#prompt').inputValue()!=='Synthetic draft A')
+    throw Error('Maintenance lost the draft or left Send enabled');
+  await page.locator('#prompt').fill('Editing while offline');
+  await page.locator('#prompt').press('Enter');
+  const preserved=await page.evaluate(()=>window.originalDocument===document&&
+    document.querySelector('#thread').textContent.includes('Synthetic history a')&&
+    document.querySelector('#prompt').value==='Editing while offline'&&
+    document.querySelector('#attachments .upload-name')?.textContent==='draft-a.txt'&&
+    !document.querySelector('#conn-banner a'));
+  if(!preserved||prepareCalls.length||uploadCalls.length||promptCalls.length)
+    throw Error('Maintenance replaced the page, lost a draft or sent unsubmitted work');
+  maintenance=false;
+  await page.waitForFunction(()=>!document.querySelector('#send').disabled);
+  if(await page.locator('#prompt').inputValue()!=='Editing while offline'||!await page.evaluate(()=>window.originalDocument===document))
+    throw Error('Maintenance recovery lost the edited draft or navigated away');
+  await page.locator('#prompt').fill('Synthetic draft A');
   const beforeSend=frames.filter(f=>['prompt','steer','follow_up'].includes(f.type)).length;
   const switched=await page.evaluate(()=>{document.querySelector('#session-list [data-session-id="b"]').click();return {names:[...document.querySelectorAll('#attachments .upload-name')].map(n=>n.textContent),hidden:document.querySelector('#attachments').classList.contains('hidden')};});
   await expectModel('gpt-6-luna');

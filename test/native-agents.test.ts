@@ -1849,3 +1849,41 @@ it('selects a ready Antigravity for Chat and reads settings only after opening t
  expect(document.querySelector('#agent-thinking-row')?.classList.contains('hidden')).toBe(false);
  expect(document.querySelector('#sp-chat-actions')?.classList.contains('hidden')).toBe(true);
 });
+
+it('warns when the Web cannot confirm logout and keeps the previous socket detached',async()=>{
+ const app=await setup(false,false,true,false,'owner');
+ const old=app.sockets.at(-1),original=globalThis.fetch;
+ vi.stubGlobal('confirm',()=>true);
+ vi.stubGlobal('fetch',vi.fn((url:any,init:any)=>url==='/auth/logout'
+  ?Promise.resolve(Response.json({error:'logout_unconfirmed'},{status:503})):original(url,init)));
+ document.querySelector<HTMLButtonElement>('#user-btn')!.click();
+ await vi.advanceTimersByTimeAsync(100);
+ expect(document.body.textContent).toContain('未能确认退出');
+ expect(old.onmessage).toBeNull();
+ expect(document.querySelector<HTMLButtonElement>('#send')!.disabled).toBe(true);
+});
+
+it.each(['blank','pi','codex'])('browses Host inventory on %s without starting a session or a turn',async mode=>{
+ const app=await setup();
+ const original=globalThis.fetch;
+ vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>url==='/api/plugins'
+   ? Response.json({observedAt:Date.now(),userScope:null,plugins:[{id:'pi-coffee-lsp',state:'selected',scope:'host',
+     installedVersion:'0.4.8',effectiveVersion:'0.4.8',source:'workspace',dependencies:['pi'],management:'maintenance'}]})
+   : original(url,init));
+ const socket=app.sockets.at(-1);
+ if(mode!=='blank'){
+   socket.receive({type:'opened',sessionId:'task-1',engine:mode,state:{},capabilities:{extensions:mode==='pi'}});
+   socket.receive({type:'history',sessionId:'task-1',entries:[]});
+ }
+ const start=app.frames.length,mutations=app.requests.length;
+ document.querySelector<HTMLButtonElement>('#plugins-btn')!.click();
+ await vi.advanceTimersByTimeAsync(50);
+ expect(app.frames.slice(start).map(frame=>frame.type)).toEqual(mode==='pi'?['get_extensions']:[]);
+ expect(app.requests.slice(mutations).some(r=>r.action==='conversation'||r.action==='preparation_start')).toBe(false);
+ expect(document.querySelector('#host-plugins')!.textContent).toContain('0.4.8');
+ if(mode==='pi'){
+   socket.receive({type:'extensions',sessionId:'task-1',extensions:[{kind:'extension',name:'Active extension'}]});
+   expect(document.querySelector('#session-extensions')!.textContent).toContain('Active extension');
+   expect(document.querySelector('#host-plugins')!.textContent).toContain('0.4.8');
+ }
+});

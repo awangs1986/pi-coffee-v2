@@ -79,10 +79,11 @@ export function withPriorHistory(session:AgentSession,previous:HistoryEntry[]|((
 
  return new Proxy(session,{get(target,key){
   if(key==='getHistory')return async()=>{const history=await target.getHistory();return {...history,entries:[...await prior(),...visibleContextEntries(history.entries)]};};
-  if(key==='getHistoryPage'&&target.getHistoryPage)return async(cursor?:string)=>{
+  if(key==='getHistoryPage'&&target.getHistoryPage)return async(cursor?:string,signal?:AbortSignal)=>{
+   signal?.throwIfAborted();
    if(cursor?.startsWith('prefix:')){const entriesBefore=await prior();const end=cursor==='prefix:latest'?entriesBefore.length:Number(cursor.slice(7));if(!Number.isSafeInteger(end)||end<0||end>entriesBefore.length)throw Error('history_page_expired');const entries=entriesBefore.slice(Math.max(0,end-40),end);return {entries,leafId:entries.at(-1)?.id??null,coverage:'recent' as const,olderCursor:end>40?'prefix:'+(end-40):null};}
    if(cursor&&!cursor.startsWith('native:'))throw Error('history_page_expired');
-   const page=await target.getHistoryPage!(cursor?decodeURIComponent(cursor.slice(7)):undefined);
+   const page=await target.getHistoryPage!(cursor?decodeURIComponent(cursor.slice(7)):undefined,signal);
    return {...page,entries:visibleContextEntries(page.entries),olderCursor:page.olderCursor?'native:'+encodeURIComponent(page.olderCursor):hasPrior?'prefix:latest':null};
   };
   const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;

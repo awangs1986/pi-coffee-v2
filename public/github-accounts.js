@@ -1,8 +1,10 @@
-export async function githubAccountRequest(input){
- const response=await fetch('/api/github-accounts',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(input)});
+export async function githubAccountRequest(input,owner){
+ const headers={'content-type':'application/json'};
+ if(owner!==undefined)headers['x-coffee-expected-scope']=encodeURIComponent(owner??'');
+ const response=await fetch('/api/github-accounts',{method:'POST',headers,body:JSON.stringify(input)});
  const result=await response.json();if(!response.ok)throw new Error(result.error||'GitHub 账号操作失败');return result;
 }
-export function initGitHubAccounts({onOpen=()=>{},projects=()=>[],bind=async()=>{},task=()=>null,bindTask=async()=>{}}={}){
+export function initGitHubAccounts({scope=()=>undefined,onOpen=()=>{},projects=()=>[],bind=async()=>{},task=()=>null,bindTask=async()=>{}}={}){
  const $=id=>document.getElementById(id),dialog=$('github-accounts-dialog');let busy=false,epoch=0;
  const status=text=>{$('github-accounts-status').textContent=text;};
  const action=async work=>{if(busy)return;busy=true;epoch++;$('github-accounts-refresh').disabled=true;try{await work();}catch(error){status(error.message);}finally{busy=false;$('github-accounts-refresh').disabled=false;}};
@@ -10,7 +12,7 @@ export function initGitHubAccounts({onOpen=()=>{},projects=()=>[],bind=async()=>
  async function load(){
   const sequence=++epoch;status('正在读取…');
   try{
-   const data=await githubAccountRequest({action:'list'});if(sequence!==epoch)return;
+   const data=await githubAccountRequest({action:'list'},scope());if(sequence!==epoch)return;
    $('github-connect').disabled=!data.oauthConfigured;
    status(data.oauthConfigured?'GitHub 项目使用项目账号；Gitea 对话可单独选择 GitHub 账号。解除绑定后，后续 GitHub 操作会停止。':'管理员尚未配置 GitHub OAuth App，暂时无法添加账号。');
    const current=task(),taskRow=$('github-task-row'),clear=$('github-task-clear');
@@ -47,7 +49,7 @@ export function initGitHubAccounts({onOpen=()=>{},projects=()=>[],bind=async()=>
       let boundProject;
       if(key==='delete'&&!confirm('解除 '+account.login+' 的绑定？使用该账号的任务将无法继续访问 GitHub。'))return;
       if(key==='bind'){if(!legacy.value)throw Error('请先选择旧项目');boundProject=legacy.selectedOptions[0].textContent;status('正在绑定 '+boundProject+'…');await bind(legacy.value,account.id);}
-      else await githubAccountRequest({action:key,id:account.id});
+      else await githubAccountRequest({action:key,id:account.id},scope());
       await load();if(key==='check')status(account.login+' 授权可用');
       if(key==='bind')status(boundProject+' 已绑定到 '+account.login+'。');
      }));actions.append(button);
@@ -67,7 +69,7 @@ export function initGitHubAccounts({onOpen=()=>{},projects=()=>[],bind=async()=>
  $('github-accounts-btn').addEventListener('click',open);$('github-accounts-close').addEventListener('click',close);$('github-accounts-refresh').addEventListener('click',()=>void refresh());
  $('github-connect').addEventListener('click',()=>{
   if(busy)return;const popup=window.open('about:blank','_blank');if(popup)popup.opener=null;
-  void action(async()=>{try{const result=await githubAccountRequest({action:'connect'});if(popup)popup.location.href=result.authorizeUrl;else throw Error('请允许弹出窗口后重试');status('请在 GitHub 选择账号并授权，完成后点击刷新。');}catch(error){popup?.close();throw error;}});
+  void action(async()=>{try{const result=await githubAccountRequest({action:'connect'},scope());if(popup)popup.location.href=result.authorizeUrl;else throw Error('请允许弹出窗口后重试');status('请在 GitHub 选择账号并授权，完成后点击刷新。');}catch(error){popup?.close();throw error;}});
  });
  window.addEventListener('focus',()=>{if(dialog.open&&!busy)void refresh();});return {open,refresh,close};
 }

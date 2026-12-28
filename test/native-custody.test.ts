@@ -59,3 +59,28 @@ test.runIf(process.platform === 'linux')('loss of the process custodian reports 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test.runIf(process.platform==='linux')('isolates task drain evidence without weakening the backup writer check',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'coffee-task-custody-'));
+ const custody=new NativeWriterCustody(join(root,'custody'));
+ const target=custody.taskWriters(),other=custody.taskWriters();
+ const end=join(root,'end');
+ const launch=(group:typeof target,program:string)=>group.run(async()=>{
+  const {cliPath,env}=await custody.prepare({executable:process.execPath,args:['-e',program]});
+  const child=spawn(process.execPath,[cliPath],{env:{...process.env,...env},stdio:'ignore'});
+  const done=new Promise(resolve=>child.once('close',resolve));
+  return {done};
+ });
+ const old=await launch(other,`const fs=require('node:fs');const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(end)}))clearInterval(t);},30);setTimeout(()=>clearInterval(t),8000).unref()`);
+ try{
+  expect((await target.state()).state).toBe('unknown');
+  const current=await launch(target,'');
+  await current.done;
+  await eventually(async()=>(await other.state()).state==='active');
+  expect((await target.state()).state).toBe('quiescent');
+  expect((await custody.state()).state).toBe('active');
+  await target.run(()=>custody.prepare({executable:process.execPath,args:['-e','']}));
+  expect((await target.state()).state).toBe('unknown');
+  expect((await custody.state()).state).toBe('unknown');
+ }finally{await writeFile(end,'done');await old.done;await rm(root,{recursive:true,force:true});}
+});

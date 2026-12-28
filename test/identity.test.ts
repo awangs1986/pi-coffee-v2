@@ -167,7 +167,7 @@ describe('Gitea identity and fixed VM routing',()=> {
   let requested!:()=>void;
   const stalled=new Promise<void>(resolve=>{release=resolve;});
   const revoking=new Promise<void>(resolve=>{requested=resolve;});
-  const host=createServer(async(_req,res)=>{requested();await stalled;res.writeHead(200);res.end('{}');});
+  const host=createServer(async(_req,res)=>{requested();await stalled;res.writeHead(200);res.end('{"ok":true}');});
   await new Promise<void>(resolve=>host.listen(0,'127.0.0.1',resolve));
   const address=host.address() as {port:number};
   const web=new WebServer({port:0,hostUrl:'ws://127.0.0.1:1/host',identity:{
@@ -182,9 +182,12 @@ describe('Gitea identity and fixed VM routing',()=> {
    const state=new URL(login.headers.get('location')!).searchParams.get('state');
    const callback=await fetch(base+`/auth/callback?state=${state}&code=x`,{redirect:'manual',headers:{cookie:login.headers.get('set-cookie')!.split(';')[0]}});
    const cookie=callback.headers.get('set-cookie')!.split(';')[0];
-   logout=fetch(base+'/auth/logout',{method:'POST',headers:{cookie,origin:'http://coffee.test'}});
+   let confirmed=false;
+   logout=fetch(base+'/auth/logout',{method:'POST',headers:{cookie,origin:'http://coffee.test'}}).then(result=>{confirmed=true;return result;});
    await revoking;
    expect((await fetch(base+'/api/me',{headers:{cookie}})).status).toBe(401);
+   expect(confirmed).toBe(false);
+   release();
    expect((await logout).status).toBe(204);
   }finally {
    release();await logout;await web.close();await new Promise<void>(resolve=>host.close(()=>resolve()));

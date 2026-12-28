@@ -57,7 +57,10 @@ let browser;
 const evidence=process.env.EVIDENCE_DIR||join(tmpdir(),'coffee-connection-probe-'+Date.now());await mkdir(evidence,{recursive:true});
 try{
   browser=await chromium.launch({headless:true,...(process.env.BROWSER_EXECUTABLE?{executablePath:process.env.BROWSER_EXECUTABLE}:{})});
-  const page=await browser.newPage({viewport:{width:1280,height:800}}),errors=[];page.on('pageerror',error=>errors.push(error.stack||error.message));
+  const context=await browser.newContext({viewport:{width:1280,height:800}});
+  const errors=[];
+  context.on('page',tab=>tab.on('pageerror',error=>errors.push(error.stack||error.message)));
+  const page=await context.newPage();
   const base='http://127.0.0.1:'+server.address().port;
   const expectModel=async id=>{try{await page.waitForFunction(expected=>document.querySelector('#agent-name')?.textContent===expected,id,{timeout:5000});}catch{throw Error(JSON.stringify({expected:id,actual:await page.locator('#agent-name').textContent(),path:new URL(page.url()).pathname,frames:frames.slice(-20),errors}));}};
   await page.clock.install();
@@ -104,8 +107,18 @@ try{
   if((await receipt.textContent())!=='Host 已收到')throw Error('Unrelated native receipt changed the status');
   activeSocket.send(JSON.stringify({...nativeReceipt,requestId:lostPromptId}));
   await page.getByText('Codex 已接收',{exact:true}).waitFor({timeout:3000});
+  const peer=await context.newPage();
+  await peer.goto(base+'/conversations/a');
+  await peer.locator('#thread').filter({hasText:'Synthetic history a'}).waitFor();
+  await peer.locator('#prompt').fill('Independent tab draft');
+  await page.bringToFront();
+  await page.evaluate(()=>{window.dispatchEvent(new Event('pageshow'));document.dispatchEvent(new Event('resume'));});
+  await page.clock.runFor(2000);
+  if(frames.filter(frame=>frame.type==='prompt').length!==1)throw Error('A second viewer or wake event replayed a command');
+  if(await peer.locator('#prompt').inputValue()!=='Independent tab draft')throw Error('Wake changed a different tab draft');
+  await peer.close();
   if(errors.length)throw Error(JSON.stringify(errors));
-  const result={pass:true,transport:'synthetic HTTP/WS',browser:browser.version(),cachedCatalogLocked:true,forkSurvivesHeartbeat:true,silenceReconnects:true,draftPreserved:true,workerReceiptConfirmed:true,nativeAdmissionSeparated:true,errors};
+  const result={pass:true,transport:'synthetic HTTP/WS',browser:browser.version(),cachedCatalogLocked:true,forkSurvivesHeartbeat:true,silenceReconnects:true,draftPreserved:true,workerReceiptConfirmed:true,nativeAdmissionSeparated:true,twoTabWakeNoReplay:true,errors};
   await writeFile(join(evidence,'result.json'),JSON.stringify(result,null,2));console.log(JSON.stringify({...result,evidence}));
 }finally{
   await browser?.close();for(const ws of wsServer.clients)ws.terminate();await new Promise(resolve=>wsServer.close(resolve));

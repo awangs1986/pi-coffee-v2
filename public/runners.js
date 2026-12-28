@@ -1,11 +1,11 @@
 // User-scoped metadata only; Host owns SSH, credentials and native instructions.
-export function initRunners({onOpen,onDesktop,desktopAvailable=()=>true}) {
+export function initRunners({onOpen}) {
  const $=id=>document.getElementById(id),dialog=$('runners-dialog'),form=$('runner-form');
- const desktop=$('runner-desktop'),fields=['name','host','port','username','workdir'];
- let rows=[],editing=null,busy=false,epoch=0,available=false,allowOnSave=false,serviceReady=true;
- const unavailable='当前服务未启用 Windows 桌面助手。SSH 仍可使用，已有授权可撤销。';
+ const fields=['name','host','port','username','workdir'];
+ let rows=[],editing=null,busy=false,epoch=0,available=false,serviceReady=true;
+ const unavailable='当前服务未启用 Windows 桌面助手。SSH 仍可使用。';
  const status=(message,error=false)=>{$('runners-status').textContent=message;$('runners-status').classList.toggle('error',error);};
- const controls=()=>{for(const node of dialog.querySelectorAll('input,select,button'))if(node.id!=='runners-close')node.disabled=busy||!available||node===desktop&&!serviceReady&&!desktop.checked;};
+ const controls=()=>{for(const node of dialog.querySelectorAll('input,select,button'))if(node.id!=='runners-close')node.disabled=busy||!available;};
  const request=async (body,signal)=>{const response=await fetch('/api/runners',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal});const data=await response.json();if(!response.ok)throw new Error(response.status===404?'此 VM 尚未启用测试服务器配置，请更新 Host。':data.error||'操作失败');return data;};
  const reportForm=$('runner-report-form'),reportId=$('runner-report-id'),reportOut=$('runner-report-result');
  let reportController;
@@ -33,12 +33,12 @@ export function initRunners({onOpen,onDesktop,desktopAvailable=()=>true}) {
    if(!signal.aborted&&dialog.open)reportOut.textContent='暂时无法查询报告。';
   }
  });
- function reset(){editing=null;allowOnSave=false;form.reset();desktop.checked=false;$('runner-password').value='';$('runner-form-title').textContent='Windows 电脑';$('runner-save').textContent='保存';$('runner-password').placeholder='留空使用 VM 的 SSH 密钥';}
- function edit(row){editing=row.id;allowOnSave=false;desktop.checked=row.desktopAllowed===true;for(const key of fields)$('runner-'+key).value=row[key];$('runner-password').value='';$('runner-clear-password').checked=false;$('runner-password').placeholder=row.hasPassword?'已保存，留空保持原密码':'留空使用 VM 的 SSH 密钥';$('runner-form-title').textContent='Windows 电脑';}
+ function reset(){editing=null;form.reset();$('runner-password').value='';$('runner-form-title').textContent='Windows 电脑';$('runner-save').textContent='保存';$('runner-password').placeholder='留空使用 VM 的 SSH 密钥';}
+ function edit(row){editing=row.id;for(const key of fields)$('runner-'+key).value=row[key];$('runner-password').value='';$('runner-clear-password').checked=false;$('runner-password').placeholder=row.hasPassword?'已保存，留空保持原密码':'留空使用 VM 的 SSH 密钥';$('runner-form-title').textContent='Windows 电脑';}
  function render(){
   const list=$('runners-list');list.replaceChildren();
   const windows=rows.find(r=>r.platform==='windows');if(windows)edit(windows);
-  if(!rows.length){const empty=document.createElement('p');empty.className='runner-help';empty.textContent='尚未配置测试机，远程工具暂不可用。';list.append(empty);}
+  if(!rows.length){const empty=document.createElement('p');empty.className='runner-help';empty.textContent='尚未配置专用测试机。';list.append(empty);}
   for(const row of rows){
    const item=document.createElement('div');item.className='runner-row';
    const info=document.createElement('div'),title=document.createElement('strong'),detail=document.createElement('span');
@@ -53,12 +53,6 @@ export function initRunners({onOpen,onDesktop,desktopAvailable=()=>true}) {
      const list=await request({action:'list'});return ()=>{rows=list.runners;if(editing===row.id)reset();render();status('已清除测试机，旧连接不能继续使用。');};
     });});actions.append(button);
    }
-   if(onDesktop&&desktopAvailable()&&row.platform==='windows'&&!row.desktopAllowed){
-    const button=document.createElement('button');button.type='button';button.className='btn small';
-    button.textContent='手动关联桌面';button.dataset.runnerAction='desktop';
-    button.onclick=()=>{if(!busy&&desktopAvailable()){dialog.close();onDesktop(row.id);}};
-    actions.append(button);
-   }
    item.append(actions);list.append(item);
   }
  }
@@ -71,7 +65,7 @@ export function initRunners({onOpen,onDesktop,desktopAvailable=()=>true}) {
  async function open(){
   if(busy)return;onOpen();epoch++;reset();rows=[];render();available=false;
   if(!dialog.open)dialog.showModal();
-  await perform(async()=>{const data=await request({action:'list'});return ()=>{rows=data.runners;serviceReady=data.deviceDesktopReady!==false;available=true;render();status(!serviceReady?unavailable:editing?'已保存的电脑可直接开启或撤销桌面授权。':'填写连接信息并保存，桌面授权默认关闭。');};});
+  await perform(async()=>{const data=await request({action:'list'});return ()=>{rows=data.runners;serviceReady=data.deviceDesktopReady!==false;available=true;render();status(!serviceReady?unavailable:editing?'已配置专用测试机。':'填写连接信息并保存。');};});
  }
  $('runners-btn').addEventListener('click',()=>void open());
  $('runners-close').addEventListener('click',()=>dialog.close());
@@ -80,57 +74,18 @@ export function initRunners({onOpen,onDesktop,desktopAvailable=()=>true}) {
   if(reportForm){reportForm.reset();$('runner-report').open=false;}
   $('brand-menu-btn').focus();
  });
- const currentRow=()=>rows.find(r=>r.id===editing);
- const changed=row=>fields.some(k=>$('runner-'+k).value.trim()!==String(row[k]))||
-  !!$('runner-password').value||$('runner-clear-password').checked;
- form.addEventListener('input',event=>{
-  if(!editing||event.target===desktop||!desktop.checked||!changed(currentRow()))return;
-  if(currentRow().desktopAllowed&&!allowOnSave){
-   status('当前电脑仍已授权。保存连接改动后原授权将失效，取消勾选可立即撤销。');
-   return;
-  }
-  desktop.checked=false;allowOnSave=false;
-  status('保存连接改动后，原桌面授权将失效。如需授权新连接，请重新勾选。');
- });
- desktop.addEventListener('change',()=>{
-  if(busy||!available)return;
-  const row=currentRow(),allowed=desktop.checked;
-  allowOnSave=false;
-  if(!row||changed(row)&&allowed){
-   allowOnSave=allowed;
-   status(allowed?'保存连接时将同时开启桌面授权。':'保存连接时不授予桌面操作权限。');
-   return;
-  }
-  if(allowed===!!row.desktopAllowed)return;
-  void perform(async()=>{
-   status(allowed?'正在开启桌面授权…':'正在撤销桌面授权…');
-   try{
-    const {runner}=await request({action:'desktop',id:row.id,desktopAllowed:allowed,desktopVersion:row.desktopVersion});
-    if(runner?.id!==row.id||runner.desktopAllowed!==allowed)throw Error('未能核对桌面授权，请重新打开设置。');
-    return ()=>{
-     Object.assign(row,runner);desktop.checked=allowed;
-     if(!changed(row))render();
-     status(allowed?'已允许 PI Coffee 操作这台电脑。':'已撤销桌面授权，SSH 配置保持不变。');
-    };
-   }catch(error){
-    return ()=>{desktop.checked=!!row.desktopAllowed;status(error.message,true);};
-   }
-  });
- });
  form.addEventListener('submit',event=>{
   event.preventDefault();if(busy||!available)return;
   const runner={...(editing?{id:editing}:{}),name:$('runner-name').value.trim(),host:$('runner-host').value.trim(),port:Number($('runner-port').value),username:$('runner-username').value.trim(),platform:'windows',workdir:$('runner-workdir').value.trim(),password:$('runner-password').value,clearPassword:$('runner-clear-password').checked};
-  const row=currentRow(),authorize=desktop.checked&&allowOnSave;
-  const grant=authorize?{desktopAllowed:true,...(row?{desktopVersion:row.desktopVersion}:{})}:{};
   $('runner-password').value='';
   void perform(async()=>{
    status('正在保存…');
-   await request({action:'save',runner,...grant});
+   await request({action:'save',runner});
    const list=await request({action:'list'});
    return ()=>{
     rows=list.runners;reset();render();
-    if(authorize&&!desktop.checked)status('已保存 SSH 连接，未能确认桌面授权。请核对当前 Host。',true);
-    else status(desktop.checked?'已保存，桌面授权已开启。':'已保存，桌面授权未开启。');
+    serviceReady=list.deviceDesktopReady!==false;
+    status(serviceReady?'已保存专用测试机。':'已保存。'+unavailable);
    };
   });
  });

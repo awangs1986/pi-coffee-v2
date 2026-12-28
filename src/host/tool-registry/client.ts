@@ -2,8 +2,10 @@ import {createHash} from 'node:crypto';
 export interface DesktopEndpoint {registry:true;url:string;token:string;access:'session'}
 const object={type:'object',additionalProperties:false} as const;
 export const fixedTools=[
- {name:'search',annotations:{readOnlyHint:true,openWorldHint:false},description:'Find task capabilities, including tests, remote GUI and work.report for failures. Search before calling.',
-  inputSchema:{...object,properties:{query:{type:'string',minLength:1,maxLength:256},limit:{type:'integer',minimum:1,maximum:5}},required:['query']}},
+ {name:'search',annotations:{readOnlyHint:true,openWorldHint:false},description:'Find tests, remote GUI or work.report. Search each resource separately. Use intent=test without origin for new tests including confirmed loans. Use origin=testing for an explicit dedicated target. For personal help or an active personal project use origin=sshme without intent. For continuation, set resume to its workRef or auto with only user-specified filters. Clarify ambiguous choices before acting. Never substitute a target.',
+  inputSchema:{...object,properties:{query:{type:'string',minLength:1,maxLength:256},limit:{type:'integer',minimum:1,maximum:5},
+    origin:{type:'string',enum:['testing','sshme']},intent:{type:'string',enum:['test','assist']},
+    resume:{type:'string',minLength:1,maxLength:36}},required:['query']}},
  {name:'call',description:'Use the returned handle and arguments. Check the result. Never replay uncertain input.',
   inputSchema:{...object,properties:{handle:{type:'string',maxLength:128},arguments:{type:'object',additionalProperties:true}},required:['handle','arguments']}}
 ];
@@ -27,11 +29,11 @@ export function projectModelReport(report:Record<string,unknown>,supportsImages:
   visualGap:supportsImages?'image_unavailable':'model_image_unsupported',
   next:'Use named controls or OCR. Do not claim to see an image or replay an action.'};
 }
-export async function requestTool(endpoint:DesktopEndpoint,tool:string,args:unknown,signal?:AbortSignal,nativeId?:string|number,supportsImages?:boolean,modelKey?:string){
+export async function requestTool(endpoint:DesktopEndpoint,tool:string,args:unknown,signal?:AbortSignal,nativeId?:string|number,supportsImages?:boolean,modelKey?:string,clientInstance?:string){
  const deadline=AbortSignal.timeout(350000);
- const callId=nativeId===undefined?undefined:createHash('sha256').update(JSON.stringify(nativeId)).digest('hex');
+ const callId=nativeId===undefined?undefined:createHash('sha256').update(JSON.stringify(clientInstance?[clientInstance,nativeId]:nativeId)).digest('hex');
  const response=await fetch(endpoint.url,{method:'POST',redirect:'error',signal:signal?AbortSignal.any([deadline,signal]):deadline,
-  headers:{authorization:'Bearer '+endpoint.token,'content-type':'application/json'},body:JSON.stringify({tool,args,callId,supportsImages,modelKey})});
+  headers:{authorization:'Bearer '+endpoint.token,'content-type':'application/json'},body:JSON.stringify({tool,args,callId,supportsImages,modelKey,clientInstance})});
  if(!response.ok)throw Error('Coffee tools unavailable. Do not repeat pending input.');
  const {image,...report}=await response.json();
  const content:({type:'text';text:string}|{type:'image';data:string;mimeType:string})[]=[{type:'text',text:JSON.stringify(report)}];
@@ -51,8 +53,10 @@ export async function requestTool(endpoint:DesktopEndpoint,tool:string,args:unkn
 }
 
 export type CoffeeEndpoint={assistanceOnly?:boolean;url:string;token:string;dispose?:()=>void;
+ // Host-only notification after the adapter has persisted the native binding.
+ codexBound?:(nativeId:string,emptyPredecessor?:string)=>Promise<void>;
  updateClient?:(status:{ready:boolean;images:boolean})=>void};
-export const workHint='Use Coffee Tools for testing, files and remote GUI. Run tests only on the designated remote machine, never on this Host.';
+export const workHint='Use Coffee Tools for remote tests and GUI. Never test on this Host. Check runner.inspect for current dedicated test policy, independent of personal access. Honor explicit SSH targets. Authorized SSH may use multiple servers concurrently.';
 
 // Codex approves by name. Each entry is restricted to one typed capability,
 // unlike Pi's generic call. Parameters are still loaded through search.
@@ -62,5 +66,16 @@ export const codexTools=[fixedTools[0],...Object.entries(operationNames).map(([n
  name,description:cap+' only. First search for its handle and arguments. Verify results. Never replay uncertain input.',
  inputSchema:fixedTools[1].inputSchema
 }))];
-export const workAssistanceHint='This confirmed SSHME request targets the user computer only. Use Coffee Tools runner.inspect, then runner.exec or runner.transfer. No GUI input or fallback to other machines.';
-export const assistanceHint='For this confirmed SSHME request only, use node "$PI_COFFEE_ASSIST_CLI" inspect, then exec windows|posix|wsl "<command>" or upload|download <workspace-relative> <remote-relative>. Only the selected remote machine. No GUI input via shell or replay.';
+// Retire previously owned instructions if they appear in a resumed native configuration.
+const originalWorkHint='Use Coffee Tools for testing, files and remote GUI. Run tests only on the designated remote machine, never on this Host.';
+const desktopHint='For authorized GUI work use desktop.inspect with window read-only first, then its returned ID with requestControl=true for edits. Use desktop.run with the latest control view. Verify results. Never use shell GUI input, switch machines or replay uncertain actions.';
+const targetGuard='Verify purpose=sshme with inspect before acting. Never read runner configuration, use a test machine or substitute another connection. If unavailable, stop and request /sshme again.';
+export const legacyAssistanceHints=[
+ originalWorkHint,
+ 'Use Coffee Tools for remote tests and GUI. Never test on this Host. Ordinary authorized SSH administration may use multiple servers independently.',
+ 'This confirmed SSHME request targets the user computer only. Search Coffee Tools for runner.inspect, runner.exec or runner.transfer for commands and files. '+targetGuard+' '+desktopHint,
+ 'This confirmed SSHME request targets the user computer only. Use Coffee Tools runner.inspect, then runner.exec or runner.transfer. No GUI input or fallback to other machines.',
+ 'For this confirmed SSHME request only, use node "$PI_COFFEE_ASSIST_CLI" inspect, then exec windows|posix|wsl "<command>" or upload|download <workspace-relative> <remote-relative>. Only the selected remote machine. No GUI input via shell or replay.'
+] as const;
+export const workAssistanceHint='This confirmed SSHME grant applies to personal operations only. Verify purpose=sshme via Coffee Tools runner.inspect. If missing, request /sshme only for that operation. Do not redirect it. This does not restrict independent SSH administration or designated testing. '+desktopHint;
+export const assistanceHint='For this confirmed SSHME request only, use node "$PI_COFFEE_ASSIST_CLI" inspect, exec windows|posix|wsl "<command>" or upload|download <workspace-relative> <remote-relative>. '+targetGuard+' '+desktopHint+' Pass one JSON object or --help to desktop commands. Screenshots are view-only. Use named controls or observed shortcuts.';

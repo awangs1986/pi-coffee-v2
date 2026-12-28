@@ -16,9 +16,14 @@ export function acpAgent(id:AcpEngine,name:string,probe:(ctx:AgentContext)=>Agen
         if(!command)throw Error(name+' not configured');
         const settings=new NativeSettingsStore(join(await options.workspaces.dataRoot(sessionId),id+'-settings.json'));
         const instructions=task.workspaceKind==='chat'?undefined:await options.instructions?.(id==='antigravity'?sessionId:undefined);
-        const session=new AcpSession(id,{...command,env:{...command.env,...env}},cwd,task.nativeBinding,
-          binding=>options.workspaces.setNativeBinding(sessionId,binding),settings,instructions);
-        try{return await session.start();}catch(error){await session.stop();throw error;}
+        const tools=id==='antigravity'&&task.workspaceKind==='project'
+          ?await options.antigravityTools?.(sessionId):undefined;
+        let session:AcpSession|undefined;
+        try{
+          session=new AcpSession(id,{...command,env:{...command.env,...env}},cwd,task.nativeBinding,
+            binding=>options.workspaces.setNativeBinding(sessionId,binding),settings,instructions,tools);
+          return await session.start();
+        }catch(error){if(session)await session.stop();else tools?.dispose?.();throw error;}
       }
     };
   }};

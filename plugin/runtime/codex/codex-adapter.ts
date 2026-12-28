@@ -1,6 +1,10 @@
+import {launchWitness} from '../../../src/host/executor-rollback.js';
+import {scanForkTurns} from './fork-history.js';
+import {preparationFailure} from '../../../src/host/native-launch.js';
+import {nativeModeTemplate} from './mode-template.js';
 import { CodexSubagents } from "./subagents.js";
 import {coffeeOperationPolicy,coffeeInventory,coffeeModelImages} from './coffee-policy.js';
-import {type CoffeeEndpoint,workHint,assistanceHint,workAssistanceHint} from '../../../src/host/tool-registry/client.js';
+import {type CoffeeEndpoint,workHint,assistanceHint,workAssistanceHint,legacyAssistanceHints} from '../../../src/host/tool-registry/client.js';
 import {nativeGui} from '../../../src/shared/desktop-policy.js';
 import {ownedNativeAuditClose} from '../../../src/host/native-audit-process.js';
 import {BackupError} from '../../../src/host/backup.js';
@@ -9,8 +13,8 @@ import {codexStore} from '../../../src/host/codex-recovery.js';
 import {homedir} from 'node:os';
 import type {NativeWriterCustody} from '../../../src/host/native-custody.js';
 import {codexNativeCommand} from './commands.js';
-import {codexGoal} from './goal.js';
-import {assertForkEvidenceBudget,forkHistoryReceipt,FORK_NATIVE_PAGE_BYTES,FORK_NATIVE_PAGE_TURNS} from '../../../src/host/fork-evidence.js';
+import {activateGoal,codexGoal,goalCapability} from './goal.js';
+import {assertForkEvidenceBudget,forkHistoryReceipt} from '../../../src/host/fork-evidence.js';
 import {fileURLToPath} from "node:url";
 import type {MishuSourceContext} from "../../../src/host/mishu-source.js";
 import {LiveRunEvidence} from '../../../src/host/native/live-run-evidence.js';
@@ -44,7 +48,7 @@ import { CodexAppServer, type Json, type Obj, type PendingServerRequest } from "
 import { countMessages, projectTurns, toIso, toolCallOf, toolResultOf, toUserInput } from "./translate.js";
 import { readCodexHistory } from "./history.js";
 import { unknownHistory } from "../../../src/host/native/history-source.js";
-import type { AgentHistoryRead, NativePromptAcceptance } from "../../../src/host/agent-adapter.js";
+import { DeliveryCancelledError, type AgentHistoryRead, type NativeGoal, type NativePromptAcceptance } from "../../../src/host/agent-adapter.js";
 
 export { projectTurns } from "./translate.js";
 
@@ -84,8 +88,10 @@ export const CODEX_QUESTION_INSTRUCTION = 'In this Web client, ask choices with 
   reasoningEffort?: string;
   /** Codex sandbox for the agent's own tools; full access mirrors Pi's Execution Seam (ADR-0005). */
   sandbox?: "read-only" | "workspace-write" | "danger-full-access";
-  /** Automatic Fork preparation only; never carries over to normal task execution. */
+  /** Restrict unattended preparation and isolated, tool-free Chat threads. */
   preparation?:boolean;
+  /** Verified context for this user turn. No MCP transport or Work instructions. */
+  foregroundContext?:(text:string)=>Promise<string>;
   /** `never` runs unattended; `on-request` / `untrusted` route approvals to the browser as confirm dialogs. */
   approvalPolicy?: "never" | "on-request" | "untrusted";
   /** Extra `codex app-server` arguments (e.g. `-c key=value`). */
@@ -110,7 +116,7 @@ const LIST_PAGE_SIZE = 100;
 const MAX_LIST_PAGES = 100;
 
 const codexHistoryObservations=new WeakMap<object,NativeHistoryObservation[]>();
-const codexLaunches=new WeakMap<object,{directory:string;home:string;sqliteHome?:string}>();
+const codexLaunches=new WeakMap<object,{directory:string;home:string;sqliteHome?:string;matches?:PiSession['matchesExecutor']}>();
 export function codexNativeHistoryObservation(subject:object){const rows=codexHistoryObservations.get(subject);return rows?structuredClone(rows):undefined;}
 const codexWriterProvenance=new WeakMap<object,NativeWriterCustody>();
 export function codexFactoryWriterCustody(factory:unknown){return typeof factory==='object'&&factory!==null?codexWriterProvenance.get(factory):undefined;}
@@ -171,10 +177,20 @@ export class CodexSessionFactory implements PiSessionFactory {
 
   private async nativeServer(options:ConstructorParameters<typeof CodexAppServer>[0]):Promise<CodexAppServer>{
     if(!this.options.nativeCustody)return new CodexAppServer(options);
-    const launch=await this.options.nativeCustody.prepare({engine:'codex',executable:options.cliPath,args:options.args,cwd:options.cwd,env:options.env});
+    const matches=!this.options.commandArgs?.length&&options.args?.[0]==='app-server'
+      ?await launchWitness('codex',options.cliPath):undefined;
+    const launch=await this.options.nativeCustody.prepare({engine:'codex',executable:options.cliPath,args:options.args,cwd:options.cwd,env:options.env})
+      .catch(error=>{throw preparationFailure('codex',error);});
     const server=new CodexAppServer({...options,cliPath:process.execPath,args:[launch.cliPath],env:{...options.env,...launch.env}});
-    codexLaunches.set(server,{directory:launch.env.PI_COFFEE_CUSTODY_DIR,home:options.env?.CODEX_HOME??process.env.CODEX_HOME??join(options.env?.HOME??homedir(),'.codex'),sqliteHome:options.env?.CODEX_SQLITE_HOME??process.env.CODEX_SQLITE_HOME});
-    const stop=server.stop.bind(server);server.stop=async()=>{for(const row of codexHistoryObservations.get(server)??[])row.normalCloseRequested=true;await persistNativeNormalClose(server).catch(()=>undefined);await stop();};return server;
+    codexLaunches.set(server,{matches,directory:launch.env.PI_COFFEE_CUSTODY_DIR,home:options.env?.CODEX_HOME??process.env.CODEX_HOME??join(options.env?.HOME??homedir(),'.codex'),sqliteHome:options.env?.CODEX_SQLITE_HOME??process.env.CODEX_SQLITE_HOME});
+    const stop=server.stop.bind(server);
+    let closing:Promise<void>|undefined;
+    server.stop=()=>closing??=(async()=>{
+      for(const row of codexHistoryObservations.get(server)??[])row.normalCloseRequested=true;
+      await persistNativeNormalClose(server).catch(()=>undefined);
+      await stop();
+    })();
+    return server;
   }
 
   /** Owned metadata-only app-server. Never resumes/rebinds a thread or stops
@@ -375,13 +391,26 @@ export class CodexSessionFactory implements PiSessionFactory {
 
   private sessionPolicy(config:Obj):Obj{
     // Preparation never uses MCP. Regular threads retain unrelated integrations.
-    const denied = blockedServers(config, Boolean(this.options.preparation));
+    const denied = blockedServers(config, Boolean(this.options.preparation),!!this.coffee&&!this.coffee.assistanceOnly);
     return {...(this.options.preparation?forkPreparationConfig():desktopConfig),
       ...(denied.length?{mcp_servers:Object.fromEntries(denied.map(name=>[name,{enabled:false}]))}:{})};
   }
 
-  private async createSession(options: { sessionId: string; requireExisting?: boolean }, reconnectId?:string): Promise<PiSession> {
+  /** Single-task handoff. Reuse the reconnect path that never starts a
+   * thread, rewrites the durable mapping or falls back to empty recovery. */
+  async resumeExact(threadId:string,kind:'chat'|'project',models?:PiModels):Promise<PiSession>{
+    if(!UUID_LIKE.test(threadId)||this.options.preparation||this.server||this.connecting||this.creating)
+      throw Error('Dedicated Codex executor required');
+    return this.createSession({sessionId:threadId,requireExisting:true},threadId,{kind,models});
+  }
+
+  private async createSession(options: { sessionId: string; requireExisting?: boolean }, reconnectId?:string,
+      handoff?:{kind:'chat'|'project';models?:PiModels}): Promise<PiSession> {
     const server = await this.connection();
+    if(handoff?.kind==='project'&&(!this.coffee||this.coffee.assistanceOnly)||handoff?.kind==='chat'&&this.coffee&&!this.coffee.assistanceOnly)
+      throw Error('Wrong Codex tool scope');
+    // Only this process's endpoint may observe a successful empty-thread swap.
+    const codexBound=this.options.onBound?this.coffee?.codexBound:undefined;
     const mapping = await this.loadMapping();
     const known = reconnectId ?? (options.requireExisting ? options.sessionId : mapping.get(options.sessionId) ?? options.sessionId);
     const preferences=await this.readPreferences(known),{preset}=preferences;
@@ -390,7 +419,7 @@ export class CodexSessionFactory implements PiSessionFactory {
     const effective=await checkedRuntimeConfig(server,this.options.cwd);
     {
       const configured=effective.developer_instructions;
-      const owned=new Set([workHint,assistanceHint,workAssistanceHint]);
+      const owned=new Set([workHint,assistanceHint,workAssistanceHint,...legacyAssistanceHints]);
       const clean=(value:unknown)=>typeof value==='string'?value.replaceAll(CODEX_QUESTION_INSTRUCTION,'')
         .split(/\r?\n/).filter(line=>!owned.has(line.trim())).join('\n').trim():undefined;
       developerInstructions=[clean(configured),clean(await this.options.instructions?.()),
@@ -419,7 +448,7 @@ export class CodexSessionFactory implements PiSessionFactory {
       return await this.options.allowEmptyRecovery?.()===true;
     };
     if (UUID_LIKE.test(known)) {
-      const owned = await this.ownsThread(server, known).catch(async(error) => {
+      const owned = await this.ownsThread(server, known,handoff ? handoff.models??null : undefined).catch(async(error) => {
         if(await missingEmpty(error)){recoveringEmpty=true;return undefined;}
         if (reconnectId!==undefined||options.requireExisting) throw new Error("Native conversation is unavailable. Its binding and local files were retained; create a new task if the native history was never saved.");
         if (mapping.has(options.sessionId)) throw error;
@@ -453,7 +482,14 @@ export class CodexSessionFactory implements PiSessionFactory {
     }
     if(this.options.protectedProvider&&response.modelProvider!==this.options.protectedProvider)throw Error('Native Codex provider is outside the protected transport');
     const thread = response.thread as Obj;
+    if (this.options.foregroundContext && (!this.options.preparation ||
+        response.approvalPolicy !== 'never' || (response.sandbox as Obj)?.type !== 'readOnly' ||
+        typeof thread.cwd !== 'string' || resolve(thread.cwd) !== resolve(this.options.cwd) ||
+        typeof response.model !== 'string' || !response.model || (thread.model && thread.model !== response.model)))
+      throw Error('Restricted Chat settings not confirmed by the native thread');
     if(reconnectId!==undefined&&thread.id!==reconnectId)throw Error('Codex returned a different thread during reconnection');
+    if(handoff&&(thread.cwd!==this.options.cwd||response.cwd!==this.options.cwd||(thread.status as Obj)?.type!=='idle'))
+      throw Error('Codex did not confirm the idle workspace');
     const session = new CodexSession(server, String(thread.id), {
       allowedModels:this.options.allowedModels,
       freshEmpty:!resumed||preferences.emptyContext===true&&(!this.options.allowEmptyRecovery||await this.options.allowEmptyRecovery()),
@@ -464,18 +500,21 @@ export class CodexSessionFactory implements PiSessionFactory {
       developerInstructions,
       sandbox:this.options.sandbox,
       preparation:this.options.preparation,
+      foregroundContext:this.options.foregroundContext,
       preparationConfig,
       workTools:!!this.coffee&&!this.coffee.assistanceOnly,
       updateClient:this.coffee?.assistanceOnly?undefined:this.coffee?.updateClient,
       mishuContext:this.options.preparation?undefined:this.options.mishuContext,
       savePreferences:(id,values)=>this.savePreferences(id,values),
       rebind:async(id)=>{await this.remember(options.sessionId,id);await this.options.onBound?.(options.sessionId,id);},
+      codexBound,
       model: typeof response.model === "string" ? response.model : resumed?preferences.model:this.options.model,
       reasoningEffort: typeof response.reasoningEffort === "string" ? response.reasoningEffort : resumed?preferences.reasoningEffort:this.options.reasoningEffort,
       approvalPolicy: this.options.approvalPolicy ?? "never",
       rateLimits: () => this.readRateLimits(),
     });
-    const history=session.getHistory.bind(session);session.getHistory=async()=>{const result=await history(),launch=codexLaunches.get(server);if(launch&&this.options.nativeCustody?.groupLock){try{
+    session.matchesExecutor=codexLaunches.get(server)?.matches;
+    const history=session.getHistory.bind(session);session.getHistory=async()=>{const result=await history(!!handoff),launch=codexLaunches.get(server);if(launch&&this.options.nativeCustody?.groupLock){try{
       const metadata=await server.request('thread/read',{threadId:session.threadId,includeTurns:false}) as Obj,observed=metadata.thread as Obj;
       if(observed.id!==session.threadId||typeof observed.path!=='string')throw Error('Native history identity missing');
       const roots=await codexStore({operation:'roots',home:resolve(launch.home),environmentSqliteHome:launch.sqliteHome});
@@ -484,7 +523,13 @@ export class CodexSessionFactory implements PiSessionFactory {
     }catch{/* Optional witness failure never changes native history. */}}return result;};
     session.absorbThread(thread);
     await session.checkCoffeeClient();
-    try { if(reconnectId===undefined)await this.options.onBound?.(options.sessionId,String(thread.id)); }
+    try {
+      if(handoff?.kind==='project'&&!session.toolInventoryReady)throw Error('Codex tool inventory unavailable');
+      if(reconnectId===undefined){
+        await this.options.onBound?.(options.sessionId,String(thread.id));
+        if(typeof thread.id==='string'&&UUID_LIKE.test(thread.id))await codexBound?.(thread.id,recoveringEmpty?known:undefined);
+      }
+    }
     catch(error){ await session.stop(); throw error; }
     // The process can exit during discovery or persistence, before the Host
     // subscribes to exit events. Resume the exact idle binding at most once.
@@ -548,34 +593,15 @@ export class CodexSessionFactory implements PiSessionFactory {
   async inspectForkSource(id:string){
     this.listingReads++;try{
     const server=await this.connection();
-    const result=await server.request('thread/read',{threadId:id,includeTurns:false}) as Obj;
-    const thread=result.thread as Obj|undefined;
-    if(!thread||thread.id!==id||typeof thread.cwd!=='string'||resolve(thread.cwd)!==resolve(this.options.cwd)||!['idle','notLoaded'].includes(String((thread.status as Obj)?.type)))throw Error('Fork source is not provably idle and owned');
-    if(Buffer.byteLength(JSON.stringify(thread))>FORK_NATIVE_PAGE_BYTES)throw Error('Native Fork metadata exceeds its 32 MiB read budget');
-    const entries:import('../../../src/shared/protocol.js').HistoryEntry[]=[];let cursor:string|undefined,bytes=0,projectedBytes=0;const seen=new Set<string>();
-    for(let page=0;page<MAX_LIST_PAGES*LIST_PAGE_SIZE/FORK_NATIVE_PAGE_TURNS;page++){
-      const result=await server.request('thread/turns/list',{threadId:id,limit:FORK_NATIVE_PAGE_TURNS,sortDirection:'asc',itemsView:'full',...(cursor?{cursor}:{})}) as Obj;
-      if(!Array.isArray(result.data))throw Error('Native Fork history is unavailable');
-      const pageBytes=Buffer.byteLength(JSON.stringify(result.data));
-      if(pageBytes>FORK_NATIVE_PAGE_BYTES)throw Error('Native Fork history page exceeds its 32 MiB read budget; original history is retained');
-      bytes+=pageBytes;assertForkEvidenceBudget(bytes);
-      const turns=result.data as Obj[];
-      for(const turn of turns){
-        if(!['completed','failed','interrupted'].includes(String(turn.status)))throw Error('Source has running work');
-        for(const item of (Array.isArray(turn.items)?turn.items:[]) as Obj[]){
-          if(item.status==='inProgress')throw Error('Source tool work is active');
-          if(item.type==='commandExecution'&&(item.status==='inProgress'||item.processId&&item.exitCode==null))throw Error('Source background work is active');
-          if(item.type==='collabAgentToolCall'&&Object.values((item.agentsStates??{}) as Obj).some(child=>!['completed','shutdown'].includes(String((child as Obj)?.status))))throw Error('Source child work is active or unknown');
-        }
+    const entries:import('../../../src/shared/protocol.js').HistoryEntry[]=[];
+    let projectedBytes=0;
+    const thread=await scanForkTurns(server,id,this.options.cwd,'source',turn=>{
+      for(const entry of projectTurns([turn])){
+        projectedBytes+=Buffer.byteLength(JSON.stringify(entry))+1;
+        assertForkEvidenceBudget(projectedBytes);
+        entries.push(entry);
       }
-      for(const entry of projectTurns(turns)){projectedBytes+=Buffer.byteLength(JSON.stringify(entry))+1;assertForkEvidenceBudget(projectedBytes);entries.push(entry);}
-      if(result.nextCursor==null){cursor=undefined;break;}
-      if(typeof result.nextCursor!=='string'||!result.nextCursor||seen.has(result.nextCursor))throw Error('Native Fork history cursor did not advance');
-      cursor=result.nextCursor;seen.add(cursor);
-    }
-    if(cursor)throw Error('Native Fork history exceeds its page budget');
-    const after=(await server.request('thread/read',{threadId:id,includeTurns:false}) as Obj).thread as Obj;
-    if(!after||after.id!==id||after.updatedAt!==thread.updatedAt||!['idle','notLoaded'].includes(String((after.status as Obj)?.type)))throw Error('Source changed during Fork snapshot');
+    });
     const history={entries,leafId:entries.at(-1)?.id??null};forkHistoryReceipt(history);
     const preferences=await this.readPreferences(id);
     const model=preferences.model??(typeof thread.model==='string'?thread.model:undefined);
@@ -639,9 +665,13 @@ export class CodexSessionFactory implements PiSessionFactory {
     return true;
   }
 
-  private async ownsThread(server: CodexAppServer, threadId: string): Promise<boolean> {
+  private async ownsThread(server: CodexAppServer, threadId: string,expected?:PiModels|null): Promise<boolean> {
     const result = await server.request("thread/read", { threadId, includeTurns: false }) as Obj;
     const thread = result.thread as Obj | undefined;
+    if(expected!==undefined&&(thread?.id!==threadId||thread.cwd!==this.options.cwd||
+       !['idle','notLoaded'].includes(String((thread.status as Obj)?.type))||
+       expected&&thread.model!=null&&thread.model!==expected.current?.id||
+       expected&&thread.reasoningEffort!=null&&thread.reasoningEffort!==expected.thinkingLevel))return false;
     return typeof thread?.cwd === "string" && resolve(thread.cwd) === resolve(this.options.cwd);
   }
 
@@ -706,7 +736,7 @@ function forkPreparationConfig():Obj {
 const desktopFlags=['computer_use','browser_use','remote_control'] as const;
 const desktopConfig:Obj=Object.fromEntries(desktopFlags.map(flag=>['features.'+flag,false]));
 
-function blockedServers(config:Obj,all=false):string[]{
+function blockedServers(config:Obj,all=false,workTools=false):string[]{
   const entries=config.mcp_servers;
   if(entries===undefined||entries===null)return [];
   if(typeof entries!=='object'||Array.isArray(entries))throw Error('desktop_policy_unverified');
@@ -714,7 +744,10 @@ function blockedServers(config:Obj,all=false):string[]{
     if(all)return true;
     const server=value as Obj;
     if(server?.enabled===false)return false;
-    return [key,server?.url,server?.command,...(Array.isArray(server?.args)?server.args:[])].some(nativeGui);
+    if(!workTools&&key==='coffee_tools')return true;
+    const declared=server?.tools&&typeof server.tools==='object'?Object.keys(server.tools):[];
+    return [key,server?.url,server?.command,...(Array.isArray(server?.args)?server.args:[]),
+      ...(Array.isArray(server?.enabled_tools)?server.enabled_tools:[]),...declared].some(nativeGui);
   }).map(([key])=>key);
 }
 
@@ -751,10 +784,12 @@ interface CodexSessionSettings {
   sandbox?:string;
   preparation?:boolean;
   preparationConfig:Obj;
+  foregroundContext?:(text:string)=>Promise<string>;
   workTools?:boolean;
   updateClient?:CoffeeEndpoint['updateClient'];
   savePreferences:(id:string,preferences:CodexPreferences)=>Promise<void>;
   rebind:(id:string)=>Promise<void>;
+  codexBound?:CoffeeEndpoint['codexBound'];
   cwd: string;
   model?: string;
   reasoningEffort?: string;
@@ -763,8 +798,22 @@ interface CodexSessionSettings {
   rateLimits?: () => Promise<RateLimits | undefined>;
 }
 
+// One parent launch. A Stop waiting for its native ID must never move on to
+// the next launch, a child thread, or another subscriber of the same process.
+interface TurnLaunch {
+  threadId:string;
+  revision:number;
+  sent:boolean;
+  cancelled:boolean;
+  stop?:Promise<void>;
+  observedId?:string;
+  assistanceNotice?:boolean;
+  stopWhenKnown?:(turnId?:string)=>void;
+}
+
 class CodexSession implements PiSession {
-  private readonly children = new CodexSubagents(count => this.emit({type:'subagent_count',count}));
+  matchesExecutor?:PiSession['matchesExecutor'];
+  private readonly children = new CodexSubagents((count, subagents) => this.emit({type:'subagent_count',count,subagents}));
   private readonly tracking=new LiveRunEvidence('codex',()=>this.threadId);
   readRunEvidence(runId?:string){return this.tracking.read(runId);}
   private readonly server: CodexAppServer;
@@ -778,8 +827,28 @@ class CodexSession implements PiSession {
   private speed:CodexSpeed;
   private planMode=false;
   private turnInstructions?:string;
+  private assistanceContext=false;
+  // A resumed native thread may still carry 2.0.7's personal-session pause
+  // notice. No history scan or authorization inference is needed.
+  private refreshWorkPolicy:boolean;
+  // A same-mode turn/start can ACK developer_instructions without emitting
+  // them to the model. Give each confirmed request its own application
+  // context. This label conveys no permission; only the Host owns the grant.
+  private sshmeContext(launch:TurnLaunch):Obj{
+    const active=this.turnInstructions===assistanceHint||this.turnInstructions===workAssistanceHint;
+    const ended=!active&&this.assistanceContext;
+    const refresh=this.refreshWorkPolicy||ended&&this.settings.workTools;
+    if(!active&&!ended&&!refresh)return {};
+    launch.assistanceNotice=active;
+    const value=[
+      refresh?'Personal SSHME status does not determine dedicated testing policy. This supersedes old Coffee pauses tied to personal access only. Respect current restrictions. For a dedicated test check Coffee Tools runner.inspect (intent=test, origin=testing). Never test on this Host.':undefined,
+      ended?'SSHME authorization ended for the previous personal operation. Do not reuse its target or saved login. Request /sshme only for personal access.':undefined,
+      active?'Only for the immediately following input ('+randomUUID().slice(0,8)+'). '+this.turnInstructions:undefined,
+    ].filter(Boolean).join(' ');
+    return {additionalContext:{pi_coffee_sshme:{kind:'application',value}}};
+  }
   private readonly nativeModeInstructions=new Map<string,string>();
-  private nativeInstructionWaiter?:{mode:string;resolve:(text:string)=>void};
+  private readonly modeLookups=new Map<string,Promise<string>>();
 
   private model?: string;
   private coffeeReady=false;
@@ -790,6 +859,9 @@ class CodexSession implements PiSession {
   private readonly asyncQuestionItems=new Set<string>();
   private sessionName?: string;
   private activeTurnId?: string;
+  private starting?:TurnLaunch;
+  private interrupting?:{threadId:string;turnId:string;done:Promise<void>};
+  private goalStarted?: (turnId:string)=>void;
   private turnRevision = 0;
   private streaming = false;
   private goal?:import('../../../src/shared/protocol.js').GoalState|null;
@@ -811,6 +883,7 @@ class CodexSession implements PiSession {
   private readonly cwd: string;
 
   constructor(server: CodexAppServer, threadId: string, settings: CodexSessionSettings) {
+    this.refreshWorkPolicy=!!settings.workTools&&!settings.freshEmpty;
     this.settings=settings;this.preset=settings.preset;this.speed=settings.speed;this.planMode=settings.planMode===true;
     this.server = server;
     this.cwd = settings.cwd;
@@ -836,6 +909,8 @@ class CodexSession implements PiSession {
     const status = thread.status as Obj | undefined;
     this.streaming = status?.type === "active";
   }
+
+  get toolInventoryReady(){return this.coffeeReady;}
 
   async checkCoffeeClient():Promise<void>{
     if(!this.settings.workTools)return;
@@ -864,39 +939,54 @@ class CodexSession implements PiSession {
   async setTurnInstructions(instructions?:string,assistance=false):Promise<void> {
     if(assistance)instructions=this.settings.workTools?workAssistanceHint:assistanceHint;
     if(this.streaming)throw Error('Cannot change turn instructions during a running Codex turn');
-    if(instructions)await this.ensureNativeModeInstructions();
+    this.turnInstructions=undefined;
+    if(instructions){
+      try{await this.ensureNativeModeInstructions();}
+      catch(error){
+        if(assistance)throw Error('SSHME 请求未发送到 Codex，未执行远程操作。请重新发起 /sshme。'+(error instanceof Error?error.message:'Native mode lookup failed'));
+        throw error;
+      }
+    }
     this.turnInstructions=instructions;
   }
 
-  private nativeModeKey():string {return `${this.model}:${this.planMode?'plan':'default'}`;}
+  private nativeModeKey():string {return JSON.stringify([this.model,this.planMode,this.effort,this.preset]);}
 
   private async ensureNativeModeInstructions():Promise<void> {
-    const key=this.nativeModeKey();if(this.nativeModeInstructions.has(key))return;
+    const key=this.nativeModeKey();
+    if(this.nativeModeInstructions.has(key))return;
     if(!this.model)throw Error('Native Codex model unavailable for optional turn instructions');
-    const mode=this.planMode?'plan':'default';
-    const settings={model:this.model,reasoning_effort:this.effort??null};
-    // settings/update emits the resolved native template through settings/updated.
-    // No user turn runs between these two updates; model, mode and effort stay fixed.
-    // A no-op update emits no notification, so first clear only this mode's slot.
-    await this.server.request('thread/settings/update',{threadId:this.threadId,collaborationMode:{mode,settings:{...settings,developer_instructions:''}}},2500);
-    let timer:ReturnType<typeof setTimeout>|undefined;
-    const resolved=new Promise<string>((resolve,reject)=>{
-      timer=setTimeout(()=>reject(Error('Native Codex mode instructions unavailable')),2500);
-      this.nativeInstructionWaiter={mode,resolve};
-    });
-    // Attach a rejection observer before waiting on the RPC response.
-    resolved.catch(()=>undefined);
-    try {
-      await this.server.request('thread/settings/update',{threadId:this.threadId,collaborationMode:{mode,settings:{...settings,developer_instructions:null}}},2500);
-      this.nativeModeInstructions.set(key,await resolved);
-    }finally{clearTimeout(timer);this.nativeInstructionWaiter=undefined;}
+    let lookup=this.modeLookups.get(key);
+    if(!lookup){
+      const model=this.model,mode=this.planMode?'plan':'default',effort=this.effort,preset=this.preset;
+      lookup=checkedRuntimeConfig(this.server,this.cwd).then(config=>{
+        // Nested MCP overrides replace transport tables on Codex 0.177.3.
+        // Even a disabled entry must parse. Supply an inert local transport,
+        // never copy a real endpoint, authentication fields or environment.
+        const disabled=Object.fromEntries(blockedServers(config,true).map(name=>[name,{
+          enabled:false,command:process.execPath,args:['--version'],
+        }]));
+        return nativeModeTemplate(this.server,{
+          threadId:this.threadId,cwd:this.cwd,model,mode,effort,
+          config:{...nativeThreadConfig(preset),...forkPreparationConfig(),mcp_servers:disabled},
+        });
+      });
+      this.modeLookups.set(key,lookup);
+    }
+    try{
+      const template=await lookup;
+      if(this.stopped||this.nativeModeKey()!==key)throw Error('Codex mode changed during lookup');
+      this.nativeModeInstructions.set(key,template);
+    }finally{if(this.modeLookups.get(key)===lookup)this.modeLookups.delete(key);}
   }
 
   private turnOverrides(): Obj {
+    const template=this.turnInstructions?this.nativeModeInstructions.get(this.nativeModeKey()):undefined;
+    if(this.turnInstructions&&!template)throw Error('Codex mode changed before delivery');
     return {
       // Explicit standard clears any native/global Fast default for this task.
       serviceTier:this.speed==='fast'?'fast':'default',
-      ...(this.model?{collaborationMode:{mode:this.planMode?'plan':'default',settings:{model:this.model,reasoning_effort:this.effort??null,developer_instructions:this.turnInstructions?this.nativeModeInstructions.get(this.nativeModeKey())+'\n\n'+this.turnInstructions:null}}}:{}),
+      ...(this.model?{collaborationMode:{mode:this.planMode?'plan':'default',settings:{model:this.model,reasoning_effort:this.effort??null,developer_instructions:this.turnInstructions?template+'\n\n'+this.turnInstructions:null}}}:{}),
       ...(this.model === undefined ? {} : { model: this.model }),
       ...(this.effort === undefined ? {} : { effort: this.effort }),
     };
@@ -905,7 +995,7 @@ class CodexSession implements PiSession {
   private async input(text: string, images?: ImageInput[]): Promise<Json[]> {
     if(/^\/[a-z][a-z0-9-]*(?:\s|$)/i.test(text.trim()))throw Error("Native command cannot be sent as conversational input");
     const input=toUserInput(text,images);
-    const mention=codexSkillMention(text);
+    const mention=this.settings.foregroundContext ? undefined : codexSkillMention(text);
     if(mention){
       const matches=(await codexSkills(this.server,this.cwd)).filter(skill=>skill.name===mention);
       if(matches.length===1)input.push({type:'skill',name:matches[0].name,path:matches[0].path});
@@ -940,10 +1030,49 @@ class CodexSession implements PiSession {
     this.settings.mishuRoleApplied=true;return {};
   }
 
+  goalCapability() {
+    return goalCapability(this.server,this.threadId);
+  }
+
+  async startGoal(goal:NativeGoal) {
+    if (this.settings.foregroundContext || this.settings.preparation || this.asyncQuestion || this.threadId!==goal.binding)
+      throw Error('Native goals are unavailable for this session');
+    const receipt=await this.startTurn(goal.prompt,undefined,goal);
+    if (!receipt) throw Error('Native goal turn unconfirmed');
+    return receipt;
+  }
+
   async prompt(text: string, images?: ImageInput[]): Promise<NativePromptAcceptance | undefined> {
+    return this.startTurn(text,images);
+  }
+
+  private async startTurn(text:string,images?:ImageInput[],goal?:NativeGoal):Promise<NativePromptAcceptance|undefined> {
+    if(this.starting||this.activeTurnId)throw new DeliveryCancelledError('A Codex turn is already starting or running; no new input sent');
+    const launch:TurnLaunch={threadId:this.threadId,revision:this.turnRevision,sent:false,cancelled:false};
+    this.starting=launch;
+    try{return await this.prepareTurn(launch,text,images,goal);}
+    catch(error){
+      if(launch.cancelled&&!launch.sent)throw new DeliveryCancelledError();
+      throw error;
+    }finally{
+      if(this.starting===launch){
+        this.starting=undefined;
+        launch.stopWhenKnown?.(); // Native rejection, missing ID or ambiguous start.
+      }
+    }
+  }
+
+  private async prepareTurn(launch:TurnLaunch,text:string,images?:ImageInput[],goal?:NativeGoal):Promise<NativePromptAcceptance|undefined> {
+    const assertCurrent=()=>{
+      if(!launch.cancelled&&!this.stopped&&this.starting===launch&&this.threadId===launch.threadId&&this.turnRevision===launch.revision)return;
+      if(launch.sent)throw Error('Codex launch changed after dispatch; outcome unconfirmed');
+      throw new DeliveryCancelledError('Codex turn cancelled or changed before native delivery');
+    };
     const effective=await checkedRuntimeConfig(this.server,this.cwd);
+    assertCurrent();
     const blocked=this.settings.preparationConfig?.mcp_servers as Obj|undefined;
-    if(blockedServers(effective).some(key=>(blocked?.[key] as Obj)?.enabled!==false))throw Error('desktop_policy_unverified');
+    if(blockedServers(effective,!!this.settings.foregroundContext,this.settings.workTools).some(key=>(blocked?.[key] as Obj)?.enabled!==false))throw Error('desktop_policy_unverified');
+    if(this.settings.foregroundContext && text.trimStart().startsWith('/')) throw Error('Native commands unavailable in restricted Chat');
     if(this.settings.allowedModels&&!this.settings.allowedModels.includes(this.model??''))throw Error('Choose a model enrolled in the protected provider transport');
     const command=/^\/(review|init|plan|recap)(?:\s+([\s\S]*))?$/.exec(text.trim());
     if(/^\/[a-z][a-z0-9-]*(?:\s|$)/i.test(text.trim())&&!command)throw Error("Native command requires the Web command dispatcher; no prompt was sent");
@@ -956,38 +1085,84 @@ class CodexSession implements PiSession {
     }
 
     if(this.asyncQuestion&&!this.asyncQuestion.resuming)throw new Error('Answer or cancel the pending question before continuing');
+    assertCurrent();
     const sourceOverrides=await this.refreshMishuContext();
-    if(this.turnInstructions)await this.ensureNativeModeInstructions();
+    if(this.turnInstructions || this.settings.foregroundContext)await this.ensureNativeModeInstructions();
+    assertCurrent();
     this.nativeInputSeen=true;
     await this.updatePreferences({});
+    assertCurrent();
     if(command?.[1]==='review'){
       await this.server.request('thread/resume',{threadId:this.threadId,excludeTurns:true,cwd:this.cwd,model:this.model??null,serviceTier:this.speed==='fast'?'fast':'default',approvalPolicy:this.settings.approvalPolicy,...(this.settings.sandbox?{sandbox:this.settings.sandbox}:{}),config:{...nativeThreadConfig(this.preset),...this.settings.preparationConfig,...(this.effort?{model_reasoning_effort:this.effort}:{})}});
       await this.checkCoffeeClient();
     }
-    const revision = this.turnRevision;
+    if(this.settings.foregroundContext) this.turnInstructions = await this.settings.foregroundContext(text);
+    const input = command?.[1]==='review' ? [] : await this.input(text,images);
+    assertCurrent();
+    if (goal) {
+      // Goal activation can start native work before the explicit turn RPC.
+      launch.sent=true;
+      let started:string|undefined;
+      this.goalStarted=id=>{started??=id;};
+      try {
+        const automatic=await activateGoal(this.server,goal,()=>({thread:this.threadId,revision:this.turnRevision,
+          idle:!launch.cancelled && !this.stopped && !this.streaming && !this.activeTurnId && !this.asyncQuestion,started}),value=>{
+          // Preserve newer notifications such as a native block or completion.
+          if (this.goal?.objective!==goal.objective) this.observeGoal(value);
+        });
+        if (automatic) return automatic;
+      } finally {this.goalStarted=undefined;}
+    }
+    const context=command?.[1]==='review'?{}:this.sshmeContext(launch);
+    assertCurrent();
+    launch.sent=true;
     const result = command?.[1]==='review'
-      ? await this.server.request('review/start',{threadId:this.threadId,delivery:'inline',target:command[2]?{type:'custom',instructions:command[2]}:{type:'uncommittedChanges'}}) as Obj
+      ? await this.server.request('review/start',{threadId:this.threadId,delivery:'inline',target:command[2]?{type:'custom',instructions:command[2]}:{type:'uncommittedChanges'}},30000) as Obj
       : await this.server.request("turn/start", {
       threadId: this.threadId,
-      input: await this.input(text, images),
+      input,
       ...this.turnOverrides(),
+      ...context,
       ...sourceOverrides,
       ...(this.settings.preparation?{sandboxPolicy:{type:'readOnly',networkAccess:false},approvalPolicy:'never'}:{}),
-    }) as Obj;
-    const turn = result.turn as Obj | undefined;
-    if (typeof turn?.id !== 'string' || !/^[a-zA-Z0-9._:-]{1,128}$/.test(turn.id)) return;
-    if (revision === this.turnRevision) {this.activeTurnId = turn.id;this.tracking.start(turn.id);}
+    },30000) as Obj;
+    const turn = result?.turn as Obj | undefined;
+    if (typeof turn?.id !== 'string' || !/^[a-zA-Z0-9._:-]{1,128}$/.test(turn.id)) {
+      // A matching start event may already have supplied the ID. Otherwise
+      // do not retain the Host reservation on an empty RPC response.
+      if(launch.observedId)return {nativeRunId:launch.observedId};
+      throw Error('Codex start unconfirmed: missing native turn ID. Check history before retrying.');
+    }
+    if(this.starting===launch&&launch.revision===this.turnRevision&&launch.threadId===this.threadId&&!this.stopped)this.bindTurn(turn.id);
     return {nativeRunId:turn.id};
+  }
+
+  private bindTurn(turnId:string) {
+    this.activeTurnId=turnId;
+    this.tracking.start(turnId);
+    const launch=this.starting;
+    if(launch?.sent&&launch.threadId===this.threadId&&launch.revision===this.turnRevision){
+      // Only consume the notice once native dispatch is confirmed.
+      if(launch.assistanceNotice!==undefined){
+        this.refreshWorkPolicy=false;
+        this.assistanceContext=launch.assistanceNotice;
+      }
+      launch.observedId=turnId;
+      this.starting=undefined;
+      launch.stopWhenKnown?.(turnId);
+    }
   }
 
   async steer(text: string, images?: ImageInput[]): Promise<void> {
     if(this.asyncQuestion)throw new Error('Answer or cancel the pending question before inserting another instruction');
-    if (this.activeTurnId === undefined) { await this.prompt(text, images); return; }
-    await this.server.request("turn/steer", {
-      threadId: this.threadId,
-      input: await this.input(text, images),
-      expectedTurnId: this.activeTurnId,
-    });
+    const threadId=this.threadId,turnId=this.activeTurnId;
+    if(!turnId||this.stopped||this.interrupting||this.starting)throw new DeliveryCancelledError('No confirmed active Codex turn; instruction not sent');
+    const input=await this.input(text,images);
+    if(this.threadId!==threadId||this.activeTurnId!==turnId||this.stopped||this.interrupting||this.asyncQuestion)
+      throw new DeliveryCancelledError('Codex turn changed before steering; instruction not sent');
+    const receipt=await this.server.request("turn/steer",{threadId,input,expectedTurnId:turnId},15000) as Obj;
+    if(receipt?.turnId!==turnId)throw Error('Codex steering receipt unconfirmed; inspect the original turn');
+    if(this.threadId!==threadId||this.activeTurnId!==turnId||this.stopped)return;
     this.emit({ type: "queue_update", steering: [text], followUp: this.followUps.map((item) => item.text) });
   }
 
@@ -1001,14 +1176,65 @@ class CodexSession implements PiSession {
 
   async abort(): Promise<void> {
     this.followUps.length = 0;
+    const launch=this.starting;
+    if(launch)launch.cancelled=true;
+    // A notification predating our dispatch cannot belong to this request.
+    if(launch&&this.activeTurnId)throw Error('Codex Stop unconfirmed: a different turn started during preparation');
     const question=this.asyncQuestion;this.asyncQuestion=undefined;
     if(question){question.reject(new Error('Question cancelled'));this.questions.clear();}
-    if(question&&this.activeTurnId===undefined){this.streaming=false;this.emit({type:'agent_settled'});return;}
-    if (this.activeTurnId === undefined) return;
-    await this.server.request("turn/interrupt", { threadId: this.threadId, turnId: this.activeTurnId });
+    if(this.activeTurnId)return this.interruptTurn(this.threadId,this.activeTurnId);
+    if(launch?.sent){
+      // Either the matching turn/start receipt or the parent turn/started
+      // notification can supply the ID. Neither an RPC write nor a child
+      // notification confirms Stop. A missing ID must stay unconfirmed.
+      return launch.stop??=new Promise<void>((resolve,reject)=>{
+        launch.stopWhenKnown=id=>id?resolve(this.interruptTurn(launch.threadId,id)):
+          reject(Error('Codex Stop unconfirmed: no matching native turn ID'));
+      });
+    }
+    if(question){this.streaming=false;this.emit({type:'agent_settled',aborted:true});return;}
+    if(this.streaming)throw Error('Codex Stop unconfirmed: no active native turn ID');
+  }
+
+  private interruptTurn(threadId:string,turnId:string):Promise<void>{
+    if(this.stopped||this.threadId!==threadId||this.activeTurnId!==turnId)
+      return Promise.reject(Error('Codex Stop unconfirmed: target changed'));
+    const previous=this.interrupting;
+    if(previous?.threadId===threadId&&previous.turnId===turnId)return previous.done;
+    const done=this.server.request('turn/interrupt',{threadId,turnId},10000).then(receipt=>{
+      if(!receipt||typeof receipt!=='object'||Array.isArray(receipt)||
+          ((receipt as Obj).turnId!==undefined&&(receipt as Obj).turnId!==turnId))throw Error('Codex Stop receipt unconfirmed');
+    });
+    this.interrupting={threadId,turnId,done};
+    return done;
+  }
+
+  probeBackgroundState() {
+    // An idle thread header does not rule out earlier detached commands.
+    return {known:false,active:this.children.count};
   }
 
   async backgroundState():Promise<{known:boolean;active:number}> {
+    if(this.settings.preparation){
+      // A temporary Handoff thread can inherit the entire source. Recheck
+      // activity page by page without loading a second copy of that history.
+      const id=this.threadId, revision=this.turnRevision;
+      let sawTurn=false;
+      try {
+        await scanForkTurns(this.server,id,this.cwd,'preparation',()=>{sawTurn=true;});
+      } catch (error) {
+        // Only an unused, restricted secretary can switch back before Codex
+        // materializes its first page. Fork scans and partial reads must fail.
+        if(!this.settings.foregroundContext||sawTurn||!this.knownEmptyHistory(error))throw error;
+        const response=await this.server.request('thread/read',{threadId:id,includeTurns:true}) as Obj;
+        const thread=response.thread as Obj|undefined;
+        if(!thread||thread.id!==id||typeof thread.cwd!=='string'||resolve(thread.cwd)!==resolve(this.cwd)||
+           (thread.status as Obj)?.type!=='idle'||!Array.isArray(thread.turns)||thread.turns.length||
+           this.threadId!==id||this.turnRevision!==revision||this.nativeInputSeen||this.streaming||
+           this.activeTurnId||this.children.count||!this.server.alive)throw error;
+      }
+      return {known:true,active:this.streaming?1:0};
+    }
     const result=await this.server.request("thread/read",{threadId:this.threadId,includeTurns:true}) as Obj;
     const thread=result.thread as Obj;
     let active=this.streaming?1:0,known=(thread.status as Obj)?.type==="idle";
@@ -1036,6 +1262,7 @@ class CodexSession implements PiSession {
     return {
       isStreaming: this.streaming,
       runningSubagents: this.children.count,
+      subagents: this.children.details,
       messageCount: this.messageCount,
       ...(this.sessionName === undefined ? {} : { sessionName: this.sessionName }),
     };
@@ -1045,12 +1272,19 @@ class CodexSession implements PiSession {
    * Full history via the paginated `thread/turns/list` (oldest first, items
    * loaded); `thread/read {includeTurns}` still works but is deprecated.
    */
+  executionIdentity() {
+    return {engine: 'codex', nativeId: this.threadId, state: this.server.alive && !this.stopped ? 'connected' : 'exited'} as const;
+  }
   getHistoryBinding(){return this.threadId;}
-  async getHistoryPage(cursor?:string):Promise<import('../../../src/host/agent-adapter.js').HistoryDisplayPage>{
-    const result=await this.server.request('thread/turns/list',{threadId:this.threadId,limit:5,sortDirection:'desc',itemsView:'full',...(cursor?{cursor}:{})}).catch((error:unknown)=>{
-      const empty=`thread ${this.threadId} is not materialized yet; thread/turns/list is unavailable before first user message`;
-      const lineage=`invalid paginated history lineage for ${this.threadId}: missing source rollout`;
-      if(!cursor&&this.settings.freshEmpty&&!this.nativeInputSeen&&error instanceof Error&&(error.message===empty||error.message===lineage))return {data:[],nextCursor:null};
+  private knownEmptyHistory(error:unknown):boolean{
+    if(!this.settings.freshEmpty||this.nativeInputSeen||!(error instanceof Error))return false;
+    return error.message===`thread ${this.threadId} is not materialized yet; thread/turns/list is unavailable before first user message`
+      ||error.message===`invalid paginated history lineage for ${this.threadId}: missing source rollout`;
+  }
+
+  async getHistoryPage(cursor?:string,signal?:AbortSignal):Promise<import('../../../src/host/agent-adapter.js').HistoryDisplayPage>{
+    const result=await this.server.request('thread/turns/list',{threadId:this.threadId,limit:5,sortDirection:'desc',itemsView:'full',...(cursor?{cursor}:{})},30_000,undefined,signal).catch((error:unknown)=>{
+      if(!cursor&&this.knownEmptyHistory(error))return {data:[],nextCursor:null};
       throw error;
     }) as Obj;
     if(!Array.isArray(result.data)||(result.nextCursor!==null&&(typeof result.nextCursor!=='string'||!result.nextCursor))||cursor&&result.nextCursor===cursor)throw Error('Invalid native history page');
@@ -1058,8 +1292,9 @@ class CodexSession implements PiSession {
     return {entries,leafId:entries.at(-1)?.id??null,olderCursor:typeof result.nextCursor==='string'?result.nextCursor:null,coverage:'recent'};
   }
 
-  async getHistory(): Promise<PiHistory> {
+  async getHistory(requireComplete=false): Promise<PiHistory> {
     const turns: Obj[] = [];
+    const cursors=new Set<string>(),ids=new Set<string>();
     let cursor: Json | undefined;
     for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
       const result = await this.server.request("thread/turns/list", {
@@ -1072,16 +1307,25 @@ class CodexSession implements PiSession {
         // A freshly started native thread has no persisted history until its
         // first user turn. Only this explicit native response means empty;
         // transport/store errors and later-page failures must still surface.
-        const unmaterialized = `thread ${this.threadId} is not materialized yet; thread/turns/list is unavailable before first user message`;
-        const emptyLineage=`invalid paginated history lineage for ${this.threadId}: missing source rollout`;
-        if (page === 0 && this.settings.freshEmpty&&!this.nativeInputSeen&&error instanceof Error && (error.message === unmaterialized||error.message===emptyLineage)) {
+        if (page === 0 && this.knownEmptyHistory(error)) {
           return { data: [], nextCursor: null };
         }
         throw error;
       }) as Obj;
       const data = Array.isArray(result.data) ? (result.data as Obj[]) : [];
-      turns.push(...data);
       const next = result.nextCursor;
+      if(requireComplete){
+        if(!Array.isArray(result.data)||next!==null&&(
+          typeof next!=='string'||!next||!data.length||cursors.has(next)||page+1===MAX_LIST_PAGES))
+          throw Error('Incomplete Codex handoff history');
+        if(typeof next==='string')cursors.add(next);
+        for(const turn of data){
+          if(typeof turn.id!=='string'||!turn.id||ids.has(turn.id)||!Array.isArray(turn.items))
+            throw Error('Invalid Codex handoff turn');
+          ids.add(turn.id);
+        }
+      }
+      turns.push(...data);
       if (data.length === 0 || next === null || next === undefined || next === cursor) break;
       cursor = next;
     }
@@ -1102,6 +1346,9 @@ class CodexSession implements PiSession {
   }
 
   async setModel(_provider: string, id: string): Promise<void> {
+    if(this.settings.foregroundContext && (_provider !== 'codex' || this.streaming ||
+        !(await this.getModels()).models.some(model=>model.id === id && model.provider === _provider)))
+      throw Error('Restricted Chat model unavailable');
     if(this.settings.allowedModels&&!this.settings.allowedModels.includes(id))throw Error('This model is not enrolled in the protected provider transport');
     // Applied as an override on the next turn; Codex has no per-thread setter.
     await this.updatePreferences({model:id});
@@ -1135,24 +1382,33 @@ class CodexSession implements PiSession {
     if(preset===this.preset)return;
     if((await this.getState()).isStreaming)throw new Error('Wait for the current turn before changing context');
     await this.preferenceWrites;
-    const history=await this.getHistory(),oldId=this.threadId;
+    const oldId=this.threadId;
+    // Presence alone decides resume vs start. A full replay here used to
+    // re-read hundreds of MiB just after a successful Fork snapshot.
+    const page=await this.server.request('thread/turns/list',{threadId:oldId,limit:1,sortDirection:'desc',itemsView:'summary'}).catch((error:unknown)=>{
+      if(this.knownEmptyHistory(error))return {data:[]};
+      throw error;
+    }) as Obj;
+    if(!Array.isArray(page?.data)||(!page.data.length&&page.nextCursor!=null))throw Error('Invalid native history page');
+    const hasTurns=page.data.length>0;
     const config={...nativeThreadConfig(preset),...this.settings.preparationConfig,...(this.effort?{model_reasoning_effort:this.effort}:{})};
     const common={...(this.settings.developerInstructions===undefined?{}:{developerInstructions:this.settings.developerInstructions}),cwd:this.cwd,model:this.model??null,serviceTier:this.speed==='fast'?'fast':'default',approvalPolicy:this.settings.approvalPolicy,config,...(this.settings.sandbox?{sandbox:this.settings.sandbox}:{})};
     // Native resume ignores changed config on a subscribed thread. Release only
     // this idle thread; no model turn is replayed and other threads keep running.
     let response:Obj;
-    if(history.entries.length){
+    if(hasTurns){
       await this.server.request('thread/unsubscribe',{threadId:oldId});
-      try{response=await this.server.request('thread/resume',{...common,threadId:oldId}) as Obj;}
-      catch(error){await this.server.request('thread/resume',{...common,threadId:oldId,config:{...config,...nativeThreadConfig(this.preset)}}).catch(()=>undefined);throw error;}
+      try{response=await this.server.request('thread/resume',{...common,excludeTurns:true,threadId:oldId}) as Obj;}
+      catch(error){await this.server.request('thread/resume',{...common,excludeTurns:true,threadId:oldId,config:{...config,...nativeThreadConfig(this.preset)}}).catch(()=>undefined);throw error;}
     }else{response=await this.server.request('thread/start',{...common,}) as Obj;}
     const thread=response.thread as Obj;
     const id=String(thread.id);
     if(id!==oldId){await this.settings.rebind(id);await this.server.request('thread/unsubscribe',{threadId:oldId});this.unsubscribe();this.children.reset();this.threadId=id;this.observeGoal(null);
-      this.settings.freshEmpty=history.entries.length===0;
+      this.settings.freshEmpty=!hasTurns;
       this.unsubscribe=this.server.subscribe(id,{children:this.children,notification:(method,params)=>this.onNotification(method,params),request:request=>this.onServerRequest(request),exit:()=>this.onServerExit()});}
     await this.settings.savePreferences(id,{planMode:this.planMode,mishuRole:this.settings.mishuRoleApplied===true,preset,speed:this.speed,model:this.model,reasoningEffort:this.effort,emptyContext:Boolean(this.settings.freshEmpty&&!this.nativeInputSeen)});this.preset=preset;this.tokenUsage=undefined;
     this.absorbThread(thread);
+    if(id!==oldId&&!hasTurns&&!this.nativeInputSeen&&UUID_LIKE.test(id))await this.settings.codexBound?.(id,oldId);
     await this.checkCoffeeClient();
   }
 
@@ -1248,6 +1504,8 @@ class CodexSession implements PiSession {
     this.questions.clear();
     if (this.stopped) return;
     this.stopped = true;
+    this.starting?.stopWhenKnown?.();
+    this.starting=undefined;
     this.unsubscribe();
     // Decline whatever Codex is still waiting on so its turn can end.
     for (const pending of this.pendingApprovals.values()) {
@@ -1272,17 +1530,13 @@ class CodexSession implements PiSession {
         catch{this.goalRevision++;this.goal=undefined;this.emit({type:'goal_unavailable'});}
         return;
       }
-      case 'thread/settings/updated': {
-        const mode=(params.threadSettings as Obj|undefined)?.collaborationMode as Obj|undefined;
-        const text=(mode?.settings as Obj|undefined)?.developer_instructions;
-        if(mode?.mode===this.nativeInstructionWaiter?.mode&&typeof text==='string'&&text.length>0)this.nativeInstructionWaiter?.resolve(text);
-        return;
-      }
-
       case "turn/started": {
-        this.turnRevision++;
         const turn = params.turn as Obj | undefined;
-        if (turn && typeof turn.id === "string") {this.activeTurnId = turn.id;this.tracking.start(turn.id);}
+        if(typeof turn?.id!=='string'||!/^[a-zA-Z0-9._:-]{1,128}$/.test(turn.id))return;
+        if(this.activeTurnId&&this.activeTurnId!==turn.id)return;
+        this.bindTurn(turn.id);
+        this.turnRevision++;
+        this.goalStarted?.(turn.id);
         this.streaming = true;
         this.emit({ type: "agent_start" });
         return;
@@ -1339,7 +1593,9 @@ class CodexSession implements PiSession {
       }
       case "turn/completed": {
         const turn = params.turn as Obj | undefined;
-        if (this.activeTurnId && typeof turn?.id === "string" && turn.id !== this.activeTurnId) return;
+        if (this.activeTurnId && turn?.id !== this.activeTurnId) return;
+        if(this.starting&&!this.activeTurnId)return;
+        this.interrupting=undefined;
         this.turnRevision++;
         if(this.asyncQuestion&&!this.asyncQuestion.resuming&&turn?.status!=='failed'){
           this.activeTurnId=undefined;this.asyncQuestion.paused=true;this.asyncQuestion.resolve();
@@ -1479,6 +1735,9 @@ class CodexSession implements PiSession {
   }
 
   private onServerExit(): void {
+    this.starting?.stopWhenKnown?.();
+    this.starting=undefined;
+    this.interrupting=undefined;
     this.children.reset();
     this.tracking.lost();
     this.asyncQuestion?.reject(new Error('Codex exited while awaiting an answer'));this.asyncQuestion=undefined;
@@ -1519,7 +1778,7 @@ class CodexSession implements PiSession {
       catch(error){gate.resuming=false;throw error;}
     });},()=>undefined);
     if(this.activeTurnId===undefined){gate.paused=true;resolve();return;}
-    void this.server.request('turn/interrupt',{threadId:this.threadId,turnId:this.activeTurnId},10000).catch(error=>{
+    void this.interruptTurn(this.threadId,this.activeTurnId).catch(error=>{
       if(gate.paused)return;
       reject(error);this.emit({type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:'Could not pause Codex for the question; stop the task before answering.'}});
     });

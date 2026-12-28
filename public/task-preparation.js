@@ -2,13 +2,14 @@ const phases={accepted:'已接受',readiness:'检查 Agent',workspace:'准备工
 export const preparationLabel=operation=>operation.status==='uncertain'?'结果未确认，资料已保留；请检查后再继续。'+(operation.error||''):operation.error||phases[operation.phase]||'准备中';
 const definitiveFailure=error=>error.status>=400&&error.status<500;
 /** A lost HTTP reply only permits reading the same identity, never another start. */
-export async function prepareTask(input,{request,active=()=>true,changed=()=>{},queryOnly=false,timeoutMs}={}){
+export async function prepareTask(input,{request,active=()=>true,changed=()=>{},queryOnly=false,initial,timeoutMs}={}){
  const deadline=timeoutMs===undefined?Infinity:Date.now()+timeoutMs;
  const call=async value=>{const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),Math.min(15000,deadline-Date.now()));try{return await request(value,{signal:controller.signal});}finally{clearTimeout(timer);}};
- let operation;
+ // A confirmed cancel/resume response is already a snapshot. Observe it before polling again.
+ let operation=queryOnly?initial:undefined;
  if(!queryOnly){
   try{operation=await call({action:'preparation_start',...input});}
-  catch(error){if(definitiveFailure(error))throw error;}
+  catch(error){if(definitiveFailure(error))throw Object.assign(error,{startRejected:true});}
  }
  while(active()&&Date.now()<deadline){
   if(!operation){

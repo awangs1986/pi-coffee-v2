@@ -13,13 +13,20 @@ import type { HistoryEntry } from '../shared/protocol.js';
 const databases = new Map<string, DatabaseSync>();
 const MAX_BYTES = 65536, BLOCK_BYTES = 8192;
 function hash(value: unknown) { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
-function dbAt(path: string) {
-  let db = databases.get(path);
-  if (db) { databases.delete(path); databases.set(path, db); return db; }
+function privatePath(path: string) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   if (lstatSync(dirname(path)).isSymbolicLink() || realpathSync(dirname(path)) !== resolve(dirname(path))) throw new Error('Unsafe index directory');
-  try { if (lstatSync(path).isSymbolicLink()) throw new Error('Unsafe index file'); } catch (e: any) { if (e.code !== 'ENOENT') throw e; }
-  db = new DatabaseSync(path); chmodSync(path, 0o600);
+  try {
+    const file = lstatSync(path);
+    if (!file.isFile() || file.nlink !== 1 || file.uid !== process.getuid?.()) throw new Error('Unsafe index file');
+  } catch (e: any) { if (e.code !== 'ENOENT') throw e; }
+}
+function dbAt(path: string, commandPath?: string) {
+  const key = JSON.stringify([path, commandPath]);
+  const cached = databases.get(key);
+  if (cached) { databases.delete(key); databases.set(key, cached); return cached; }
+  privatePath(path);
+  const db = new DatabaseSync(path); chmodSync(path, 0o600);
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000;
     CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS entities (id TEXT PRIMARY KEY, position INTEGER NOT NULL, revision TEXT NOT NULL, signature TEXT NOT NULL, entry TEXT NOT NULL);
@@ -27,9 +34,31 @@ function dbAt(path: string) {
     CREATE TABLE IF NOT EXISTS changes (revision INTEGER PRIMARY KEY, body TEXT NOT NULL, bytes INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS tombstones (id TEXT PRIMARY KEY, revision TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY, body TEXT NOT NULL);`);
-  databases.set(path, db);
+  if (commandPath) {
+    try {
+      privatePath(commandPath);
+      db.prepare('ATTACH DATABASE ? AS journal').run(commandPath);
+      chmodSync(commandPath, 0o600);
+      db.exec(`PRAGMA journal.synchronous=FULL;
+        CREATE TABLE IF NOT EXISTS journal.receipts (id TEXT PRIMARY KEY, generation TEXT NOT NULL, body TEXT NOT NULL, inputDigest TEXT);`);
+      // Preserve pre-upgrade commands. The durable journal wins if the
+      // disposable projection was lost or rolled back to an older snapshot.
+      const generation = state(db).metadata?.recoveryGeneration ?? '';
+      db.prepare('INSERT OR IGNORE INTO journal.receipts(id,generation,body) SELECT id,?,body FROM main.commands').run(generation);
+      projectReceipts(db, generation);
+    } catch (error) { db.close(); throw error; }
+  }
+  databases.set(key, db);
   while (databases.size > 24) { const [key, old] = databases.entries().next().value!; old.close(); databases.delete(key); }
   return db;
+}
+function projectReceipts(db: DatabaseSync, generation: string) {
+  db.prepare('INSERT OR REPLACE INTO main.commands(id,body) SELECT id,body FROM journal.receipts WHERE generation=? ORDER BY rowid').run(generation);
+}
+function recordReceipt(db: DatabaseSync, current: any, command: any, inputDigest?: string) {
+  db.prepare(`INSERT INTO journal.receipts(id,generation,body,inputDigest) VALUES(?,?,?,?)
+    ON CONFLICT(id) DO UPDATE SET body=excluded.body`).run(
+      command.requestId, current.metadata?.recoveryGeneration ?? '', JSON.stringify(command), inputDigest ?? null);
 }
 function initial() { return { bindingEpoch: randomUUID(), headRevision: '0', oldestAvailableRevision: '0', snapshotId: randomUUID(), sourceFreshness: 'unknown', lastSourceCheckAt: null, runState: 'unknown', binding: null, sourceGeneration: null, pendingRequests: [], metadata: {}, deleted: false }; }
 function state(db: DatabaseSync): any { const row = db.prepare('SELECT value FROM state WHERE id=1').get(); return row ? JSON.parse(String(row.value)) : initial(); }
@@ -111,17 +140,17 @@ function mutate(db: DatabaseSync, action: (s: any) => void, retainBytes: number)
   catch (e) { db.exec('ROLLBACK'); throw e; }
 }
 function run(path: string, action: string, a: any): any {
-  const db = dbAt(path);
+  const db = dbAt(path, a.commandPath);
   // Initialization and ownership recovery use the same writer transaction as updates.
   const ownerRow=db.prepare('SELECT value FROM state WHERE id=1').get();
   if(!ownerRow||JSON.parse(String(ownerRow.value)).ownerGeneration!==a.ownerGeneration)mutate(db,current=>{
     if(current.ownerGeneration!==a.ownerGeneration){
       if(current.runState==='running'){current.runState='unknown';operation(db,current,'setRunState','$run',current.headRevision,{runState:'unknown'});}
-      for(const row of db.prepare('SELECT id,body FROM commands').all()) {const command=JSON.parse(String(row.body));if(['accepted','delivering','running'].includes(command.state)){command.state='uncertain';command.updatedAt=new Date().toISOString();db.prepare('UPDATE commands SET body=? WHERE id=?').run(JSON.stringify(command),String(row.id));operation(db,current,'setMetadata','$command',current.headRevision,{command});}}
+      for(const row of db.prepare('SELECT id,body FROM commands').all()) {const command=JSON.parse(String(row.body));if(['accepted','delivering','running'].includes(command.state)){command.state='uncertain';command.updatedAt=new Date().toISOString();db.prepare('UPDATE commands SET body=? WHERE id=?').run(JSON.stringify(command),String(row.id));if(a.commandPath)recordReceipt(db,current,command);operation(db,current,'setMetadata','$command',current.headRevision,{command});}}
       current.ownerGeneration=a.ownerGeneration;current.sourceFreshness='unknown';
     }
   },a.retainBytes);
-  const reading=['meta','page','changes','content','commands'].includes(action);
+  const reading=['meta','page','changes','content','commands','commandsReady'].includes(action);
   if(reading)db.exec('BEGIN');
   try {const result=dispatch(db,action,a);if(reading)db.exec('COMMIT');return result;}
   catch(error){if(reading)db.exec('ROLLBACK');throw error;}
@@ -131,9 +160,17 @@ function dispatch(db:DatabaseSync,action:string,a:any):any {
   if(action==='recover')return identity(mutate(db,current=>{
     if(current.metadata?.recoveryGeneration===a.operationId&&!current.deleted)return;
     db.exec('DELETE FROM entities; DELETE FROM changes; DELETE FROM tombstones; DELETE FROM commands;');Object.assign(current,initial());current.metadata={recoveryGeneration:a.operationId};current.binding='recovery:'+a.operationId;
+    if (a.commandPath) projectReceipts(db, a.operationId);
   },a.retainBytes),a.id);
   if (s.deleted && action !== 'delete') fail('conversation_deleted', s, a.id);
   if (action === 'meta') return identity(s, a.id);
+  if(action==='commandsReady'){
+    // The display projection and its last twenty entries cannot establish
+    // whether an older operation is still unresolved.
+    if(!a.commandPath||a.generation!==(s.metadata?.recoveryGeneration??''))return false;
+    return !db.prepare(`SELECT 1 FROM journal.receipts WHERE generation=?
+      AND COALESCE(json_extract(body,'$.state'),'') NOT IN ('settled','cancelled') LIMIT 1`).get(a.generation);
+  }
   if(action==='commands') {const rows=a.requestId?db.prepare('SELECT body FROM commands WHERE id=?').all(a.requestId):db.prepare('SELECT body FROM commands ORDER BY rowid DESC LIMIT 20').all();return {...identity(s,a.id),commands:rows.map(row=>JSON.parse(String(row.body)))};}
   if(action==='command') {
     let command:any;
@@ -141,8 +178,12 @@ function dispatch(db:DatabaseSync,action:string,a:any):any {
       if(typeof a.requestId!=='string'||!a.requestId||a.requestId.length>256)fail('invalid_request_id');
       const previous=db.prepare('SELECT body FROM commands WHERE id=?').get(a.requestId);const now=new Date().toISOString();
       if(a.state==='accepted') {
-        if(previous)fail('request_already_accepted',c,a.id);
-        const usage=db.prepare('SELECT COUNT(*) AS count,COALESCE(SUM(LENGTH(body)),0) AS bytes FROM commands').get()!;
+        const receipt = a.commandPath && db.prepare('SELECT inputDigest FROM journal.receipts WHERE id=?').get(a.requestId);
+        if (receipt?.inputDigest && receipt.inputDigest !== a.inputDigest) fail('request_input_conflict', c, a.id);
+        if (previous || receipt) fail('request_already_accepted', c, a.id);
+        const usage = db.prepare(a.commandPath
+          ? 'SELECT COUNT(*) AS count,COALESCE(SUM(LENGTH(body)+COALESCE(LENGTH(inputDigest),0)),0) AS bytes FROM journal.receipts'
+          : 'SELECT COUNT(*) AS count,COALESCE(SUM(LENGTH(body)),0) AS bytes FROM main.commands').get()!;
         if(Number(usage.count)>=4096||Number(usage.bytes)>1024*1024-1024)fail('command_ledger_full',c,a.id);
         command={requestId:a.requestId,bindingEpoch:c.bindingEpoch,state:'accepted',mode:a.mode??'prompt',acceptedAt:now,updatedAt:now};
         db.prepare('INSERT INTO commands(id,body) VALUES(?,?)').run(a.requestId,JSON.stringify(command));
@@ -167,6 +208,7 @@ function dispatch(db:DatabaseSync,action:string,a:any):any {
         command.updatedAt=now;
         db.prepare('UPDATE commands SET body=? WHERE id=?').run(JSON.stringify(command),a.requestId);
       }
+      if(a.commandPath)recordReceipt(db,c,command,a.inputDigest);
       operation(db,c,'setMetadata','$command',c.headRevision,{command});
     },a.retainBytes);return {...identity(current,a.id),command};
   }

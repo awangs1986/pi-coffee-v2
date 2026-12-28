@@ -58,7 +58,11 @@ function summarizeBackup(observation: any, receipt: any, now: number, observed: 
 }
 
 export async function readDiskBackupStatus(directory: string): Promise<DiskBackupStatus> {
-  if (!isAbsolute(directory)) return {state:'unavailable', lastBackupAt:null};
+  return (await readDiskBackupSample(directory)).disk;
+}
+
+export async function readDiskBackupSample(directory:string):Promise<{disk:DiskBackupStatus;diskAt:string|null}>{
+  if (!isAbsolute(directory)) return {disk:{state:'unavailable', lastBackupAt:null},diskAt:null};
   const [observation, receipt, giteaReceipt] = await Promise.all([
     readMonitorFile(directory, 'status.json'),
     readMonitorFile(directory, 'receipt.json'),
@@ -66,6 +70,7 @@ export async function readDiskBackupStatus(directory: string): Promise<DiskBacku
   ]);
   const now = Date.now();
   const files = summarizeBackup(observation, receipt, now, observation?.at);
-  if (typeof observation?.gitea?.status !== 'string') return files;
-  return {...files, gitea: summarizeBackup(observation.gitea, giteaReceipt, now, observation.at)};
+  const disk=typeof observation?.gitea?.status==='string'
+    ? {...files,gitea:summarizeBackup(observation.gitea,giteaReceipt,now,observation.at)} : files;
+  return {disk,diskAt:backupTimestamp(observation?.at)};
 }

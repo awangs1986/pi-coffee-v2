@@ -55,9 +55,11 @@ it('opens from the Logo menu, saves/tests/edits/deletes without exposing a saved
  initRunners({onOpen:vi.fn()});
  const click=(id:string)=>(document.getElementById(id) as HTMLButtonElement).click();
  click('runners-btn');await tick();expect(document.getElementById('runners-dialog')!.hasAttribute('open')).toBe(true);
+ expect(document.getElementById('runner-desktop')).toBeNull();
  const fill=(id:string,value:string)=>{(document.getElementById(id) as HTMLInputElement).value=value;};
  fill('runner-name','Test <server>');fill('runner-host','localhost');fill('runner-username','tester');fill('runner-password','fixture-secret');
  document.getElementById('runner-form')!.dispatchEvent(new Event('submit',{cancelable:true}));await tick();
+ expect(calls.find(c=>c.action==='save')).not.toHaveProperty('desktopAllowed');
  expect(document.getElementById('runner-platform')).toBeNull();expect(calls.find(c=>c.action==='save').runner.platform).toBe('windows');expect(calls.find(c=>c.action==='save').runner.password).toBe('fixture-secret');expect(document.body.textContent).not.toContain('fixture-secret');expect((document.getElementById('runner-password') as HTMLInputElement).value).toBe('');
  expect(document.querySelector('#runners-list server')).toBeNull();expect(document.querySelector('#runners-list')!.textContent).toContain('Test <server>');
  (document.querySelector('[data-runner-action="test"]') as HTMLButtonElement).click();await tick();expect(document.getElementById('runners-status')!.textContent).toBe('连接成功');
@@ -66,23 +68,22 @@ it('opens from the Logo menu, saves/tests/edits/deletes without exposing a saved
  (document.querySelector('[data-runner-action="delete"]') as HTMLButtonElement).click();await tick();expect(calls.at(-2)).toMatchObject({action:'delete',id:'runner-1'});expect(document.querySelector('#runners-list')!.textContent).toContain('尚未配置');
 });
 
-it('describes on-demand discovery and allows revocation when the provider is absent',async()=>{
+it('shows provider unavailability without a dedicated desktop permission or pairing step',async()=>{
  document.documentElement.innerHTML=readFileSync('public/index.html','utf8');
  HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};
  const row={id:'test',name:'test',host:'win.invalid',username:'fixture',port:22,workdir:'',platform:'windows',desktopAllowed:true,desktopVersion:'v1'};
  const calls:any[]=[];
  vi.stubGlobal('fetch',vi.fn(async(_url,init)=>{
   const body=JSON.parse(init.body);calls.push(body);
-  if(body.action==='desktop')row.desktopAllowed=body.desktopAllowed;
+
   return {ok:true,json:async()=>structuredClone({runners:[row],runner:row,deviceDesktopReady:false})};
  }));
  initRunners({onOpen:vi.fn()});
  document.getElementById('runners-btn')!.click();await tick();
- const desktop=document.getElementById('runner-desktop') as HTMLInputElement;
- expect(desktop.checked).toBe(true);expect(desktop.disabled).toBe(false);
- desktop.click();await tick();
- expect(calls.at(-1)).toMatchObject({action:'desktop',id:'test',desktopAllowed:false,desktopVersion:'v1'});
- expect(desktop.disabled).toBe(true);
+ expect(document.getElementById('runner-desktop')).toBeNull();
+ expect(document.getElementById('runners-status')!.textContent).toContain('SSH 仍可使用');
+ expect(calls).toEqual([{action:'list'}]);
+ expect(document.getElementById('runners-dialog')!.textContent).not.toMatch(/桌面授权|手动关联桌面|允许 PI Coffee 操作/);
  expect(document.getElementById('runners-dialog')!.textContent).not.toMatch(/下一轮消息|收到测试服务器提示/);
  expect(document.getElementById('sshme-dialog')!.textContent).not.toContain('自动配对桌面');
 });

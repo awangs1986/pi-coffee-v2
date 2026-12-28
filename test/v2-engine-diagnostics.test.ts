@@ -60,6 +60,7 @@ it('classifies missing, denied, timed-out and unsupported executables even with 
       ['denied','exit 0','native_executable_denied'],
       ['slow','exec sleep 8','native_probe_timeout'],
       ['unsupported','echo codex-cli 99.99.99','native_version_unsupported'],
+      ['untrusted','echo "sensitive output $0"','native_version_unsupported'],
     ] as const){
       const file=join(root,name);
       if(body)await writeFile(file,'#!/bin/sh\n'+body+'\n',{mode:name==='denied'?0o600:0o700});
@@ -68,6 +69,7 @@ it('classifies missing, denied, timed-out and unsupported executables even with 
       try{
         const observed=await factory.engineAvailability('codex',true);
         expect(observed).toMatchObject({available:false,reasonCode});
+      if(name==='untrusted')expect(observed.version).toBeUndefined();
         expect(JSON.stringify(observed)).not.toContain(root);
         expect((await commandCustody.state()).state).toBe('quiescent');
       }finally{await factory.close();}

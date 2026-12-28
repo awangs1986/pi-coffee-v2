@@ -326,6 +326,8 @@ export class ConversationRepository {
     const state = snapshotState(frame, actor.id), old = actor.state;
     if (old && old.bindingEpoch !== state.bindingEpoch && !allowEpochChange) throw new SyncError('epoch_mismatch');
     if (old?.bindingEpoch === state.bindingEpoch && compareRevision(state.appliedRevision, old.appliedRevision) < 0) return old;
+    // An unverified empty display index is not evidence of native deletion.
+    if (old?.entries.length && !state.entries.length && state.sourceFreshness !== 'current') throw new SyncError('source_unverified');
     const committed = await this.store.commit(this._cacheScope(context.userScope), actor.id, old, state, { reset: true, guard: () => this._valid(context) });
     if (!this._valid(context)) throw new SyncError('stale_scope');
     if (committed.conflict) throw new SyncError('store_conflict');

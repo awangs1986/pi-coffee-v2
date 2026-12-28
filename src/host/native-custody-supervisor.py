@@ -29,7 +29,39 @@ def assert_group_lock(identity, descriptor):
         raise ValueError('Source lock changed')
 
 
-def assert_group_binding(root, identity):
+def assert_group_binding(root, identity, device=None, generation=0):
+    expected = identity
+    runtime = root.parent.parent
+    if device is None and root.parent.name == 'writers' and runtime.name == 'personal' and (
+            os.path.lexists(runtime / 'device-reclaim.json') or os.path.lexists(runtime / 'device-generation-1.json')):
+        raise ValueError('Missing personal custody mapping')
+    if device is not None:
+        # Explicit personal-device migration, bound by the immutable command
+        # digest. Never accept a different lock path, inode, uid, or parent.
+        if root.parent.name != 'writers' or runtime.name != 'personal' or str(runtime / 'writers.lock') != identity['path']:
+            raise ValueError('Invalid personal custody path')
+        if type(generation) is not int or generation < 0:
+            raise ValueError('Invalid personal generation')
+        record = runtime / (f'device-generation-{generation}.json' if generation else 'device-reclaim.json')
+        if os.path.lexists(runtime / f'device-generation-{generation+1}.json'):
+            raise ValueError('Personal custody mapping retired')
+        with os.fdopen(os.open(record, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK), 'rb') as handle:
+            info = os.fstat(handle.fileno())
+            named = record.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 65536 or (info.st_dev, info.st_ino) != (named.st_dev, named.st_ino):
+                raise ValueError('Unsafe personal custody mapping')
+            data = handle.read(65537)
+        if hashlib.sha256(data).hexdigest() != device:
+            raise ValueError('Personal custody mapping changed')
+        mapping = json.loads(data)
+        expected = mapping['from']
+        if generation:
+            if mapping['schema'] != 2 or mapping['kind'] != 'personal-volume' or mapping['generation'] != generation:
+                raise ValueError('Invalid personal generation')
+        elif mapping['schema'] != 1 or mapping['kind'] != 'personal-device-reclaim' or expected['dev'] == identity['dev']:
+            raise ValueError('Invalid personal custody mapping')
+        if mapping['to'] != identity or expected != dict(identity, dev=expected['dev'], parentDev=expected['dev']):
+            raise ValueError('Invalid personal custody mapping')
     path = root.parent / 'group-lock.json'
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
@@ -38,7 +70,7 @@ def assert_group_binding(root, identity):
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 65536 or (info.st_dev, info.st_ino) != (named.st_dev, named.st_ino):
             raise ValueError('Invalid source lock binding')
         with os.fdopen(descriptor, closefd=False) as value:
-            if json.load(value) != identity:
+            if json.load(value) != expected:
                 raise ValueError('Source lock binding changed')
     finally:
         os.close(descriptor)
@@ -100,9 +132,13 @@ def main():
 
     group_lock = None
     group_identity = command.get('groupLock')
+    if 'personalGeneration' in command and 'personalDevice' not in command:
+        raise ValueError('Missing personal mapping')
+    if 'personalDevice' in command and (group_identity is None or not command['personalDevice']):
+        raise ValueError('Missing personal source lock')
     if group_identity is not None:
-        assert_group_binding(root, group_identity)
         group_lock = acquire_group_lock(group_identity)
+        assert_group_binding(root, group_identity, command.get('personalDevice'), command.get('personalGeneration', 0))
 
     native = None
     native_signal_fd = None
@@ -168,7 +204,7 @@ def main():
     # Durable completion precedes releasing either source lock. A killed
     # supervisor leaves an active/prepared receipt, never known quiescence.
     if group_identity is not None:
-        assert_group_binding(root, group_identity)
+        assert_group_binding(root, group_identity, command.get('personalDevice'), command.get('personalGeneration', 0))
         assert_group_lock(group_identity, group_lock)
     if command_path.read_bytes() != command_bytes:
         raise ValueError('Native launch command changed')

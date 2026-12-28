@@ -6,7 +6,7 @@ import {refused,type Definition,type Loader,type Active} from './registry.js';
 export type Capability={definition:Definition;load:Loader};
 
 export async function resolveRunner(binding:Binding,active:Active){
- const target=await binding.target();
+ const target=await binding.target(active.turn);
  if(!target?.runner||target.blocked||!target.valid||!await target.valid())return;
  if(JSON.stringify([target.purpose,target.revision,target.blocked])!==active.target||!await active.current?.())return;
  return target;

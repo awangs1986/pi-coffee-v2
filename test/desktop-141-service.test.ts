@@ -37,7 +37,7 @@ function fixture(){
  const current=vi.fn(async()=>true);
  const run=vi.fn(async()=>({code:0,stdout:'{"complete":true,"processes":[]}',stderr:''}));
  const manager={
-  root:'/fixture',desktopLimit:async()=>'control',
+  root:'/fixture',desktopLimit:async()=>'control',testingRestriction:async()=>undefined,
   boundTarget:async()=>({revision:'r',purpose:'testing',windows:true,platform:'windows',alias:'win',valid:current,runner:{run}}),
   desktopPermission:async()=>({id:'grant',revision:'r',current})
  } as unknown as RunnerManager;

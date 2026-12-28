@@ -19,7 +19,9 @@ it.skipIf(!binary)('previews and confirms a personal restore through Host HTTP, 
   expect((await call('alice',input)).status).toBe(403);
   const preview=await call('fixtureadmin',input);expect(preview).toMatchObject({status:200,data:{state:'staged',taskId:f.task.id}});
   const confirm={action:'restore-confirm',id:preview.data.id,revision:preview.data.revision,digest:preview.data.digest};
-  expect((await call('fixtureadmin',{...confirm,digest:'wrong'})).status).toBe(409);
+  expect(await call('fixtureadmin',{...confirm,digest:'wrong'})).toMatchObject({
+   status:409,data:{code:'stale_approval',stage:'confirm'}
+  });
   const profile=join(f.root,'personal-cli.json');await writeFile(profile,JSON.stringify({schema:3,endpoint:`http://127.0.0.1:${host.address().port}/`,token:'personal-fixture',scope:'alice'}),{mode:0o600});
   const cli=await promisify(execFile)(process.execPath,['dist/src/restore-cli.js','confirm','--profile',profile,'--id',preview.data.id,'--revision',String(preview.data.revision),'--digest',preview.data.digest]);
   expect(JSON.parse(cli.stdout)).toMatchObject({state:'completed'});

@@ -58,7 +58,7 @@ async function start(root?:string,engine?:'codex'|'claude'|'cursor'|'grok',nativ
  if(auditGate&&factory.readRunEvidence){const read=factory.readRunEvidence.bind(factory);factory.readRunEvidence=async(id:string,runId?:string)=>{const evidence=await read(id,runId);await auditGate(id,runId);return evidence;};}
  if(loseDispatchAck){const create=factory.create.bind(factory);factory.create=async options=>{const session=await create(options),prompt=session.prompt.bind(session);session.prompt=async(text,images,correlation)=>{await prompt(text,images,correlation);if(correlation)throw Error('Synthetic native acceptance acknowledgement lost');};return session;};}
  const other=new Workspaces(join(root,'other'));
- host=new HostServer({port:0,token:'host-test',requireUser:true,factory,workspaces,scopeForUser:user=>({factory,workspaces:user==='owner'?workspaces:other})});hosts.push(host);await host.start();
+ host=new HostServer({mishuEnabled:true,mishuLegacy:true,port:0,token:'host-test',requireUser:true,factory,workspaces,scopeForUser:user=>({factory,workspaces:user==='owner'?workspaces:other})});hosts.push(host);await host.start();
  const call=(body:unknown,user='owner',token='host-test',path='/api/mishu')=>fetch(`http://127.0.0.1:${host.address().port}${path}`,{method:'POST',headers:{authorization:'Bearer '+token,'x-pi-coffee-user':user,'content-type':'application/json'},body:JSON.stringify(body)});
  return {root,workspaces,host,call};
 }
@@ -335,7 +335,7 @@ it('queues behind an existing task and cancels undelivered messages when the sec
 it('offers the plugin a loopback-only capability endpoint when the Host binds another local address',async()=>{
  const root=await mkdtemp(join(tmpdir(),'coffee-mishu-bind-'));roots.push(root);
  const workspaces=new Workspaces(join(root,'projects')),source=await workspaces.createChatConversation();
- const host=new HostServer({host:'127.0.0.2',port:0,token:'host-test',workspaces,factory:new RpcPiSessionFactory()});hosts.push(host);await host.start();
+ const host=new HostServer({mishuEnabled:true,mishuLegacy:true,host:'127.0.0.2',port:0,token:'host-test',workspaces,factory:new RpcPiSessionFactory()});hosts.push(host);await host.start();
  const selected=await fetch(`http://127.0.0.2:${host.address().port}/api/mishu`,{method:'POST',headers:{authorization:'Bearer host-test','content-type':'application/json'},body:JSON.stringify({action:'select',id:source.id,selected:true})});expect(selected.status).toBe(200);
  const runtime=await host.mishuRuntime(undefined,source.id);
  const response=await fetch(runtime.env.PI_COFFEE_MISHU_URL,{method:'POST',headers:{authorization:'Bearer '+runtime.env.PI_COFFEE_MISHU_TOKEN,'content-type':'application/json'},body:JSON.stringify({action:'status'})});
@@ -925,7 +925,14 @@ it('reserves stop admission when ordinary task mutation capacity is exhausted',a
 // Native setup, Host restart and validation of 2,000 durable receipts are not a 5s SLO.
 },30000);
 
-it.each([{outcome:'completed',progress:false},{outcome:'completed',progress:true},{outcome:'failed',progress:true},{outcome:'interrupted',progress:false},{outcome:'exit',progress:false},{outcome:'completed',progress:false,truncated:true}])('reports one final Codex result after its native outcome ($outcome, progress=$progress)',async({outcome,progress,truncated=false})=>{
+it.each([
+ {outcome:'completed',progress:false,truncated:false},
+ {outcome:'completed',progress:true,truncated:false},
+ {outcome:'failed',progress:true,truncated:false},
+ {outcome:'interrupted',progress:false,truncated:false},
+ {outcome:'exit',progress:false,truncated:false},
+ {outcome:'completed',progress:false,truncated:true}
+])('reports one final Codex result after its native outcome ($outcome, progress=$progress, truncated=$truncated)',async({outcome,progress,truncated})=>{
  let reportCalls=0;const reportInputs:string[]=[];
  const provider=createServer(async(req,res)=>{
   let raw='';for await(const part of req)raw+=part;reportCalls++;
@@ -944,7 +951,11 @@ it.each([{outcome:'completed',progress:false},{outcome:'completed',progress:true
  const sockets:WebSocket[]=[];
  async function open(id:string){const frames:any[]=[];const ws=new WebSocket(`ws://127.0.0.1:${app.host.address().port}/host`,{headers:{authorization:'Bearer host-test','x-pi-coffee-user':'owner'}});sockets.push(ws);ws.on('message',raw=>{const f=JSON.parse(String(raw));frames.push(f);const e=f.event;if(e?.type==='extension_ui_request'&&e.method==='select'&&e.title.startsWith('MISHU：事件提醒'))ws.send(JSON.stringify({v:1,type:'ui_response',requestId:randomUUID(),id:e.id,value:'开启事件提醒'}));if(id===source.id&&e?.type==='extension_ui_request'&&e.method==='confirm'&&['开启事件提醒？','关闭事件提醒？'].includes(e.title))ws.send(JSON.stringify({v:1,type:'ui_response',requestId:randomUUID(),id:e.id,confirmed:true}));});await once(ws,'open');ws.send(JSON.stringify({v:1,type:'open',sessionId:id,nativeProtocol:1}));await expect.poll(()=>frames.some(f=>f.type==='opened'),{timeout:10000}).toBe(true);return {ws,frames};}
  try{
-  const dst=await open(target.id);dst.ws.send(JSON.stringify({v:1,type:'prompt',requestId:'direct-target',text:'run delayed final tracking'+(progress?' with progress':'')+(truncated?' '+ 'x'.repeat(4100)+' FINAL_LIMITATION_MUST_BE_READ':'')}));
+  // Keep 4,100 characters before the omitted tail. A single unbroken word
+  // stalls Harness's synchronous token estimate before the provider sees it.
+  const log=truncated?Array.from({length:410},(_,n)=>'line '+String(n).padStart(4,'0')+' ').join(''):'';
+  const text='run delayed final tracking'+(progress?' with progress':'')+(truncated?' '+log+' FINAL_LIMITATION_MUST_BE_READ':'');
+  const dst=await open(target.id);dst.ws.send(JSON.stringify({v:1,type:'prompt',requestId:'direct-target',text}));
   await expect.poll(()=>dst.frames.some(f=>f.event?.type==='extension_ui_request'),{timeout:10000}).toBe(true);
   await app.call({action:'select',id:source.id,selected:true});await setupThroughChat(app,source.id,target.id,false);
   const token=(await app.host.mishuRuntime('owner',source.id)).env.PI_COFFEE_MISHU_TOKEN,req=async(body:unknown)=>await(await app.call(body,'owner',token,'/api/mishu/runtime')).json();
@@ -976,17 +987,24 @@ it.each([{outcome:'completed',progress:false},{outcome:'completed',progress:true
   await writeFile(join(app.root,'codex-home','allow-terminal'),'');
   const expected=outcome==='completed'?'reply-available':outcome==='exit'?'uncertain':'incomplete';
   await expect.poll(async()=>(await req({...base,operation:'get',taskId:brief.taskId})).task?.observation,{timeout:10000}).toBe(expected);
-  await expect.poll(async()=>{const status=await req({action:'status'});return status.origin==='user-intent'&&status.notifications.backlog===0;},{timeout:10000}).toBe(true);
+  await expect.poll(async()=>{
+   const {origin,notifications}=await req({action:'status'});
+   return {origin,backlog:notifications.backlog};
+  },{timeout:10000}).toEqual({origin:'user-intent',backlog:0});
   const final=await req({...base,operation:'get',taskId:brief.taskId});expect(final.task.observation).toBe(expected);expect(final.task.fact.latestReply).toContain('echo: run delayed final tracking');expect(final.task.acceptance).toBe('pending');
   expect(reportCalls).toBe(progress?2:1);expect(final.task.reports).toHaveLength(progress?2:1);expect(final.task.reports.every((r:any)=>r.state==='committed')).toBe(true);
   if(progress){expect(final.task.reports[0].events[0]).toMatchObject({state:'watching',latestReply:'PROGRESS_ONE_OF_THREE'});expect(final.task.reports[0].events[0].text).not.toContain('echo: run delayed final tracking');}
   expect(final.task.reports.at(-1).events.at(-1)).toMatchObject({state:expected,latestReply:expect.stringContaining('echo: run delayed final tracking')});
   if(truncated){
    expect(final.task.fact).toMatchObject({truncated:true,latestReplyTruncated:true});
+   expect(final.task.fact.latestReply).toHaveLength(4000);
+   expect(final.task.fact.latestReply).toBe(('echo: '+text).slice(0,4000));
    expect(final.task.fact.latestReply).not.toContain('FINAL_LIMITATION_MUST_BE_READ');
    expect(final.task.reports.at(-1).events.at(-1)).toMatchObject({truncated:true,latestReplyTruncated:true});
    const facts=JSON.parse(reportInputs.at(-1)!.split('<task-facts>\n')[1].split('\n</task-facts>')[0]);
    expect(facts).toMatchObject({truncated:true,latestReplyTruncated:true});
+   expect(facts.latestReply).toBe(final.task.fact.latestReply);
+   expect(reportInputs.at(-1)).not.toContain('FINAL_LIMITATION_MUST_BE_READ');
    expect(reportInputs.at(-1)).toContain('截断');
   }
  }finally{await mkdir(join(app.root,'codex-home'),{recursive:true});await writeFile(join(app.root,'codex-home','allow-final'),'');await writeFile(join(app.root,'codex-home','allow-terminal'),'');for(const socket of sockets)socket.close();provider.closeAllConnections();await new Promise<void>(r=>provider.close(()=>r()));}

@@ -1,5 +1,5 @@
-import {expect,it} from 'vitest';
-import {mkdtemp,mkdir,rm} from 'node:fs/promises';
+import {expect,it,vi} from 'vitest';
+import {mkdtemp,mkdir,rm,readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {CodexSessionFactory} from '../src/host/codex-adapter.js';
@@ -32,6 +32,7 @@ it('Pi drops native tools on load and dynamic changes, denies calls and filters 
  expect(tools).toEqual(['read']);
  const call=hooks.get('tool_call')![0];
  expect(await call({toolName:'computer_use'},{})).toMatchObject({block:true});
+ expect(await call({toolName:'remoteControl'},{})).toMatchObject({block:true});
  expect(await call({toolName:'read'},{})).toBeUndefined();
  const clean=hooks.get('before_provider_request')![0];
  const keep={type:'function',name:'read'};
@@ -39,17 +40,44 @@ it('Pi drops native tools on load and dynamic changes, denies calls and filters 
  expect(result.tools).toEqual([keep]);
  const google=await clean({payload:{tools:[{computerUse:{}},{functionDeclarations:[{name:'read'},{name:'browser_click'}]}]}},{});
  expect(google.tools).toEqual([{functionDeclarations:[{name:'read'}]}]);
+ const nested=await clean({payload:{config:{tools:[{functionDeclarations:[{name:'read'},{name:'computer_use'}]}]},
+  toolConfig:{tools:[{toolSpec:{name:'remote_control'}},{toolSpec:{name:'read'}}]}}},{});
+ expect(nested.config.tools).toEqual([{functionDeclarations:[{name:'read'}]}]);
+ expect(nested.toolConfig.tools).toEqual([{toolSpec:{name:'read'}}]);
 });
 
-it('quarantines an inherited GUI MCP server under a custom name, preserving unrelated tools on new and resumed threads',async()=>{
+it('Pi rejects stale managed Work capabilities inherited by ordinary Chat',async()=>{
+ vi.stubEnv('PI_COFFEE_INITIAL_MODE','chat');
+ vi.stubEnv('COFFEE_TOOLS_URL','http://127.0.0.1:1/coffee-tools');
+ vi.stubEnv('COFFEE_TOOLS_TOKEN','fixture');
+ vi.stubEnv('PI_COFFEE_PEER_TOKEN',undefined);
+ const hooks=new Map<string,Function[]>();
+ let tools=['read','coffee_tools_call','coffee_tools_search'];
+ try{
+  await hostEnvironment({registerCommand(){},registerTool(){},getActiveTools:()=>tools,setActiveTools:(list:string[])=>{tools=list;},
+   on(name:string,fn:Function){hooks.set(name,[...hooks.get(name)??[],fn]);}} as unknown as ExtensionAPI);
+  for(const hook of hooks.get('session_start')??[])await hook({},{});
+  expect(tools).toEqual(['read']);
+  expect(await hooks.get('tool_call')![0]({toolName:'coffee_tools_search'},{})).toMatchObject({block:true});
+  const safe=await hooks.get('before_provider_request')![0]({payload:{tools:[
+   {type:'function',function:{name:'coffee_tools_call'}},{name:'read'}
+  ]}},{});
+  expect(safe.tools).toEqual([{name:'read'}]);
+ }finally{vi.unstubAllEnvs();}
+});
+
+it.each(['none','work','chat'])('quarantines inherited GUI servers on new and resumed Codex threads with %s access',async access=>{
  const root=await mkdtemp(join(tmpdir(),'coffee-gui-servers-'));
  const home=join(root,'codex');await mkdir(home);
  const factory=new CodexSessionFactory({cwd:root,cliPath:process.execPath,
+  coffeeTools:access==='none'?undefined:async()=>({url:'http://127.0.0.1:1/coffee-tools',token:'fixture',assistanceOnly:access==='chat'}),
   commandArgs:[resolve('test/fixtures/fake-codex-app-server.mjs')],codexHome:home,env:{FAKE_GUI_MCP:'yes'}});
  try{
   const session=await factory.create({sessionId:'gui'});
   await session.stop();
   const again=await factory.create({sessionId:'gui'});
   await again.stop();
+  const trace=await readFile(join(home,'gui-checks.log'),'utf8');
+  expect(trace.trim().split('\n')).toEqual(['thread/start','thread/resume']);
  }finally{await factory.close();await rm(root,{recursive:true,force:true});}
 });

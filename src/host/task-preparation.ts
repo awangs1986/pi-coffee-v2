@@ -1,6 +1,6 @@
 import {holdTaskLifecycle} from './task-lifecycle.js';
 import {acquireFileLease,type FileLease} from './linux-file-lease.js';
-import {ForkTurnFailure} from './fork.js';
+import {ForkTurnFailure,forkTurnTimeout} from './fork.js';
 import type {AgentHistory} from './agent-adapter.js';
 import {bounded,preparationExecution,readPreparationArtifact} from './preparation-execution.js';
 import {FORK_EVIDENCE_MAX_BYTES,forkHistoryReceipt} from './fork-evidence.js';
@@ -10,6 +10,7 @@ import {durableJson, privateDir, readJson, sha} from './restore-files.js';
 import {parseAgentEngine, CHAT_ENGINES, type AgentEngine} from '../shared/protocol.js';
 import {PI_ONLY_ENGINES, type AgentSessionFactory, type AgentSession} from './agent-adapter.js';
 import type {Workspaces, Conversation} from './workspaces.js';
+import {NativeLaunchError,unavailableAgent} from './native-launch.js';
 
 export interface PreparationBudgets {stageMs:number;operationMs:number;cleanupMs:number;}
 export const PREPARATION_BUDGETS:PreparationBudgets={stageMs:120000,operationMs:600000,cleanupMs:10000};
@@ -68,7 +69,12 @@ export class TaskPreparation {
  }
  private project(task:Conversation):Conversation {
   const source=task.forking?this.targets.get(task.forking.targetId):undefined;
-  if(source?.input.sourceId===task.id&&this.running.has(source.operationId)&&task.forking)task={...task,forking:{...task.forking,status:'preparing'}};
+  if(source?.input.sourceId===task.id&&this.running.has(source.operationId)&&task.forking){
+   // An authorized resume keeps its operation and target IDs. Expose the
+   // running revision so other tabs cannot unlock it using an earlier failure.
+   const forking={...task.forking,status:'preparing' as const,operationId:source.operationId,revision:source.revision};
+   task={...task,forking};
+  }
 
   if(!task.preparationId||task.recoveryReceipt)return task;const record=this.records.get(task.preparationId);
   if(!record)return {...task,creationState:'failed',creationError:'Preparation journal unavailable'};
@@ -166,7 +172,7 @@ export class TaskPreparation {
  private async stage<T>(record:Record,name:string,run:()=>Promise<T>):Promise<T>{
   const controller=this.controllers.get(record.operationId)!;controller.signal.throwIfAborted();
   record.status='running';record.phase=name;record.revision++;await this.save(record);
-  const duration=['summary','seed'].includes(name)?Math.max(this.budgets.stageMs,180000):this.budgets.stageMs;
+  const duration=['summary','seed'].includes(name)?Math.max(this.budgets.stageMs,forkTurnTimeout(name)):this.budgets.stageMs;
   const deadline=Date.now()+duration;
   const work=this.track(record,()=>preparationExecution.run({operationId:record.operationId,signal:controller.signal,deadline},()=>Promise.resolve().then(run)));
   const result=await bounded(()=>work,duration,controller.signal);
@@ -187,7 +193,7 @@ export class TaskPreparation {
   const {workspaces:ws,factory}=this.options;let session:AgentSession|undefined;
   const timer=setTimeout(()=>this.controllers.get(record.operationId)?.abort(Error('Preparation operation deadline exceeded')),this.budgets.operationMs);
   try{
-   await this.stage(record,'readiness',async()=>{const available=factory.engineAvailability?await factory.engineAvailability(record.input.engine!):(await factory.engines?.()??PI_ONLY_ENGINES).find(e=>e.id===record.input.engine);if(!available?.available)throw Error(available?.reason??'Agent unavailable');});
+   await this.stage(record,'readiness',async()=>{const available=factory.engineAvailability?await factory.engineAvailability(record.input.engine!):(await factory.engines?.()??PI_ONLY_ENGINES).find(e=>e.id===record.input.engine);if(!available?.available)throw unavailableAgent(available);});
    if(record.input.sourceId){
     const sourceId=record.input.sourceId,mode=record.kind==='native-fork'?'native':'handoff';
     if(!record.receipts?.summary){
@@ -230,7 +236,9 @@ export class TaskPreparation {
    const uncertain=Boolean((error as {cleanupUncertain?:boolean})?.cleanupUncertain)||(failedPhase==='workspace'&&(wasCancelled||/deadline|timed out/i.test(error instanceof Error?error.message:'')))||!(error instanceof ForkTurnFailure)&&['native-binding','summary-binding','seed-binding','summary','seed','settings','cleanup'].includes(record.phase);
    record.failedPhase=failedPhase;
    this.controllers.get(record.operationId)?.abort(error);
-   record.error=(error instanceof Error?error.message:'Preparation failed').slice(0,1000);record.allowedActions=[];record.phase='cleanup';record.revision++;await this.save(record);
+   record.error=(error instanceof NativeLaunchError?'['+error.engine+' / '+error.reasonCode+'] '+error.message:
+     error instanceof Error?error.message:'Preparation failed').slice(0,1000);
+   record.allowedActions=[];record.phase='cleanup';record.revision++;await this.save(record);
    try{
     await bounded(async()=>{await Promise.allSettled(this.inFlight.get(record.operationId)??[]);await session?.stop();await factory.resetTaskRuntime?.(record.targetTaskId);},this.budgets.cleanupMs);
     record.status=uncertain?'uncertain':wasCancelled?'cancelled':'failed';

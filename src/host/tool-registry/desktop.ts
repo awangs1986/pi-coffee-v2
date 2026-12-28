@@ -2,7 +2,8 @@ import type {LaunchRecord,ProcessIdentity,ProcessSnapshot,ProviderSession} from 
 import type {DesktopBinding,DesktopCapability,DesktopSession} from '../desktop-provider.js';
 import {object,refused,type Params} from './registry.js';
 import type {Capability} from './runner.js';
-import type {ManagedProvider as DesktopProvider,Mode as Level} from '../desktop-authority.js';
+import type {ReleaseRefs} from './release-refs.js';
+import {retireTurn,type ManagedProvider as DesktopProvider,type Mode as Level} from '../desktop-authority.js';
 // Interpret common user restrictions only. A phrase cannot authorize a
 // device or override an existing restriction. Keep the original text out
 // of leases and journals. Explicit stop always takes the normal stop path.
@@ -61,8 +62,11 @@ function titleBar(controls:unknown[]){
 
 export class DesktopTurn {
  private session?:Promise<DesktopSession>;
+ private device?:()=>void;
+ private unresolved?:()=>void;
  private view?:string;
  private busy=false;
+ private calls=0;
  private pending=false;
  private watchable=false;
  private keyboard=false;
@@ -73,8 +77,42 @@ export class DesktopTurn {
  private commandProbe?:(query:string)=>Promise<ProcessSnapshot|undefined>;
  setCommandProbe(probe:(query:string)=>Promise<ProcessSnapshot|undefined>){this.commandProbe=probe;}
  constructor(private provider:DesktopProvider,private binding:DesktopBinding,private mode:Level,private requestId='',
-  private renew?:()=>Promise<DesktopBinding|undefined>){}
+  private renew?:()=>Promise<DesktopBinding|undefined>,private refs?:ReleaseRefs,
+  private reconciliation?:{
+   hold(id:string,release:()=>void):void;
+   notSent(id:string):Promise<void>;
+   confirm(receipt:{operationId:string;status:string;dispatch:string}):Promise<void>;
+  }){}
  async invoke(name:DesktopCapability['name'],args:Params,signal:AbortSignal,operationId:string,callId?:string):Promise<Params>{
+  const done=this.refs?.pin('call');
+  this.calls++;
+  try{return await this.issue(name,args,signal,operationId,callId);}
+  finally{
+   this.calls--;
+   if(this.pending){
+    if(!this.unresolved&&this.refs){
+     this.unresolved=this.refs.pin('unconfirmed');
+     const operation=this.provider.journal?.latest(this.binding)?.operation;
+     if(operation?.status==='effect_unknown')this.reconciliation?.hold(operation.operationId,this.unresolved);
+    }
+   }
+   else{this.unresolved?.();this.unresolved=undefined;}
+   done?.();
+  }
+ }
+ // A provider switch cannot inherit any device state. The original
+ // instance must finish its work before another lease can be issued.
+ replacementBarrier(){
+  if(this.calls||this.busy)return 'desktop_busy';
+  if(this.pending||this.saved||this.hasCommandResources)return 'reconcile_required';
+  try{
+   const last=this.provider.journal?.latest(this.binding);
+   if(last?.operation?.status==='effect_unknown'||last?.outcome==='effect_unknown'||
+      last?.document?.progress==='waiting_reopen')return 'reconcile_required';
+  }catch{return 'reconcile_required';}
+ }
+ retire(){retireTurn(this.binding);}
+ private async issue(name:DesktopCapability['name'],args:Params,signal:AbortSignal,operationId:string,callId?:string):Promise<Params>{
   const b=this.binding,journal=this.provider.journal;
   if(signal.aborted||!await b.current())return refused('desktop_permission_changed');
   if(this.busy)return refused('desktop_busy');
@@ -100,7 +138,12 @@ export class DesktopTurn {
      // Query prior receipts before offering guidance. A rejected plan must
      // neither reserve an input nor hide a previous unresolved operation.
      const prior=journal.reserve(b,this.requestId,callId,args,operationId,fresh&&!blocked);
-     if(prior)return blocked&&prior.reason==='inspect_first'?blocked:prior;
+     if(prior){
+      // Only the local journal knows we never dispatched the new reservation.
+      // Return the earlier operation unchanged without pinning another one.
+      if(prior.replay===true&&prior.operationId!==operationId)await this.reconciliation?.notSent(operationId);
+      return blocked&&prior.reason==='inspect_first'?blocked:prior;
+     }
     }catch{return refused('receipt_unavailable');}
    }else if(this.pending)return refused('effect_unknown');
    if(!fresh)return refused('inspect_first');
@@ -149,8 +192,11 @@ export class DesktopTurn {
    }
    const b=this.binding;
    let session:DesktopSession & Partial<Pick<ProviderSession,'receipt'|'reconcile'>>;
-   try{session=await (this.session??=this.provider.open(b));}
-   catch(error){
+   try{
+    this.device??=this.refs?.pin('device');
+    session=await (this.session??=this.provider.open(b));
+   }catch(error){
+    this.device?.();this.device=undefined;
     this.session=undefined;
     const detail=error as {eventId?:unknown;message?:unknown;reportUnavailable?:unknown};
     const reason=typeof detail?.message==='string'&&['target_changed','target_unavailable','desktop_not_authorized','binding_changed'].includes(detail.message)
@@ -163,6 +209,7 @@ export class DesktopTurn {
    if(journal&&!session.receipt&&name==='desktop.run')return refused('receipt_unavailable');
    if(journal&&session.receipt&&name!=='desktop.run'){
     const receipt=await journal.reconcile(b,id=>session.receipt!(id));
+    if(receipt&&receipt.status!=='effect_unknown')await this.reconciliation?.confirm(receipt);
     this.pending=receipt?.status==='effect_unknown';
     if(signal.aborted||!await b.current())return refused('desktop_permission_changed');
     if(name==='desktop.status'&&receipt)
@@ -182,6 +229,7 @@ export class DesktopTurn {
       ack=await session.reconcile(prior.operationId);
      if(object(ack)&&ack.settled===true&&ack.id===prior.operationId){
       const receipt=await journal.reconcile(b,id=>session.receipt!(id),ack);
+      if(receipt&&receipt.status!=='effect_unknown')await this.reconciliation?.confirm(receipt);
       this.pending=!receipt||receipt.status==='effect_unknown';
      }
      if(signal.aborted||b.signal.aborted||!await b.current())return refused('desktop_permission_changed');
@@ -284,6 +332,12 @@ export class DesktopTurn {
   const snapshot=query?await this.commandProbe(query).catch(()=>undefined):undefined;
   if(await valid())return work.check({stage:'finish',snapshot});
  }
+ stopConfirmed(){
+  if(!this.session||!this.provider.journal)return true;
+  const receipt=this.provider.journal.latest(this.binding);
+  return receipt?.confirmed===true&&receipt.displayReturned!==false&&
+   (receipt.display==='not_requested'||receipt.display==='returned');
+ }
  async close(){
   if(!this.session)return;
   let timer:ReturnType<typeof setTimeout>|undefined;
@@ -291,14 +345,15 @@ export class DesktopTurn {
    await Promise.race([this.session.then(s=>s.close()),new Promise<never>((_,reject)=>{
     timer=setTimeout(()=>reject(Error('desktop_stop_timeout')),15000);
    })]);
+   if(this.stopConfirmed()){this.device?.();this.device=undefined;}
   }catch(error){this.provider.closeFailed?.(this.binding);throw error;}
   finally{clearTimeout(timer);}
  }
 }
-export function desktopEntries(provider:DesktopProvider|undefined,current:()=>DesktopTurn|undefined):Capability[]{
+export function desktopEntries(provider:DesktopProvider|undefined,current:(id:string)=>Pick<DesktopTurn,'invoke'>|undefined):Capability[]{
  return (provider?.capabilities??[]).map(cap=>{
   const name=cap.name.split('.')[1] as keyof typeof vocabulary;
-  const description=name==='inspect'&&provider?.version==='0.13.1'?
+  const description=name==='inspect'&&(provider?.version==='0.13.1'||provider?.version==='0.13.2')?
    'First inspect a named window without control. Inspect its returned ID with requestControl for edits. Follow guidance. If launchRef is offered, launch once and inspect again. After interruption inspect read-only and never replay uncertain input. '+cap.description:
    name==='inspect'&&provider?.version==='0.13.0'?
    'First inspect a named window without control. Then inspect its returned ID with requestControl for edits. '+cap.description:
@@ -308,6 +363,6 @@ export function desktopEntries(provider:DesktopProvider|undefined,current:()=>De
   return {definition:{name:cap.name,description:(name==='run'?'Image click requires {base,steps:[{op:"click",frame,x,y},{op:"waitChange"}]} after a fresh watchable region. Do not put region or frame at top level. ':'' )+description,version:1,scopes:['work'],effect:cap.effect,
    priority:100,providerId:'desktop-runner',entrypointId:cap.name,timeoutMs:name==='inspect'?340000:20000,
    aliases:vocabulary[name],tags:['desktop',name],inputSchema:cap.inputSchema},
-   load:async()=>({invoke:async(args,signal,operationId,active)=>current()?.invoke(cap.name,args,signal,operationId,active.callId)??refused('desktop_permission_required')})};
+   load:async()=>({invoke:async(args,signal,operationId,active)=>current(active.turn)?.invoke(cap.name,args,signal,operationId,active.callId)??refused('desktop_permission_required')})};
  });
 }

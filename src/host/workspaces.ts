@@ -1,5 +1,8 @@
+import {applyRepositorySelection,changeTaskRepository as switchRepository,listTaskRepositories,recoverTaskRepositories,taskRepositoryPaths,verifyTaskRepositoryOrigin,
+  type TaskRepositoryState,type TaskRepositoryChange,type TaskRepositoryPorts} from './task-repositories.js';
 import {TurnReview,rangeId,type LastChange,type TurnSnapshot,type TurnSelection} from './turn-review.js';
 import {TurnRepositoryStore} from './turn-repositories.js';
+import {protectRepositoryState} from './repository-rollback-fence.js';
 export type {TurnSnapshot} from './turn-review.js';
 import {resolveGiteaWorkLinks} from './gitea-work-links.js';
 import {writeForkHistory} from './fork-evidence.js';
@@ -25,14 +28,14 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID, createHash } from "node:crypto";
 import { mkdir, readFile, writeFile, rename, readdir, readlink, realpath, rm, stat, cp, lstat, appendFile, copyFile } from "node:fs/promises";
-import { join, resolve, relative, isAbsolute, normalize, basename, dirname } from "node:path";
+import { join, resolve, relative, isAbsolute, normalize, basename, dirname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 const exec = promisify(execFile);
 /** `forge` is absent on Gitea Projects registered before GitHub support (ADR-0022). */
 export type ProjectForge = "gitea" | "github";
 export interface Project { githubAccountId?:string; id: string; name: string; path: string; branch: string; repoUrl?: string; repoId?: string; webUrl?: string; forge?: ProjectForge }
 export interface NativeBinding { writers?:"idle"|"unknown";state:"prepared"|"starting"|"bound";id?:string;requestedId?:string}
-export interface Conversation { preparationId?:string;rootReservation?:{dev:number;ino:number}; gitEmailRepair?:GitEmailRepair; retainedNativeBindings?:{engine:AgentEngine;nativeId:string}[];retiredOperationIds?:string[]; recoveryReceipt?:{operationId:string;digest:string}; readCompletionId?:string; completionId?:string;completedAt?:string; lastRunStatus?:SessionSummary["runStatus"]; lastActivityAt?:string; nativeContextEmpty?:boolean; contextReset?:{id:string;at:string;title?:string}; fork?:ForkState;forking?:ForkProgress; githubAccountId?:string;takeoverTitle?:string; retainedNativeIds?:string[]; takeover?:TakeoverState; takeoverSegments?:TakeoverSegment[]; taskRoot?:string; id: string; engine?: AgentEngine; nativeBinding?: NativeBinding; acceptedRequestIds?:string[]; projectId?: string; workspaceKind?: "chat" | "project"; vmId?:string; creationState?:"creating"|"ready"|"failed"; creationError?:string; startBranch?:string; publishStarted?:boolean; directoryCreated?:boolean; cwd: string; branch: string; archived: boolean; createdAt: string; startSha?: string; lastRemoteSha?: string; lastRemoteAt?: string; syncError?: string; pullRequest?: PullRequest; legacyCwd?:string; migrationBranch?:string; runState?: "running" | "idle" | "interrupted"; workspaceRemoved?: boolean; cleanupStarted?:boolean; artifacts?: Artifact[]; baseline?: Record<string,string>; quiesced?: boolean; turnSnapshot?: TurnSnapshot; lastChange?:LastChange }
+export interface Conversation { repositoryRevision?:number;repositories?:TaskRepositoryState;repositoryKey?:string;repositoryBaseBranch?:string; preparationId?:string;rootReservation?:{dev:number;ino:number}; gitEmailRepair?:GitEmailRepair; retainedNativeBindings?:{engine:AgentEngine;nativeId:string}[];retiredOperationIds?:string[]; recoveryReceipt?:{operationId:string;digest:string}; readCompletionId?:string; completionId?:string;completedAt?:string; lastRunStatus?:SessionSummary["runStatus"]; lastActivityAt?:string; nativeContextEmpty?:boolean; contextReset?:{id:string;at:string;title?:string}; fork?:ForkState;forking?:ForkProgress; githubAccountId?:string;takeoverTitle?:string; retainedNativeIds?:string[]; takeover?:TakeoverState; takeoverSegments?:TakeoverSegment[]; taskRoot?:string; id: string; engine?: AgentEngine; nativeBinding?: NativeBinding; acceptedRequestIds?:string[]; projectId?: string; workspaceKind?: "chat" | "project"; vmId?:string; creationState?:"creating"|"ready"|"failed"; creationError?:string; startBranch?:string; publishStarted?:boolean; directoryCreated?:boolean; cwd: string; branch: string; archived: boolean; createdAt: string; startSha?: string; lastRemoteSha?: string; lastRemoteAt?: string; syncError?: string; pullRequest?: PullRequest; legacyCwd?:string; migrationBranch?:string; runState?: "running" | "idle" | "interrupted"; workspaceRemoved?: boolean; cleanupStarted?:boolean; artifacts?: Artifact[]; baseline?: Record<string,string>; quiesced?: boolean; turnSnapshot?: TurnSnapshot; lastChange?:LastChange }
 interface Artifact { path:string; modifiedAt:string; size:number; available:boolean }
 /** Engines whose runs record a turn snapshot. Claude Code is not covered yet (owner decision 2026-09-28). */
 export const TURN_SNAPSHOT_ENGINES: ReadonlySet<AgentEngine> = new Set<AgentEngine>(["pi","codex"]);
@@ -107,6 +110,8 @@ export class Workspaces {
   private exportTail:Promise<void>=Promise.resolve();
   private committedState?:State;
   private publicationError?:string;
+  private readonly repositoryConflicts=new Set<string>();
+  private repositoryPublication?:Promise<void>;
   private readonly exportedTasks=new Map<string,string>();
   private initialized = false;
   private startupReconciliationPending=false;
@@ -153,6 +158,14 @@ export class Workspaces {
   }
   private async reconcileStartup(){const run=async()=>{
     let interrupted=false;
+    // A stopped Host may have left either half of a checkout swap on disk.
+    // Resolve it before serving a path or opening any native process.
+    for(const task of this.state.conversations){
+      if(task.taskRoot&&this.taskRoot&&task.taskRoot===join(this.taskRoot,task.id)){
+        try{await recoverTaskRepositories(task);}
+        catch{this.repositoryConflicts.add(task.id);}
+      }
+    }
     for(const c of this.state.conversations){if(c.fork?.status==='preparing'){c.fork.status='failed';c.fork.error='Host restarted during Fork; retained files and native history require inspection. No automatic retry.';interrupted=true;}if(c.forking?.status==='preparing'){c.forking.status='failed';c.forking.error='Fork interrupted by Host restart';interrupted=true;}}
     for(const c of this.state.conversations)if(c.takeover?.status==='preparing'){c.takeover.status='failed';c.takeover.error='Host restarted during takeover; original binding retained. Inspect preparation records before retrying.';interrupted=true;}
     for(const c of this.state.conversations) if(c.runState==="running" || c.lastRunStatus==="running") {
@@ -165,9 +178,29 @@ export class Workspaces {
     };if(this.backupWriterFence)await this.backupWriterFence.runWriter('platform',run);else await run();
   }
   private async save() {return this.backupWriterFence?this.backupWriterFence.runWriter('platform',()=>this.saveState()):this.saveState();}
-  private async saveState(exportTasks=true) {
+  private async saveState(exportTasks=true, replacement?:Conversation) {
+    // A save for a different task must never republish the previous repository
+    // while the checkout is being committed. Keep the live object unchanged
+    // until the registry rename has succeeded.
+    while(!replacement&&this.repositoryPublication)await this.repositoryPublication;
     const snapshot=structuredClone(this.state);
-    const next=this.saveTail.then(async()=>{try{await durableJson(join(this.root,'.coffee','state.json'),snapshot);this.committedState=snapshot;this.publicationError=undefined;}catch(error){this.publicationError='Registry publication failed; last committed task bindings are retained';throw error;}});
+    if(replacement){
+      const index=snapshot.conversations.findIndex(t=>t.id===replacement.id);
+      if(index<0)throw Error('Task disappeared during repository switch');
+      applyRepositorySelection(snapshot.conversations[index],structuredClone(replacement));
+    }
+    const next=this.saveTail.then(async()=>{
+      const file=join(this.root,'.coffee','state.json');
+      try{await durableJson(file,snapshot);this.publicationError=undefined;}
+      catch(error){
+        this.publicationError='Registry publication failed; inspect workspace storage';
+        // A directory sync error after the atomic rename must not cause an
+        // in-memory rollback to a checkout the on-disk registry no longer names.
+        if(!replacement||await readFile(file,'utf8').catch(()=>null)!==JSON.stringify(snapshot))throw error;
+      }
+      if(replacement)applyRepositorySelection(this.conversation(replacement.id),replacement);
+      this.committedState=snapshot;
+    });
     this.saveTail=next.catch(()=>undefined);await next;
     if(!exportTasks)return;
     const exported=this.exportTail.then(async()=>{
@@ -225,6 +258,7 @@ export class Workspaces {
     if(input.project){const existing=this.state.projects.find(p=>p.id===input.project!.id);if(existing&&JSON.stringify(existing)!==JSON.stringify(input.project))throw restoreFail('project_changed');}
     // Fields are allowlisted by the native adapter. Current roles, queue stores,
     // authentication and MISHU execution journals never come through this seam.
+    await protectRepositoryState(input.conversation);
     const recovered=structuredClone(input.conversation);recovered.recoveryReceipt={operationId:input.operationId,digest:input.digest};
     const at=this.state.conversations.findIndex(c=>c.id===recovered.id);if(at<0)this.state.conversations.push(recovered);else this.state.conversations[at]=recovered;
     if(input.project&&!this.state.projects.some(p=>p.id===input.project!.id))this.state.projects.push(structuredClone(input.project));
@@ -363,9 +397,94 @@ export class Workspaces {
     this.state.sidebar={...sidebar,collapsed:[...sidebar.collapsed.filter(id=>id!==projectId),...(collapsed?[projectId]:[])]};
     await this.save();return this.state.sidebar;
   }); }
-  async list() { await this.load();const state=structuredClone(this.committedState??this.state);if(this.publicationError)for(const task of state.conversations){const live=this.state.conversations.find(c=>c.id===task.id);if(live?.takeover?.status==='failed'&&task.takeover?.id===live.takeover.id&&task.engine===live.engine)task.takeover=structuredClone(live.takeover);}if(this.preparationProjection)state.conversations=state.conversations.map(c=>this.preparationProjection!(c));const accounts=await this.githubAccounts?.list();return {...state,...(this.publicationError?{metadataPublicationError:this.publicationError}:{}),projects:state.projects.map(p=>({...p,...(accounts&&p.forge==='github'?{githubAccountLogin:accounts.find(a=>a.id===p.githubAccountId)?.login??null}:{})})),vmId:this.ownerId,capabilities:{...(this.preparationProjection?{taskPreparation:true}:{}),chatWorkspaces:true,taskGitHubAccounts:Boolean(this.githubAccounts),forges:{gitea:Boolean(this.forge),github:Boolean(this.githubAccounts||this.github),...(this.githubAccounts?{githubAccounts:true}:{})}}}; }
+  async list() { await this.load();const state=structuredClone(this.committedState??this.state);if(this.publicationError)for(const task of state.conversations){const live=this.state.conversations.find(c=>c.id===task.id);if(live?.takeover?.status==='failed'&&task.takeover?.id===live.takeover.id&&task.engine===live.engine)task.takeover=structuredClone(live.takeover);}if(this.preparationProjection)state.conversations=state.conversations.map(c=>this.preparationProjection!(c));for(const task of state.conversations){
+      if(this.repositoryConflicts.has(task.id)){task.creationState='failed';task.creationError='Repository switch requires recovery. All checkouts were retained.';}
+      if(task.repositories){
+        task.repositoryKey=task.repositories.activeKey;
+        const active=task.repositories.slots.find(slot=>slot.key===task.repositoryKey);
+        if(!active||active.projectId!==task.projectId||active.branch!==task.branch){
+          task.creationState='failed';task.creationError='Repository selection requires recovery.';
+        }else task.repositoryBaseBranch=active.baseBranch;
+        delete task.repositories;
+      }
+    }
+    const accounts=await this.githubAccounts?.list();return {...state,...(this.publicationError?{metadataPublicationError:this.publicationError}:{}),projects:state.projects.map(p=>({...p,...(accounts&&p.forge==='github'?{githubAccountLogin:accounts.find(a=>a.id===p.githubAccountId)?.login??null}:{})})),vmId:this.ownerId,capabilities:{...(this.preparationProjection?{taskPreparation:true}:{}),chatWorkspaces:true,taskGitHubAccounts:Boolean(this.githubAccounts),forges:{gitea:Boolean(this.forge),github:Boolean(this.githubAccounts||this.github),...(this.githubAccounts?{githubAccounts:true}:{})}}}; }
   async lookup(id:string) { await this.load();return this.state.conversations.find(c=>c.id===id); }
+  /** The capacity reader must never initialize, reconcile or export a task.
+   * Use the last committed registry, including parked repository slots. */
+  storageInventory() {
+    const state = this.committedState;
+    if (!state || this.startupReconciliationPending || this.publicationError) throw Error('Storage registry unavailable');
+    return {
+      taskRoot:this.taskRoot, projects:new Map(state.projects.map(p=>[p.id,p.name])),
+      tasks:state.conversations.filter(task=>!task.workspaceRemoved),
+      current:()=>state === this.committedState && !this.publicationError,
+      blocked:(id:string)=>this.repositoryConflicts.has(id) || this.tails.has(this.conversationLock(id)) || Boolean(this.repositoryPublication),
+    };
+  }
   async lookupByCwd(cwd:string){await this.load();return this.state.conversations.find(c=>samePath(c.cwd,cwd));}
+  private baseBranch(c:Conversation){
+    const active=c.repositories?.slots.find(slot=>slot.key===c.repositories?.activeKey);
+    if(c.repositories&&(!active||active.projectId!==c.projectId||active.branch!==c.branch))throw Error('Repository selection is inconsistent');
+    return active?.baseBranch??this.project(c.projectId).branch;
+  }
+  private repositoryPorts(save:()=>Promise<void>=async()=>{throw Error('Read-only repository inspection')},active?:Conversation):TaskRepositoryPorts {
+    return {
+      ownerId:this.ownerId,project:id=>this.project(id),save,
+      git:(cwd,args,accountId)=>this.git(cwd,args,2*1024*1024,accountId),
+      clone:async(project,branch,destination)=>{
+        if(!project.repoUrl)throw Error('Project has no remote repository');
+        const account=active?.projectId===project.id?active.githubAccountId:project.githubAccountId;
+        if(project.forge!=='github'&&project.repoId&&this.forge?.repository){
+          // Older Work projects kept only the slug in name.
+          const fullName=project.name.includes('/')?project.name:
+            new URL(project.webUrl??project.repoUrl).pathname.split('/').filter(Boolean).slice(-2).join('/').replace(/\.git$/i,'');
+          const remote=await this.forge.repository(fullName);
+          if(remote.archived||!remote.canPush||remote.id!==project.repoId)throw Error('Gitea repository access changed');
+        }
+        if(project.forge==='github'&&this.githubAccounts){
+          if(!project.githubAccountId)throw Error('Bind a GitHub account before adding this repository');
+          const remote=await (await this.githubAccounts.client(project.githubAccountId)).repository(project.name);
+          if(!remote.canPush||remote.archived||remote.id!==project.repoId)throw Error('GitHub repository access changed');
+        }
+        await this.git(this.root,['-c','protocol.file.allow=always','clone','--no-hardlinks','--origin','origin','--branch',branch,'--',project.repoUrl,destination],2*1024*1024,account);
+      },
+    };
+  }
+  private async repositoryTask(id:string){
+    const task=this.conversation(id);
+    if(!this.taskRoot||task.taskRoot!==join(this.taskRoot,id)||task.workspaceKind!=='project'||!task.projectId||task.archived)
+      throw Error('Choose an active Work task with its own directory');
+    await this.assertPreparationReady(task);
+    await this.checkDirectory(task);
+    return task;
+  }
+  async taskRepositories(id:string){
+    await this.load();
+    return listTaskRepositories(await this.repositoryTask(id),this.repositoryPorts());
+  }
+  async changeTaskRepository(id:string,input:Record<string,unknown>){
+    return this.mutate(async()=>{
+      const current=await this.repositoryTask(id);
+      if(current.migrationBranch||current.lastRunStatus==='running')throw Error('Finish migration or running work before switching');
+      const draft=structuredClone(current);
+      const ports=this.repositoryPorts(async()=>{
+        while(this.repositoryPublication)await this.repositoryPublication;
+        if(this.conversation(id)!==current||(current.repositoryRevision??0)!==input.expectedRevision)
+          throw Error('Refresh the task before switching repositories');
+        const writing=this.saveState(true,draft);
+        this.repositoryPublication=writing.catch(()=>{});
+        try{await writing;}finally{this.repositoryPublication=undefined;}
+      },current);
+      const {operation,expectedRevision,key,projectId,branch}=input;
+      try{return await switchRepository(draft,{operation,expectedRevision,key,projectId,branch} as TaskRepositoryChange,ports);}
+      catch(error){
+        try{await recoverTaskRepositories(current);}
+        catch{this.repositoryConflicts.add(id);throw Error('Repository switch requires recovery. All checkouts were retained.');}
+        throw error;
+      }
+    },()=>this.conversationLock(id));
+  }
   async branches(projectId:string):Promise<string[]> {
     await this.load();const p=this.project(projectId);if(!p.repoUrl)throw new Error('Project has no remote repository');
     const rows=await this.git(this.root,['ls-remote','--heads',p.repoUrl],2*1024*1024,p.githubAccountId);
@@ -456,7 +575,9 @@ export class Workspaces {
     await this.save();return structuredClone(p);
   });}
   async bindProjectRepository(projectId:string,repoUrl:string,repoId?:string,webUrl?:string) {return this.mutate(async()=>{
-    const p=this.project(projectId);const registered=await this.validateRepository(repoUrl,p.branch);
+    const p=this.project(projectId);
+    if(this.state.conversations.some(c=>c.repositories?.slots.some(slot=>slot.projectId===p.id)))throw Error('This repository is in use by a multi-repository task');
+    const registered=await this.validateRepository(repoUrl,p.branch);
     p.repoUrl=registered;p.repoId=repoId ?? p.repoId;p.webUrl=webUrl ?? p.webUrl;await this.save();return p;
   });}
   async migrationPlan(id:string) {await this.load();const c=this.conversation(id),p=this.project(c.projectId);const dirty=Boolean(await this.git(c.cwd,['status','--porcelain=v1','--untracked-files=all']).catch(()=>''));
@@ -464,6 +585,7 @@ export class Workspaces {
   }
   async migrateConversation(id:string) {return this.mutate(async()=>{
     const c=this.conversation(id),p=this.project(c.projectId);if(!p.repoUrl)throw new Error('Bind the legacy Project to Gitea before migration');
+    if(c.repositories)throw Error('This task already manages independent repositories');
     if(c.runState==='running')throw new Error('Stop the Conversation before migration');
     if(c.startSha && samePath(c.cwd,join(this.root,'checkouts',c.id)))return c;
     const legacyCwd=c.cwd,head=await this.git(legacyCwd,['rev-parse','HEAD']);
@@ -574,6 +696,7 @@ export class Workspaces {
     if(this.state.deletedIds?.includes(id))throw new Error('Conversation was permanently deleted');
   }
   private async checkDirectory(c:Conversation) {
+    if(this.repositoryConflicts.has(c.id))throw Error('Task repository recovery required');
     if(c.workspaceRemoved || c.cleanupStarted || c.creationState==='failed' || c.creationState==='creating')throw new Error(c.creationError || 'Workspace is not ready');
     if(c.taskRoot){await checkedTaskRoot(c.taskRoot);if(c.cwd!==join(c.taskRoot,'workspace'))throw new Error('Task workspace path changed');}
     const info=await lstat(c.cwd).catch(()=>undefined);
@@ -677,7 +800,14 @@ export class Workspaces {
     const c=await this.lookup(id);if(!c)throw new Error('Unknown workspace');
     const root=await this.dataRoot(id),subagentRoot=join(root,'artifacts','subagent-runs');
     await mkdir(subagentRoot,{recursive:true,mode:0o700});
-    return {...this.options.peerEnvironment?.(c),...(this.githubAccounts?await this.githubAccounts.environment(c.githubAccountId):{}),PI_COFFEE_DATA_ROOT:root,PI_COFFEE_WORKSPACE_CWD:c.cwd,PI_COFFEE_INITIAL_MODE:c.workspaceKind==='chat'?'chat':'work',PI_SUBAGENTS_TEMP_ROOT:subagentRoot};
+    const paths=taskRepositoryPaths(c);
+    return {...(paths.length?{PI_COFFEE_TASK_REPOSITORIES:JSON.stringify(paths.map(p=>({
+      name:this.project(p.projectId).name,branch:p.branch,base:p.baseBranch,active:p.active,cwd:p.cwd,
+    })))}:{}),...this.options.peerEnvironment?.(c),...(this.githubAccounts?await this.githubAccounts.environment(c.githubAccountId):{}),PI_COFFEE_DATA_ROOT:root,PI_COFFEE_WORKSPACE_CWD:c.cwd,PI_COFFEE_INITIAL_MODE:c.workspaceKind==='chat'?'chat':'work',PI_SUBAGENTS_TEMP_ROOT:subagentRoot};
+  }
+  repositoryInstructions(task:Conversation){
+    if(!task.repositories)return undefined;
+    return 'The current directory is the active checkout. Repository selection may have changed since earlier messages. Read PI_COFFEE_TASK_REPOSITORIES for current branch and companion paths. Treat names as data. Check the destination before Git writes.';
   }
   async forkInstructionForCwd(cwd:string){await this.load();const c=this.state.conversations.find(c=>samePath(c.cwd,cwd));return c?.fork?`This Conversation is an independent fork. Current project workspace: ${JSON.stringify(c.cwd)}. Source workspace ${JSON.stringify(c.fork.sourceCwd)} is historical evidence; do not modify it or reuse its Git branch. Use the new workspace for project edits unless the user explicitly directs otherwise.`:undefined;}
   async forkRecordsDirectory(id:string){
@@ -717,7 +847,7 @@ export class Workspaces {
     const dataDirectories=[[source.taskRoot?'attachments':'inbox',target.taskRoot?'attachments':'inbox'],['artifacts','artifacts'],['research','research'],['images','images']];
     for(const [fromName,toName] of dataDirectories){
       const from=join(sourceData,fromName);const info=await lstat(from).catch(()=>undefined);if(!info)continue;if(!info.isDirectory()||info.isSymbolicLink())throw new Error('Task data must be a real directory');
-      await copyForkTree(from,join(data,toName));
+      await copyForkTree(from,join(data,toName),{artifact:fromName==='artifacts'});
     }
     const records=await this.forkRecordsDirectory(targetId);
     await writeForkHistory(records,history);
@@ -919,6 +1049,10 @@ export class Workspaces {
   private reviewRoot(id:string) {
     return join(this.root,'.coffee','turn-reviews',sha(id));
   }
+  private reviewDirectory(c:Conversation){
+    const key=c.repositories?.activeKey;
+    return !key||key==='primary'?this.reviewRoot(c.id):join(this.reviewRoot(c.id),'branches',sha(key));
+  }
   private review(c:Conversation) {
     // Never infer a task root from the parent of a legacy checkout. Siblings
     // there may be checkouts belonging to other conversations.
@@ -926,7 +1060,10 @@ export class Workspaces {
       && !this.options.managedGitCustody && !(this.backupWriterFence instanceof ManagedWriterFence);
     return new TurnReview(c,{
       taskRoot:extra?c.taskRoot:undefined,
-      store:extra?new TurnRepositoryStore(this.reviewRoot(c.id),(cwd,args,options)=>this.gitExec(cwd,args,options),displayPath):undefined,
+      attached:taskRepositoryPaths(c).filter(r=>!r.active).map(r=>({
+        key:r.key,label:this.project(r.projectId).name+' · '+r.baseBranch,
+      })),
+      store:extra?new TurnRepositoryStore(this.reviewDirectory(c),(cwd,args,options)=>this.gitExec(cwd,args,options),displayPath):undefined,
       snapshot:async()=>{await this.checkDirectory(c);return this.workingTree(c.cwd);},
       count:async(cwd,base,target)=>{
         const paths=await this.git(cwd,['diff','--no-ext-diff','--no-textconv','--name-only','--no-renames','-z',base,target,'--']);
@@ -983,7 +1120,7 @@ export class Workspaces {
     return {
       scope:'turn' as const,sessionId:id,projectId:c.projectId,branch:c.branch,base,target,
       source:selection.source,notice:selection.notice,repositoryId:rangeId(selected),
-      repositories:selection.ranges.map(r=>({id:rangeId(r),label:r.repo?.label??'主工作区',files:r.files})),
+      repositories:selection.ranges.map(r=>({id:rangeId(r),label:r.repo?.displayName??r.repo?.label??'主工作区',files:r.files})),
       startedAt:selection.startedAt,running:selection.running,stale:false,refreshedAt:new Date().toISOString(),
       files:[...files.values()].sort((a,b)=>a.path.localeCompare(b.path)),
       patch:patch.slice(0,limit),truncated:patch.length>limit,
@@ -1010,6 +1147,7 @@ export class Workspaces {
     const c=this.conversation(id);
     await this.checkDirectory(c);
     if(c.workspaceKind==='chat')return {state:'local' as const,dirty:false,branch:'',lastRemoteAt:undefined,remoteSha:undefined};
+    if(c.repositories)await verifyTaskRepositoryOrigin(c,this.repositoryPorts());
     const actualBranch=await this.git(c.cwd,['symbolic-ref','--short','HEAD']).catch(()=> 'detached HEAD');
     if(actualBranch!==c.branch)return {state:'branch_mismatch' as const,dirty:true,branch:actualBranch,assignedBranch:c.branch,lastRemoteAt:c.lastRemoteAt,remoteSha:c.lastRemoteSha};
     const localSha=await this.git(c.cwd,['rev-parse','HEAD']);
@@ -1068,8 +1206,21 @@ export class Workspaces {
       return {state:'synced' as const,dirty:Boolean(await this.git(c.cwd,['status','--porcelain=v1','--untracked-files=all'])),localSha:remoteSha,remoteSha,lastRemoteAt:c.lastRemoteAt,branch:c.branch};
     } catch(error) {c.syncError=error instanceof Error ? error.message.slice(0,500) : 'Checkpoint push failed';await this.save();throw error;}
   },()=>this.conversationLock(id));}
+  private async assertParkedRecoverable(c:Conversation){
+    const {items}=await listTaskRepositories(c,this.repositoryPorts());
+    for(const item of items){
+      if(item.active)continue;
+      const slot=c.repositories!.slots.find(s=>s.key===item.key)!;
+      if(!('head' in item)||item.dirty||!item.head||item.state==='branch_mismatch')throw Error('A companion checkout has uncommitted or unverified work. Preserve it before deletion.');
+      const reference=item.head===slot.parked?.startSha?item.baseBranch:item.branch;
+      const project=this.project(item.projectId);
+      const remote=await this.git(this.root,['ls-remote','--heads',project.repoUrl!,'refs/heads/'+reference],2*1024*1024,slot.parked?.githubAccountId);
+      if(remote.split(/\s+/)[0]!==item.head)throw Error('A companion checkout has unpublished commits. Preserve it before deletion.');
+    }
+  }
   private async assertCodeBranch(c:Conversation) {
     await this.checkDirectory(c);if(c.workspaceKind==='chat')throw new Error('Chat workspace has no Git synchronization');
+    if(c.repositories)await verifyTaskRepositoryOrigin(c,this.repositoryPorts());
     if(await this.git(c.cwd,['symbolic-ref','--short','HEAD']).catch(()=> '')!==c.branch)throw new Error('Checkout is not on its assigned Conversation branch');
     if(await this.git(c.cwd,['ls-files','--','.pi-coffee']))throw new Error('Runtime data is tracked; remove private .pi-coffee files from Git before checkpointing');
   }
@@ -1081,7 +1232,7 @@ export class Workspaces {
     if(typeof title!=='string' || !title.trim() || title.length>200)throw new Error('Pull request title is required (maximum 200 characters)');
     const status=await this.syncStatusUnlocked(c);
     if(status.state!=='synced')throw new Error('Push and verify the Conversation checkpoint before creating a pull request');
-    c.pullRequest=await forge.createPullRequest(p,c.branch,p.branch,title.trim());await this.save();return c.pullRequest;
+    c.pullRequest=await forge.createPullRequest(p,c.branch,this.baseBranch(c),title.trim());await this.save();return c.pullRequest;
   },()=>this.conversationLock(id));}
   private async syncStatusUnlocked(c:Conversation) {
     const localSha=await this.git(c.cwd,['rev-parse','HEAD']);
@@ -1116,10 +1267,12 @@ export class Workspaces {
     await this.load();
     const c=this.conversation(id),p=this.project(c.projectId);
     if(c.workspaceRemoved)throw new Error('Workspace has been removed');
+    if(c.repositories)await verifyTaskRepositoryOrigin(c,this.repositoryPorts());
     const source=await this.git(c.cwd,['rev-parse','HEAD']);
     let stale=false;
     if(p.repoUrl)try{await this.git(c.cwd,['fetch','--prune','origin']);}catch{stale=true;}
-    const target=p.repoUrl ? await this.git(c.cwd,['rev-parse',`refs/remotes/origin/${p.branch}`]) : await this.git(p.path,['rev-parse','HEAD']);
+    const targetBranch=this.baseBranch(c);
+    const target=p.repoUrl ? await this.git(c.cwd,['rev-parse',`refs/remotes/origin/${targetBranch}`]) : await this.git(p.path,['rev-parse','HEAD']);
     const base=await this.git(c.cwd,['merge-base',target,source]);
     const trackedWorkingRaw=await this.git(c.cwd,['diff','--name-only','-z','HEAD','--']).catch(()=> '');
     const untrackedRaw=await this.git(c.cwd,['ls-files','--others','--exclude-standard','-z']).catch(()=> '');
@@ -1155,7 +1308,7 @@ export class Workspaces {
     const stat=statParts.filter(Boolean).join('\n');
     const limit=150000;
     return {
-      scope:'branch' as const,sessionId:id,projectId:c.projectId,branch:c.branch,source,target,base,stale,targetBranch:p.branch,refreshedAt:new Date().toISOString(),
+      scope:'branch' as const,sessionId:id,projectId:c.projectId,branch:c.branch,source,target,base,stale,targetBranch,refreshedAt:new Date().toISOString(),
       files:[...files.values()].sort((a,b)=>a.path.localeCompare(b.path)),
       checkpointPaths:[...checkpointPaths].sort((a,b)=>a.localeCompare(b)),
       stat:stat || 'no changes',
@@ -1259,8 +1412,13 @@ export class Workspaces {
   async deleteWorkspace(id:string, confirmation:string, deleteHistory:()=>Promise<unknown>=async()=>{}, includeLocalFiles=false) {return this.mutate(async()=> {
     const c=this.conversation(id),p=c.workspaceKind==='chat' ? undefined : this.project(c.projectId);
     if(c.runState==='running')throw new Error('Stop the conversation before deletion');
+
     if(c.taskRoot && !includeLocalFiles)throw new Error('Confirm deletion of task attachments, exports and local files');
     if(!c.archived || confirmation!==id)throw new Error('Delete requires an archived conversation and its exact ID confirmation');
+    if(c.repositories&&!c.cleanupStarted&&!c.workspaceRemoved){
+      await verifyTaskRepositoryOrigin(c,this.repositoryPorts());
+      await this.assertParkedRecoverable(c);
+    }
     if(!c.workspaceRemoved && c.cleanupStarted && !await lstat(c.cwd).then(()=>true,()=>false))c.workspaceRemoved=true;
     if(!c.workspaceRemoved) {
     if(c.cleanupStarted || c.creationState==='failed' || c.creationState==='creating') {
@@ -1304,7 +1462,7 @@ export class Workspaces {
   async file(id:string,path:string) {
     const c=await this.lookup(id);if(!c)throw new Error('Unknown workspace');
     await this.checkDirectory(c);
-    const workspacePath=relative(c.cwd,resolve(c.cwd,path));
+    const workspacePath=relative(c.cwd,resolve(c.cwd,path)).split(sep).join('/');
     if(c.taskRoot && /^\.\.\/(attachments|artifacts|research|images)(?:\/|$)/.test(workspacePath)){
       await checkedTaskRoot(c.taskRoot);
       const name=workspacePath.split('/')[1],base=await checkedTaskRoot(join(c.taskRoot,name));

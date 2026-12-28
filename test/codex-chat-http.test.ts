@@ -1,6 +1,6 @@
 import {it,expect} from 'vitest';
 import {spawn,type ChildProcess} from 'node:child_process';
-import {mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,rename,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {once} from 'node:events';
@@ -42,7 +42,19 @@ it('opens Codex Chat through the production Host without repository or Work guid
   client.send({type:'set_context',preset:'maximum',requestId:'context'});expect(await client.next(frame=>frame.requestId==='context'&&['ack','error'].includes(frame.type))).toMatchObject({type:'ack'});
   client.send({type:'prompt',requestId:'first',text:'CHAT_NATIVE_HISTORY'});await client.next(frame=>frame.type==='event'&&frame.event.type==='agent_settled');
   expect((await post({action:'archive',id})).status).toBe(200);expect((await post({action:'restore',id})).status).toBe(200);
-  await stop();await start();client=await open(id);
+  const receipt=async()=>{
+   const response=await fetch(base+'/api/conversations/'+id+'/commands?requestId=first',{headers:{authorization:'Bearer fixture'}});
+   expect(response.status).toBe(200);
+   return (await response.json()).commands[0];
+  };
+  await expect.poll(receipt).toMatchObject({state:'settled',nativeRunId:expect.any(String),nativeAcceptedAt:expect.any(String)});
+  const first=await receipt();
+  await stop();
+  // Rebuild the disposable display index before the next Host generation.
+  await rename(join(work,'projects/.coffee/conversation-index'),join(root,'retired-display-index'));
+  await start();
+  expect(await receipt()).toEqual(first);
+  client=await open(id);
   const history=await client.next(frame=>frame.type==='history');expect(history.entries).toEqual(expect.arrayContaining([expect.objectContaining({kind:'user',text:'CHAT_NATIVE_HISTORY'})]));
   client.send({type:'get_models',requestId:'restored'});expect(await client.next(frame=>frame.type==='models'&&frame.requestId==='restored')).toMatchObject({current:{provider:'codex',id:'gpt-6-luna'},thinkingLevel:'medium'});
   expect(await readFile(join(chat.cwd,'keep.txt'),'utf8')).toBe('Keep local Chat files');

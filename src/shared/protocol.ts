@@ -47,8 +47,32 @@ export interface ImageInput {
   mimeType: string;
 }
 
+/** Public activity for this live parent only. Times use the Host's epoch in ms.
+ * IDs are local display handles, never native child thread identifiers. */
+export type SubagentDetail = {
+  id: string;
+  name?: string;
+  model?: string;
+  thinkingLevel?: string;
+  tokens?: number;
+  startedAt?: number;
+  endedAt?: number;
+  status: 'running' | 'completed' | 'failed' | 'stopped';
+};
+
+/** Only child-reported, known levels are display metadata. Never forward
+ * arbitrary config values, an inheritance directive or a reasoning trace. */
+const childLevels = new Set(['off','none','minimal','low','medium','high','xhigh','max','ultra','persistent']);
+export function subagentThinkingLevel(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > 10) return;
+  const level = value.toLowerCase();
+  return childLevels.has(level) ? level : undefined;
+}
+
 export interface SessionState {
   runningSubagents?: number;
+  subagents?: SubagentDetail[];
+  subagentsAt?: number;
   pendingMessageCount?: number;
   isCompacting?: boolean;
   isStreaming: boolean;
@@ -192,7 +216,7 @@ export interface RateLimits {
 export type PromptMode = "prompt" | "steer" | "follow_up";
 
 export interface QueueItem {held?:true;readOnly?:boolean;id:string;requestId?:string;revision:number;text:string;status:"pending"|"sending"|"failed";imageCount:number;error?:string;}
-export interface QueueAction {id:string;revision:number;action:"cancel"|"edit"|"promote"|"move";text?:string;
+export interface QueueAction {controlEpoch?:string;insertionState?:'active'|'idle';id:string;revision:number;action:"cancel"|"edit"|"promote"|"move";text?:string;
   /** move only: new position among pending rows. */
   to?:"front"|"back";}
 
@@ -232,6 +256,9 @@ export interface UiResponse {
   cancelled?: boolean;
 }
 
+/** A retained in-page projection, valid only on one live native attachment. */
+export interface EventResume { eventEpoch:string; after:number; }
+
 export type ClientFrame = (
   | {v:typeof PROTOCOL_VERSION;type:"get_backup_status"}
   | {v:typeof PROTOCOL_VERSION;type:"set_display_mode";mode:"compact"|"detailed";requestId?:string}
@@ -242,6 +269,7 @@ export type ClientFrame = (
       type: "open";
       sessionId?: string;
       after?: number;
+      resume?: EventResume;
       nativeProtocol?: 1;
       recentHistory?:boolean;
       syncProtocol?: 2;
@@ -256,8 +284,10 @@ export type ClientFrame = (
       type: "prompt";
       requestId: string;
       text: string;
+      timeZone?: string;
       images?: ImageInput[];
       mode?: PromptMode;
+      controlEpoch?:string;
     }
   | {
       /** Rename a conversation. Without sessionId, the open one. */
@@ -286,10 +316,12 @@ export type ClientFrame = (
   | { v: typeof PROTOCOL_VERSION; type: "get_extensions" }
   | { v: typeof PROTOCOL_VERSION; type: "get_stats" }
   | { v: typeof PROTOCOL_VERSION; type: "compact"; mode?:"handoff"; acceptDrift?:true; requestId?: string }
-  | ({ v: typeof PROTOCOL_VERSION; type: "ui_response"; requestId?: string } & UiResponse)
+  | ({ v: typeof PROTOCOL_VERSION; type: "ui_response"; requestId?: string; controlEpoch?:string; dialogCursor?:number } & UiResponse)
   | {
       v: typeof PROTOCOL_VERSION;
       type: "abort";
+      controlEpoch?:string;
+      promptRequestId?:string;
       preserveQueue?: true;
       requestId?: string;
     }
@@ -301,18 +333,23 @@ export type ClientFrame = (
   | {
       v: typeof PROTOCOL_VERSION;
       type: "close";
-    }) & {conversationId?:string;bindingEpoch?:string;recoveryGeneration?:string};
+    }) & {conversationId?:string;bindingEpoch?:string;recoveryGeneration?:string;ownerEpoch?:string};
 
 export type ServerFrame = (
   | {v:typeof PROTOCOL_VERSION;type:"answer_deliveries_changed";sessionId:string}
   | {v:typeof PROTOCOL_VERSION;type:"backup_status";scope:string;schedule?:JsonValue;retention?:JsonValue;restores?:JsonValue;repository?:JsonValue;tasks:{taskId:string;engine:AgentEngine;state:string;coverage:string;checkpointId:string|null;captureAt:string|null;ageMs:number|null;stale:boolean;reason?:string}[]}
   | {v:typeof PROTOCOL_VERSION;type:"agent_command_result";sessionId:string;requestId?:string;name:string;text:string}
+  | {v:typeof PROTOCOL_VERSION;type:"mishu_report";sessionId:string;entry:Extract<HistoryEntry,{kind:'assistant'}>}
   | {v:typeof PROTOCOL_VERSION;type:"mishu_watch";panel?:{counts:Record<string,number>;items:{key:string;kind:string;conv?:string;text:string;link?:string;priority:number}[]};notice?:{text:string;link?:string;conv?:string;kind:string}}
   | {v:typeof PROTOCOL_VERSION;type:"sync_changed";sessionId:string;conversationId:string;bindingEpoch:string;headRevision:string;sourceFreshness:"unknown"|"reconciling"|"current"}
   | {v:typeof PROTOCOL_VERSION;type:"queue_state";sessionId:string;items:QueueItem[]}
   | {
       v: typeof PROTOCOL_VERSION;
       type: "opened";
+      controlEpoch?:string;
+      eventEpoch?:string;
+      resumedAfter?:number;
+      ownerEpoch?:string;
       recoveryGeneration?:string;
       syncProtocol?: 2;
       displayMode?: "compact" | "detailed";
@@ -327,6 +364,7 @@ export type ServerFrame = (
   | {
       v: typeof PROTOCOL_VERSION;
       type: "event";
+      controlEpoch?:string;
       sessionId: string;
       cursor: number;
       event: JsonValue;
@@ -343,6 +381,8 @@ export type ServerFrame = (
       v: typeof PROTOCOL_VERSION;
       type: "ack";
       operation: AckOperation;
+      controlEpoch?:string;
+      businessDigest?: string;
       requestId?: string;
     }
   | {
@@ -401,10 +441,15 @@ export type ServerFrame = (
       v: typeof PROTOCOL_VERSION;
       type: "error";
       code: string;
+      pressure?: "capacity" | "queue_timeout" | "slow_read";
+      retryAfterMs?: number;
+      engine?: AgentEngine;
+      reasonCode?: string;
       operation?:ClientFrame["type"];
       message: string;
       requestId?: string;
       fatal?: boolean;
+      runActive?: boolean;
     }
   | {
       v: typeof PROTOCOL_VERSION;
@@ -417,6 +462,7 @@ export type ServerFrame = (
       v: typeof PROTOCOL_VERSION;
       type: "sessions";
       sessions: SessionSummary[];
+      mishuRoster?: {revision: number; secretaryId?: string; selectedIds: string[]; brainToken?:string; watchedIds?: string[]};
     }
   | {
       /**
@@ -467,8 +513,9 @@ export function decodeClientFrame(input: string | Uint8Array): ClientFrame {
   }
 
   const frame=parseClientFrame(value);
+  const ownerEpoch=optionalString(value.ownerEpoch,'ownerEpoch',128);
   const conversationId=optionalString(value.conversationId,'conversationId',256),bindingEpoch=optionalString(value.bindingEpoch,'bindingEpoch',128),recoveryGeneration=optionalString(value.recoveryGeneration,'recoveryGeneration',128);
-  return {...frame,...(conversationId?{conversationId}:{}),...(bindingEpoch?{bindingEpoch}:{}),...(recoveryGeneration?{recoveryGeneration}:{})};
+  return {...frame,...(ownerEpoch?{ownerEpoch}:{}),...(conversationId?{conversationId}:{}),...(bindingEpoch?{bindingEpoch}:{}),...(recoveryGeneration?{recoveryGeneration}:{})};
 }
 function parseClientFrame(value:Record<string,unknown>):ClientFrame {
   switch (value.type) {
@@ -542,9 +589,13 @@ function parseClientFrame(value:Record<string,unknown>):ClientFrame {
       if (hasValue && (value.value as string).length > MAX_PROMPT_CHARS) throw new ProtocolError("invalid_field", "value is too long");
       if (hasConfirmed && typeof value.confirmed !== "boolean") throw new ProtocolError("invalid_field", "confirmed must be a boolean");
       if (hasCancelled && value.cancelled !== true) throw new ProtocolError("invalid_field", "cancelled must be true");
+      const controlEpoch=optionalString(value.controlEpoch,'controlEpoch',128);
+      const dialogCursor=optionalNonNegativeInteger(value.dialogCursor,'dialogCursor');
       return {
         v: PROTOCOL_VERSION,
         type: "ui_response",
+        ...(controlEpoch ? {controlEpoch} : {}),
+        ...(dialogCursor !== undefined ? {dialogCursor} : {}),
         ...withRequestId(value),
         id,
         ...(hasValue ? { value: value.value as string } : {}),
@@ -559,7 +610,10 @@ function parseClientFrame(value:Record<string,unknown>):ClientFrame {
       if(!Number.isSafeInteger(value.revision)||Number(value.revision)<1)throw new ProtocolError('invalid_field','Invalid queue revision');
       const text=value.action==='edit'?requiredString(value.text,'text',MAX_PROMPT_CHARS):undefined;
       if(text!==undefined&&!text.trim())throw new ProtocolError('invalid_field','Empty queue text');
-      return {v:PROTOCOL_VERSION,type:'queue_action',requestId:requiredString(value.requestId,'requestId',256),id:requiredString(value.id,'id',256),revision:Number(value.revision),action:value.action as QueueAction['action'],...(text!==undefined?{text}:{}),...(value.action==='move'?{to:value.to as 'front'|'back'}:{})};
+      const controlEpoch=value.action==='promote'?optionalString(value.controlEpoch,'controlEpoch',128):undefined;
+      const insertionState=value.action==='promote'?value.insertionState:undefined;
+      if(insertionState!==undefined&&insertionState!=='active'&&insertionState!=='idle')throw new ProtocolError('invalid_field','Invalid insertion state');
+      return {v:PROTOCOL_VERSION,type:'queue_action',...(controlEpoch?{controlEpoch}:{}),...(insertionState?{insertionState}:{}),requestId:requiredString(value.requestId,'requestId',256),id:requiredString(value.id,'id',256),revision:Number(value.revision),action:value.action as QueueAction['action'],...(text!==undefined?{text}:{}),...(value.action==='move'?{to:value.to as 'front'|'back'}:{})};
     }
     case "prompt":
       return parsePrompt(value);
@@ -604,6 +658,14 @@ export class ProtocolError extends Error {
 function parseOpen(value: Record<string, unknown>): ClientFrame {
   const sessionId = optionalString(value.sessionId, "sessionId", 256);
   const after = optionalNonNegativeInteger(value.after, "after");
+  let resume:EventResume|undefined;
+  if (value.resume !== undefined) {
+    if(!sessionId || after !== undefined || !isRecord(value.resume))throw new ProtocolError("invalid_frame","Invalid event resume");
+    const eventEpoch=requiredString(value.resume.eventEpoch,"eventEpoch",128);
+    const cursor=optionalNonNegativeInteger(value.resume.after,"resume.after");
+    if(cursor===undefined || !Number.isSafeInteger(cursor))throw new ProtocolError("invalid_frame","Invalid event cursor");
+    resume={eventEpoch,after:cursor};
+  }
   if(value.nativeProtocol!==undefined && value.nativeProtocol!==1)throw new ProtocolError("unsupported_version","Unsupported native Agent presentation protocol");
   if(value.displayMode!==undefined && !["compact","detailed"].includes(value.displayMode as string))throw new ProtocolError("invalid_frame","Invalid display mode");
   if(value.recentHistory!==undefined&&typeof value.recentHistory!=="boolean")throw new ProtocolError("invalid_frame","Invalid recent history capability");
@@ -616,6 +678,7 @@ function parseOpen(value: Record<string, unknown>): ClientFrame {
     ...(value.syncProtocol === 2 ? {syncProtocol:2 as const} : {}),
     ...(sessionId === undefined ? {} : { sessionId }),
     ...(after === undefined ? {} : { after }),
+    ...(resume ? {resume}:{}),
     ...(value.nativeProtocol === 1 ? {nativeProtocol:1 as const} : {}),
   };
 }
@@ -623,6 +686,7 @@ function parseOpen(value: Record<string, unknown>): ClientFrame {
 function parsePrompt(value: Record<string, unknown>): ClientFrame {
   const requestId = requiredString(value.requestId, "requestId", MAX_REQUEST_ID_CHARS);
   const text = requiredString(value.text, "text", MAX_PROMPT_CHARS);
+  const timeZone = optionalString(value.timeZone, "timeZone", 80);
   const images = parseImages(value.images);
   const mode = value.mode;
   if (mode !== undefined && mode !== "prompt" && mode !== "steer" && mode !== "follow_up") {
@@ -633,8 +697,10 @@ function parsePrompt(value: Record<string, unknown>): ClientFrame {
     type: "prompt",
     requestId,
     text,
+    ...(timeZone === undefined ? {} : {timeZone}),
     ...(images === undefined ? {} : { images }),
     ...(mode === undefined || mode === "prompt" ? {} : { mode }),
+    ...(mode==='steer'&&value.controlEpoch!==undefined?{controlEpoch:requiredString(value.controlEpoch,'controlEpoch',128)}:{}),
   };
 }
 
@@ -648,6 +714,8 @@ function parseAbort(value: Record<string, unknown>): ClientFrame {
   return {
     v: PROTOCOL_VERSION,
     type: "abort",
+    ...(value.promptRequestId!==undefined?{promptRequestId:requiredString(value.promptRequestId,'promptRequestId',MAX_REQUEST_ID_CHARS)}:{}),
+    ...(value.controlEpoch!==undefined?{controlEpoch:requiredString(value.controlEpoch,'controlEpoch',128)}:{}),
     ...(value.preserveQueue===true?{preserveQueue:true as const}:{}),
     ...(requestId === undefined ? {} : { requestId }),
   };

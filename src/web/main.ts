@@ -3,10 +3,18 @@ import { readFileSync } from "node:fs";
 import { parseUserRoutes, type IdentityOptions } from "./identity.js";
 import { WebServer, type TlsMaterial } from "./server.js";
 import {restartOptions} from './restart.js';
+import {rollbackOptions} from './release-rollback.js';
 import {releaseAgentIds} from '../../plugin/agents/builtins.js';
 
 const tls = loadTls();
 const server = new WebServer({
+  pluginPolicyFile:process.env.PI_COFFEE_PLUGIN_POLICY_FILE,
+  pluginOperators:process.env.PI_COFFEE_PLUGIN_OPERATORS?.split(',').map(s=>s.trim()),
+  maintenanceOperators:process.env.PI_COFFEE_MAINTENANCE_OPERATORS?.split(',').map(s=>s.trim()),
+  maintenanceFile:process.env.PI_COFFEE_MAINTENANCE_FILE,
+  releaseCenterFile:process.env.PI_COFFEE_RELEASE_CENTER_FILE,
+  rollback:rollbackOptions(),
+  onShutdown:event=>console.info(JSON.stringify(event)),
   agentIds:releaseAgentIds,
   restart:restartOptions(),
   githubOAuth:githubOAuthOptions(),
@@ -23,9 +31,9 @@ const server = new WebServer({
 await server.start();
 console.log(`Web ${server.scheme}://${server.address().host}:${server.address().port}/`);
 
-const shutdown = async () => server.close();
-process.once("SIGINT", () => void shutdown().finally(() => process.exit(0)));
-process.once("SIGTERM", () => void shutdown().finally(() => process.exit(0)));
+const shutdown = () => void server.close().then(()=>process.exit(0),()=>process.exit(1));
+process.on("SIGINT",shutdown);
+process.on("SIGTERM",shutdown);
 
 function envString(name: string, fallback: string): string {
   const value = process.env[name]?.trim();

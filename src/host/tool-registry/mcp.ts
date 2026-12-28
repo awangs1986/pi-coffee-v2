@@ -1,6 +1,9 @@
+import {randomUUID} from 'node:crypto';
 import {createInterface} from 'node:readline';
 import {codexTools,registryEndpoint,requestTool} from './client.js';
 
+// JSON-RPC sequence numbers may restart when the MCP bridge reconnects.
+const clientInstance=randomUUID();
 const endpoint=registryEndpoint();
 if(!endpoint)throw Error('Missing scoped Coffee Tools endpoint');
 const pending=new Map<string|number,AbortController>();
@@ -19,7 +22,7 @@ input.on('line',line=>{
  if(method!=='tools/call'||!codexTools.some(t=>t.name===params?.name)||pending.has(id))return send({error:{code:-32601,message:'Unavailable method'}});
  const controller=new AbortController();
  pending.set(id,controller);
- void requestTool(endpoint,params.name,params.arguments,controller.signal,id).then(result=>send({result}))
+ void requestTool(endpoint,params.name,params.arguments,controller.signal,id,undefined,undefined,clientInstance).then(result=>send({result}))
   .catch(()=>send({result:{isError:true,content:[{type:'text',text:'Coffee tools unavailable. Do not replay input.'}]}}))
   .finally(()=>pending.delete(id));
 });

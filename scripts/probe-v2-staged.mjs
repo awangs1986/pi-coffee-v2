@@ -50,9 +50,9 @@ try{
    assert.equal(release.version,version,role);
    assert.equal(release.sourceCommit,sha,role);
  }
- assert.deepEqual(roster.desktop,desktopAssets?{policy:'runner-only',availability:'registered',version:'0.13.1'}:{policy:'runner-only',availability:'unavailable',reason:'desktop_provider_unavailable'});
+ assert.deepEqual(roster.desktop,desktopAssets?{policy:'runner-only',availability:'registered',version:'0.13.2'}:{policy:'runner-only',availability:'unavailable',reason:'desktop_provider_unavailable'});
  assert.deepEqual(identity.desktopPlugin,desktopAssets
-  ? {availability:'registered',version:roster.desktop.version,release:'R14.1',windowsPackageVersion:'0.9.3'}
+  ? {availability:'registered',version:roster.desktop.version,release:'R14.2',windowsPackageVersion:'0.9.4'}
   : {availability:'unavailable'});
  const inventory=JSON.parse(execFileSync(process.execPath,[join(roleDir('host'),'dist/src/backup-cli.js'),'inventory-check','--engines','pi,codex,antigravity,claude,cursor,grok'],{encoding:'utf8'}));
  assert.deepEqual(inventory,{schemaVersion:1,eligible:['pi','codex'],excluded:['antigravity','claude','cursor','grok']});

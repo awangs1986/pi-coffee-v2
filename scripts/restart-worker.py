@@ -141,24 +141,32 @@ def run(config_file):
                 # Resume even after an ambiguous pause-command failure.
                 paused.append(target)
                 command(target['pause'])
+            failed_step = None
             for target in targets:
-                operation['step'] = 'restart-' + target['role']
-                save(directory, receipts, owner, operation)
-                command(target['restart'])
-                operation['step'] = 'health-' + target['role']
-                save(directory, receipts, owner, operation)
-                until = min(deadline, time.monotonic() + wait)
-                while True:
-                    try:
-                        with urllib.request.urlopen(target['healthUrl'], timeout=max(0.1, min(3, until-time.monotonic()))) as response:
-                            body = json.loads(response.read(8192))
-                            if response.status == 200 and body.get('ok') is True and body.get('role') == target['role']:
-                                break
-                    except Exception:
-                        pass
-                    if time.monotonic() >= until:
-                        raise RuntimeError('health failed')
-                    time.sleep(min(1, max(0, until-time.monotonic())))
+                try:
+                    operation['step'] = 'restart-' + target['role']
+                    save(directory, receipts, owner, operation)
+                    command(target['restart'])
+                    operation['step'] = 'health-' + target['role']
+                    save(directory, receipts, owner, operation)
+                    until = min(deadline, time.monotonic() + wait)
+                    while True:
+                        try:
+                            with urllib.request.urlopen(target['healthUrl'], timeout=max(0.1, min(3, until-time.monotonic()))) as response:
+                                body = json.loads(response.read(8192))
+                                if response.status == 200 and body.get('ok') is True and body.get('role') == target['role']:
+                                    break
+                        except Exception:
+                            pass
+                        if time.monotonic() >= until:
+                            raise TimeoutError('health failed')
+                        time.sleep(min(1, max(0, until-time.monotonic())))
+                except (subprocess.SubprocessError, TimeoutError, FileNotFoundError, PermissionError):
+                    # Attempt the other role once, without retrying the uncertain one.
+                    failed_step = failed_step or operation['step']
+            if failed_step:
+                operation['step'] = failed_step
+                raise RuntimeError('role failed')
             operation['phase'] = 'succeeded'
         except Exception:
             operation['phase'] = 'failed'

@@ -1,10 +1,16 @@
+import {reserveOperation,settleOperation,type OperationOwner} from './operations.js';
 import {Check} from 'typebox/value';
 import type {TSchema} from 'typebox';
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
 
 export type Mode='observe'|'control'|'desktop-control';
 export type Active={
+ owner?:OperationOwner;
+ workRef?:string;
+ track?:(work:Promise<unknown>)=>void;
+ assistance?:boolean;
  desktopMode?:'view'|'background'|'control'|'disabled';
+ desktopIdentity?:object;
  binding?:{target:{purpose:'testing'|'sshme';alias:string;generation:string};blocked:boolean};
  callId?:string;operationId?:string;turn:string;target:string;mode:Mode;current?:()=>Promise<boolean>};
 export type Params=Record<string,unknown>;
@@ -72,6 +78,7 @@ function waitFor<T>(promise:Promise<T>,signal:AbortSignal){
   promise.then(resolve,reject).finally(()=>signal.removeEventListener('abort',abort));
  });
 }
+const remoteWrites=new Set(['runner.exec','runner.transfer','desktop.run']);
 export class ToolRegistry {
  private workers=new Map<Definition,Running>();
  private retire(d:Definition){
@@ -116,6 +123,7 @@ export class ToolRegistry {
   return true;
  }
  private eligible(name:string,active:Active){
+  if(active.assistance&&name==='work.report')return [];
   if(name.startsWith('desktop.')&&(active.desktopMode==='disabled'||name==='desktop.run'&&active.desktopMode==='view'))return [];
   return (this.definitions.get(name)??[]).filter(d=>d.scopes.includes(this.scope)&&(
     active.mode==='control'||d.effect!=='write'||active.mode==='desktop-control'&&
@@ -161,6 +169,10 @@ export class ToolRegistry {
  }
  // An approval label is descriptive only. Do not consume a handle, load a
  // provider or grant access here. call() still validates the target and schema.
+ selection(handle:unknown){
+  const ticket=typeof handle==='string'?this.handles.get(handle):undefined;
+  if(!this.closed&&ticket)return {id:ticket.active.turn,origin:ticket.active.assistance?'sshme' as const:'testing' as const};
+ }
  describe(handle:string,turn:string){
   const ticket=this.handles.get(handle);
   if(this.closed||!ticket||ticket.active.turn!==turn||ticket.revision!==this.revisions.get(ticket.name))return;
@@ -181,7 +193,13 @@ export class ToolRegistry {
   if(!await valid())return refused('binding_changed');
   let receipt;
   const operationId=randomUUID();
-  if(active.callId&&d.effect==='write'){
+  const owner=remoteWrites.has(d.name)?active.owner:undefined;
+  if(owner){
+   try{
+    const prior=await reserveOperation(owner,{...active,workRef:previous.workRef},d.name,input.arguments,operationId);
+    if(prior)return prior;
+   }catch{return refused('receipt_unavailable');}
+  }else if(active.callId&&d.effect==='write'){
    const key=JSON.stringify([active.turn,active.callId]);
    const digest=createHash('sha256').update(JSON.stringify([d.name,d.version,active.target,input.arguments])).digest('hex');
    const prior=this.receipts.get(key);
@@ -193,10 +211,15 @@ export class ToolRegistry {
    receipt={digest,at:this.now(),summary:{operationId,status:'effect_unknown',dispatch:'unknown'} as Params};
    this.receipts.set(key,receipt);
   }
-  const first=await this.attempt(d,input.arguments,signal,valid,{...active,operationId});
+  // A receipt lookup above is valid across provider generations. A new
+  // mutation, even with an identical view string after rollback, is not.
+  const first:Params=d.name==='desktop.run'&&previous.desktopIdentity!==active.desktopIdentity?
+   refused('inspect_first'):await this.attempt(d,input.arguments,signal,valid,{...active,operationId});
+  if(owner)await settleOperation(owner,operationId,first).catch(()=>{});
   if(receipt)receipt.summary={operationId:first.operationId??operationId,status:first.status,dispatch:first.dispatch,
    ...(d.name==='desktop.run'?{id:first.id,progress:first.progress,verifiedThrough:first.verifiedThrough}:{} )};
-  const result={provider:d.providerId,operationId,...first};
+  const result={provider:d.providerId,operationId,...first,
+   ...(owner?.work&&first.dispatch!=='not_sent'&&!first.replay?{workRef:previous.workRef??operationId}:{})};
   if(d.effect==='write'||first.dispatch!=='not_sent'||!['provider_unavailable','unsupported'].includes(String(first.reason)))return result;
   const next=this.eligible(ticket.name,active)[1];
   if(!next||!await valid())return result;
@@ -236,12 +259,24 @@ export class ToolRegistry {
    if(!await valid()||bounded.aborted)return refused('binding_changed');
    if(probe)return {status:worker.probe&&await waitFor(worker.probe(),bounded)?'healthy':'failed'};
    sent=true;
-   const reply=await waitFor(worker.invoke(args,bounded,active.operationId??randomUUID(),active),bounded);
+   const operationId=active.operationId??randomUUID();
+   const execution=worker.invoke(args,bounded,operationId,active);
+   active.track?.(execution);
+   const owner=active.owner;
+   // Cancelling a waiter does not cancel an operation already at the device.
+   // A delayed, validated receipt may only complete its original intent.
+   if(owner&&remoteWrites.has(d.name))void execution.then(result=>{
+    if(bounded.aborted&&object(result)&&(!d.resultSchema||Check(d.resultSchema as TSchema,result)))
+     return settleOperation(owner,operationId,result);
+   }).catch(()=>{});
+   const reply=await waitFor(execution,bounded);
    if(!object(reply)||d.resultSchema&&!Check(d.resultSchema as TSchema,reply))
     return {status:'error',reason:'invalid_result',dispatch:'unknown',effect:'unknown',canReplay:false};
    return {...reply,provider:worker.provider?.()??d.providerId};
   }catch{
-   if(this.workers.get(d)===row)void this.retire(d);
+   // The loader can serve both origins. A cancelled caller must not abort
+   // an independent command that happens to use this same capability.
+   if(!signal.aborted&&this.workers.get(d)===row)void this.retire(d);
    if(sent)return {status:'error',stage:'dispatch',reason:'effect_unknown',dispatch:'unknown',effect:'unknown',canReplay:false};
    const stage=signal.aborted?'cancelled':deadline.aborted?'startup_timeout':invalidHandshake?'handshake':'load';
    return {...refused(signal.aborted?'cancelled':'provider_unavailable'),stage};

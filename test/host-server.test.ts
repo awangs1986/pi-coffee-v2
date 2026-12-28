@@ -1,3 +1,4 @@
+import {MaintenanceGate} from "../src/shared/maintenance.js";
 import { Workspaces } from "../src/host/workspaces.js";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
@@ -11,6 +12,7 @@ import { TransferServer } from "../src/host/transfer.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HistoryEntry, ImageInput } from "../src/shared/protocol.js";
 import { decodeServerFrame, encodeFrame, type ServerFrame } from "../src/shared/protocol.js";
+import { HostSession } from "../src/host/session.js";
 import { HostServer } from "../src/host/server.js";
 import { RpcPiSessionFactory, type PiSession, type PiSessionFactory } from "../src/host/pi-adapter.js";
 
@@ -393,6 +395,55 @@ describe("Host WebSocket seam", () => {
     expect(await secondFrames.next()).toMatchObject({ type: "event", event: { type: "message_end" } });
     expect(await secondFrames.next()).toMatchObject({ type: "event", event: { type: "agent_settled" } });
     second.close();
+  });
+
+  it('resumes a retained live view only within the same Host event stream and unfinished message',async()=>{
+    const factory=new FakeFactory();
+    server=new HostServer({port:0,host:'127.0.0.1',factory,eventBufferSize:32});
+    await server.start();
+    const port=server.address().port;
+    const first=await connect(port), frames=new FrameQueue(first);
+    first.send(encodeFrame({v:1,type:'open'}));
+    const opened=await frames.next();
+    if(opened.type!=='opened')throw Error('Expected opened');
+    expect(opened.eventEpoch).toEqual(expect.any(String));
+    await frames.next();
+    const pi=factory.sessions.get(opened.sessionId)!;
+    pi.holdAfterDelta=true;
+    first.send(encodeFrame({v:1,type:'prompt',requestId:'once',text:'go'}));
+    await frames.next();
+    const start=await frames.next();
+    if(start.type!=='event')throw Error('Expected start');
+    first.close();await once(first,'close');
+    const reopen=async(eventEpoch:string,after:number)=>{
+      const socket=await connect(port), stream=new FrameQueue(socket);
+      socket.send(encodeFrame({v:1,type:'open',sessionId:opened.sessionId,resume:{eventEpoch,after}}));
+      const attachment=await stream.next(),history=await stream.next();
+      expect(attachment.type).toBe('opened');expect(history.type).toBe('history');
+      return {socket,stream,attachment,history};
+    };
+    const valid=await reopen(opened.eventEpoch!,start.cursor);
+    expect(valid.attachment).toMatchObject({resumedAfter:start.cursor});
+    expect(await valid.stream.next()).toMatchObject({type:'event',event:{assistantMessageEvent:{delta:'echo: go'}}});
+    valid.socket.close();
+    for(const [epoch,cursor] of [['stale-stream',start.cursor],[opened.eventEpoch!,900]] as const){
+      const stale=await reopen(epoch,cursor);
+      expect(stale.attachment).not.toHaveProperty('resumedAfter');
+      expect(await stale.stream.next()).toMatchObject({type:'event',event:{type:'agent_start'}});
+      stale.socket.close();
+    }
+    for(let index=0;index<34;index++)await pi.followUp('buffer event');
+    const expired=await reopen(opened.eventEpoch!,start.cursor);
+    expect(expired.attachment).not.toHaveProperty('resumedAfter');
+    expect(expired.history).toMatchObject({entries:[{text:'go'}]});
+    expect(await expired.stream.next()).toMatchObject({type:'resync_required'});
+    expired.socket.close();
+    pi.finish('go');
+    const settled=await reopen(opened.eventEpoch!,start.cursor);
+    expect(settled.attachment).not.toHaveProperty('resumedAfter');
+    expect(settled.history).toMatchObject({entries:[{text:'go'},{text:'echo: go'}]});
+    expect(pi.startedTwice).toBe(false);
+    settled.socket.close();
   });
 
   it("resolves capabilities before taking the reconnect history and replay snapshot", async () => {
@@ -965,6 +1016,31 @@ describe("Host WebSocket seam", () => {
     } finally { release(); first.close(); second.close(); }
   });
 
+  it.each(['steer','promote'] as const)('pins %s to the original turn across target preparation',async mode=>{
+    const factory=new FakeFactory();
+    let enter!:()=>void,resume!:()=>void;
+    const entered=new Promise<void>(resolve=>{enter=resolve;}),gate=new Promise<void>(resolve=>{resume=resolve;});
+    const session=new HostSession({factory,externalPollMs:0,beforeDelivery:async(_id,_text,_request,_images,steer)=>{
+      if(steer){enter();await gate;}
+    }});
+    await session.start();
+    const pi=factory.sessions.get(session.id)!;
+    try {
+      pi.holdAfterDelta=true;
+      await pi.prompt('original');
+      if(mode==='promote')await session.enqueue('follow_up','only for original',undefined,'insert');
+      const sending=mode==='promote'?session.changeQueue({...session.queueFrame.items[0],action:'promote'}):
+        session.enqueue('steer','only for original',undefined,'insert');
+      await entered;
+      pi.finish('original');await pi.prompt('external next');
+      resume();
+      await expect(sending).rejects.toThrow('轮次');
+      expect(pi.queued).toEqual([]);
+      expect(pi.history.filter(x=>x.kind==='user').map(x=>x.text)).toEqual(['original','external next']);
+      if(mode==='promote')expect(session.queueFrame.items).toMatchObject([{status:'failed',text:'only for original'}]);
+    } finally {resume();await session.stop();}
+  });
+
   it("joins a busy run with steer/follow_up and falls back to a plain prompt when idle", async () => {
     const factory = new FakeFactory();
     server = new HostServer({ port: 0, host: "127.0.0.1", factory });
@@ -977,6 +1053,9 @@ describe("Host WebSocket seam", () => {
     await frames.next(); // history
     const pi = factory.sessions.get(opened.sessionId)!;
 
+    socket.send(encodeFrame({v:1,type:'prompt',mode:'steer',requestId:'expired',text:'only in previous turn'}));
+    expect(await frames.next()).toMatchObject({type:'error',requestId:'expired'});
+    expect(pi.history).toEqual([]);
     // Idle session + follow_up mode: behaves like a normal prompt.
     socket.send(encodeFrame({ v: 1, type: "prompt", requestId: "p1", text: "first", mode: "follow_up" }));
     expect(await frames.next()).toMatchObject({ type: "ack", operation: "prompt", requestId: "p1" });
@@ -989,6 +1068,9 @@ describe("Host WebSocket seam", () => {
     socket.send(encodeFrame({ v: 1, type: "prompt", requestId: "p3", text: "also do this", mode: "follow_up" }));
     expect(await frames.next()).toMatchObject({ type: "ack", operation: "follow_up", requestId: "p3" });
     expect(await frames.next()).toMatchObject({ type: "queue_state", items:[{text:"also do this"}] });
+    socket.send(encodeFrame({v:1,type:'prompt',mode:'steer',requestId:'stale',text:'do not insert',controlEpoch:'stale'}));
+    expect(await frames.next()).toMatchObject({type:'error',requestId:'stale'});
+    expect(pi.queued).toEqual([]);
     socket.send(encodeFrame({ v: 1, type: "prompt", requestId: "p4", text: "actually stop", mode: "steer" }));
     expect(await frames.next()).toMatchObject({ type: "ack", operation: "steer", requestId: "p4" });
     expect(pi.queued).toEqual([{ mode: "steer", text: "actually stop" }]);
@@ -1006,22 +1088,36 @@ describe("Host WebSocket seam", () => {
     socket.send(encodeFrame({v:1,type:"open"}));const opened=await frames.next();
     if(opened.type!=="opened")throw new Error("expected opened");await frames.next();
     const pi=factory.sessions.get(opened.sessionId)!;
-    let finish!:()=>void;pi.compact=()=>new Promise<void>(r=>{finish=r;});
-    socket.send(encodeFrame({v:1,type:"compact",requestId:"handoff"}));
-    expect(await frames.next()).toMatchObject({type:"event",event:{type:"context_operation",active:true}});
-    for(const frame of [{type:"compact"},{type:"prompt",text:"new work"},{type:"set_model",provider:"fake",id:"other"},{type:"prompt",mode:"steer",text:"new work"}] as const){
-      socket.send(encodeFrame({v:1,...frame,requestId:"concurrent"}));expect(await frames.next()).toMatchObject({type:"error",code:"busy"});
+    let finish!:()=>void;
+    const held=new Promise<void>(resolve=>{finish=resolve;});
+    pi.compact=()=>held;
+    let second:WebSocket|undefined,third:WebSocket|undefined;
+    try {
+      socket.send(encodeFrame({v:1,type:"compact",requestId:"handoff"}));
+      const started=await frames.next();
+      if(started.type!=="event")throw new Error("expected compaction event");
+      expect(started.event).toMatchObject({type:"context_operation",active:true});
+      for(const frame of [{type:"compact"},{type:"prompt",text:"new work"},{type:"set_model",provider:"fake",id:"other"},{type:"prompt",mode:"steer",text:"new work"}] as const){
+        socket.send(encodeFrame({v:1,...frame,requestId:"concurrent"}));
+        expect(await frames.next()).toMatchObject({type:"error",code:"busy",...(frame.type==="prompt"?{runActive:false}:{})});
+      }
+      expect(pi.queued).toEqual([]);
+      expect(pi.history).toEqual([]);
+      second=await connect(server.address().port);
+      const other=new FrameQueue(second);
+      second.send(encodeFrame({v:1,type:"open",sessionId:opened.sessionId,after:started.cursor}));
+      expect(await other.next()).toMatchObject({type:"opened",state:{isCompacting:true}});
+      expect(await other.next()).toMatchObject({type:"history"});
+      socket.close();finish();
+      expect(await other.next()).toMatchObject({type:"event",event:{type:"context_operation",active:false,success:true}});
+      third=await connect(server.address().port);
+      const last=new FrameQueue(third);
+      third.send(encodeFrame({v:1,type:"open",sessionId:opened.sessionId}));
+      expect(await last.next()).toMatchObject({type:"opened",state:{isCompacting:false}});
+    } finally {
+      finish();
+      socket.close();second?.close();third?.close();
     }
-    const second=await connect(server.address().port),other=new FrameQueue(second);
-    second.send(encodeFrame({v:1,type:"open",sessionId:opened.sessionId}));
-    expect(await other.next()).toMatchObject({type:"opened",state:{isCompacting:true}});
-    socket.close();finish();
-    // A subsequent reconnect observes the settled context operation.
-    await new Promise(r=>setTimeout(r,30));
-    const third=await connect(server.address().port),last=new FrameQueue(third);
-    third.send(encodeFrame({v:1,type:"open",sessionId:opened.sessionId}));
-    expect(await last.next()).toMatchObject({type:"opened",state:{isCompacting:false}});
-    second.close();third.close();
   });
 
   it("exposes models, thinking, commands, stats and compact through the seam", async () => {
@@ -1917,3 +2013,71 @@ it('lets paired Agents address one another without a browser grant or a second e
     expect((await post(a,{action:'list'})).status).toBe(403);
   } finally {socket?.terminate();await host.close();await rm(root,{recursive:true,force:true});}
 },20000);
+
+it('fences direct Host HTTP and an already opened Host socket without acknowledging a prompt',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'coffee-host-gate-'));
+  const maintenanceFile=join(root,'maintenance.json');
+  const operator=new MaintenanceGate(maintenanceFile),now=Date.now();
+  const operation={operationId:'roll-2',observedAt:now,deadline:now+60000,scope:'host' as const};
+  operator.publish({...operation,phase:'ready',generation:1});
+  const factory=new FakeFactory();
+  server=new HostServer({port:0,host:'127.0.0.1',factory,token:'test',maintenanceFile});
+  await server.start();
+  const address='127.0.0.1:'+server.address().port,headers={authorization:'Bearer test'};
+  const socket=new WebSocket('ws://'+address+'/host',{headers});
+  try{
+    await once(socket,'open');
+    const queue=new FrameQueue(socket);
+    socket.send(encodeFrame({v:1,type:'open'}));
+    expect((await queue.next()).type).toBe('opened');
+    expect((await queue.next()).type).toBe('history');
+    operator.publish({...operation,phase:'stopping',generation:2});
+    socket.send(encodeFrame({v:1,type:'prompt',text:'held',requestId:'r1'}));
+    expect(await queue.next()).toMatchObject({type:'error',code:'host_maintenance',requestId:'r1'});
+    const write=await fetch('http://'+address+'/api/workspace',{method:'POST',headers,body:'{}'});
+    expect(write.status).toBe(503);
+    expect(await write.json()).toMatchObject({error:'host_maintenance'});
+    expect((await fetch('http://'+address+'/healthz')).status).toBe(200);
+    expect([...factory.sessions.values()].map(session=>session.history)).toEqual([[]]);
+  }finally{
+    socket.terminate();
+    await server.close();server=undefined;
+    await rm(root,{recursive:true,force:true});
+  }
+});
+
+it('reconciles a detached approval by its original operation without sending the answer again',async()=>{
+  const factory=new FakeFactory();
+  server=new HostServer({port:0,host:'127.0.0.1',factory,token:'test'});
+  await server.start();
+  const address='127.0.0.1:'+server.address().port,headers={authorization:'Bearer test'};
+  const socket=new WebSocket('ws://'+address+'/host',{headers});
+  await once(socket,'open');
+  const queue=new FrameQueue(socket);
+  socket.send(encodeFrame({v:1,type:'open'}));
+  const opened=await queue.next();
+  if(opened.type!=='opened')throw Error('Session unavailable');
+  await queue.next();
+  const pi=factory.sessions.get(opened.sessionId)!;
+  pi.holdAfterDelta=true;
+  socket.send(encodeFrame({v:1,type:'prompt',requestId:'start',text:'synthetic approval'}));
+  for(let n=0;n<3;n++)await queue.next();
+  pi.askUser('confirm-1');
+  const question=await queue.next();
+  if(question.type!=='event')throw Error('Missing question');
+  socket.send(encodeFrame({v:1,type:'ui_response',requestId:'reply-1',id:'confirm-1',
+    controlEpoch:question.controlEpoch,dialogCursor:question.cursor,confirmed:true}));
+  await waitFor(()=>pi.uiAnswers.length===1);
+  socket.close();await once(socket,'close');
+  const get=(id:string,requestId:string)=>fetch('http://'+address+'/api/conversations/'+id+
+    '/control-receipt?requestId='+requestId,{headers}).then(r=>r.json());
+  for(let i=0;i<2;i++){
+    const receipt=await get(opened.sessionId,'reply-1');
+    expect(receipt).toMatchObject({conversationId:opened.sessionId,requestId:'reply-1',
+      operation:'ui_response',state:'confirmed',controlEpoch:question.controlEpoch,dialogCursor:question.cursor});
+    expect(receipt).not.toHaveProperty('answer');
+  }
+  expect(await get('another-task','reply-1')).toMatchObject({state:'unknown'});
+  expect(await get(opened.sessionId,'another-reply')).toMatchObject({state:'unknown'});
+  expect(pi.uiAnswers).toEqual([{id:'confirm-1',confirmed:true}]);
+});

@@ -6,6 +6,7 @@ export interface HostClientOptions {
   token?: string;
   user?: string;
   actor?: string;
+  shutdown?: AbortSignal;
   onUnavailable?: (error: Error) => void;
 }
 
@@ -24,12 +25,16 @@ export class HostClient {
   }
 
   async connect(): Promise<void> {
+    const shutdown=this.options.shutdown;
+    shutdown?.throwIfAborted();
     if (this.socket?.readyState === WebSocket.OPEN) return;
     this.clearUpstreamPing();this.ready=false;
     const headers = { ...(this.options.actor?{[ACTOR_HEADER]:this.options.actor}:{}), ...(this.options.token ? {Authorization:`Bearer ${this.options.token}`} : {}), ...(this.options.user ? {[USER_HEADER]:this.options.user} : {}) };
     const socket = new WebSocket(this.options.url, headers === undefined ? undefined : { headers });
     this.socket = socket;
     this.intentionalClose = false;
+    const terminate=()=>socket.terminate();
+    shutdown?.addEventListener('abort',terminate,{once:true});
     socket.on("message", (data: RawData, isBinary: boolean) => {
       if(this.socket!==socket)return;
       for (const listener of this.listeners) listener(data, isBinary);
@@ -40,6 +45,7 @@ export class HostClient {
       }
     });
     socket.on("close", () => {
+      shutdown?.removeEventListener('abort',terminate);
       if(this.socket!==socket)return;
       this.clearUpstreamPing();
       if (this.socket===socket && this.ready && !this.intentionalClose) this.options.onUnavailable?.(new Error("Host connection closed"));
@@ -66,6 +72,7 @@ export class HostClient {
       socket.once("error", onError);
       socket.once("close", onClose);
     });
+    if(this.intentionalClose||this.socket!==socket||socket.readyState!==WebSocket.OPEN)throw Error('Host connection closed during startup');
     this.ready = true;
     this.startUpstreamPing(socket);
   }

@@ -255,3 +255,17 @@ it('does not retry receipt reads across accounts or on authentication failures',
   expect(fetch).toHaveBeenCalledTimes(2);
  }finally{r.dispose();}
 });
+
+it('keeps the last readable history and cursor across an unknown empty index until an authoritative snapshot arrives',async()=>{
+ const indexedDB=new IDBFactory();
+ const first=repo({indexedDB});first.setScope('u');
+ await first.acceptSnapshot('a',{...page('1','saved history'),sourceFreshness:'current'});
+ const empty={...page('2'),entries:[],sourceFreshness:'unknown'};
+ await expect(first.acceptSnapshot('a',empty)).rejects.toMatchObject({code:'source_unverified'});
+ first.dispose();
+ const next=repo({indexedDB});next.setScope('u');
+ expect(await next.getLocal('a')).toMatchObject({entries:[{text:'saved history'}],appliedRevision:'1'});
+ await next.acceptSnapshot('a',{...empty,sourceFreshness:'current'});
+ expect(next.peek('a')).toMatchObject({entries:[],appliedRevision:'2'});
+ next.dispose();
+});

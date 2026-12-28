@@ -9,7 +9,7 @@ it('searches exact native evidence without starting a runtime and fences contact
  const at='2026-10-20T12:00:00.000Z',entries=[{kind:'user' as const,id:'decision',at,text:'最新决定：使用蓝色。'+ 'x'.repeat(4000)+'尾部原因：兼容旧版'},{kind:'assistant' as const,id:'summary',at,text:'模型摘要：蓝色'}];
  const factory={list:async()=>[],delete:async()=>false,create:async()=>{creates++;throw Error('No runtime permitted');},readHistory:async()=>{reads++;await gate;return {history:{entries,leafId:'summary'},binding:'native',sourceGeneration:'g1',sourceFreshness:'current' as const,checkedAt:at};}};
  const stateRoot=join(workspaces.root,'.coffee','mishu');await mkdir(stateRoot,{recursive:true});await writeFile(join(stateRoot,'state.json'),JSON.stringify({version:2,chats:{[source.id]:{selected:true,enabled:true,allowInstructions:false,sourceBinding:binding(source),targets:[{id:target.id,binding:binding(target),title:'target',engine:'pi'}],messages:[],manager:{sourceBinding:binding(source),viewAll:true,watchCursor:0}}}}));
- const host=new HostServer({port:0,token:'fixture',workspaces,factory});
+ const host=new HostServer({mishuEnabled:true,mishuLegacy:true,port:0,token:'fixture',workspaces,factory});
  try{await host.start();const env=(await host.mishuRuntime(undefined,source.id)).env;
   const call=(body:unknown)=>fetch(env.PI_COFFEE_MISHU_URL,{method:'POST',headers:{authorization:'Bearer '+env.PI_COFFEE_MISHU_TOKEN,'content-type':'application/json'},body:JSON.stringify(body)});
   const found=await call({action:'evidence',version:1,mode:'search',query:'最新决定',targetId:target.id});expect(found.status).toBe(200);const result=await found.json();

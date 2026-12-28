@@ -11,7 +11,7 @@ async function fixture(fixedReply?:string){
  const root=await mkdtemp(join(tmpdir(),'mishu-questions-'));roots.push(root);const workspaces=new Workspaces(join(root,'work'));
  const source=await workspaces.createChatConversation(),a=await workspaces.createChatConversation(),b=await workspaces.createChatConversation();
  let host:HostServer;
- async function start(){const pi=new RpcPiSessionFactory({cliPath:resolve('test/fixtures/fake-pi-rpc.mjs'),sessionDir:join(root,'sessions'),...(fixedReply?{env:{FAKE_PI_FIXED_REPLY:fixedReply}}:{})});host=new HostServer({port:0,token:'fixture',requireUser:true,factory:pi,workspaces,scopeForUser:user=>({factory:pi,workspaces:user==='owner'?workspaces:new Workspaces(join(root,'other'))})});hosts.push(host);await host.start();}
+ async function start(){const pi=new RpcPiSessionFactory({cliPath:resolve('test/fixtures/fake-pi-rpc.mjs'),sessionDir:join(root,'sessions'),...(fixedReply?{env:{FAKE_PI_FIXED_REPLY:fixedReply}}:{})});host=new HostServer({mishuEnabled:true,mishuLegacy:true,port:0,token:'fixture',requireUser:true,factory:pi,workspaces,scopeForUser:user=>({factory:pi,workspaces:user==='owner'?workspaces:new Workspaces(join(root,'other'))})});hosts.push(host);await host.start();}
  await start();
  const browser=(body:unknown,user='owner')=>fetch(`http://127.0.0.1:${host.address().port}/api/mishu`,{method:'POST',headers:{authorization:'Bearer fixture','x-pi-coffee-user':user,'content-type':'application/json'},body:JSON.stringify({id:source.id,...body as object})});
  const selected=await browser({action:'select',selected:true});expect(await selected.json()).toMatchObject({selected:true});let env=(await host.mishuRuntime('owner',source.id)).env;

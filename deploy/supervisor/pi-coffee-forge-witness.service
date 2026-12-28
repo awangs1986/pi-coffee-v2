@@ -1,0 +1,27 @@
+[Unit]
+Description=PI Coffee live release main and CI observer
+After=network.target
+
+[Service]
+User=pi-coffee-qualifier
+Group=pi-coffee-operators
+Type=simple
+UMask=0077
+Environment=HOME=/var/lib/pi-coffee-qualifier
+RuntimeDirectory=pi-coffee-qualifier
+RuntimeDirectoryMode=0750
+WorkingDirectory=/opt/pi-coffee-supervisor
+ExecStart=/usr/bin/node /opt/pi-coffee-supervisor/scripts/coffee-forge-witness.mjs /etc/pi-coffee-supervisor-witness/site.json
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

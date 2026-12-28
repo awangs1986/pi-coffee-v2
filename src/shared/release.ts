@@ -12,3 +12,19 @@ export async function readReleaseCommit(directory:string,file='release.json'):Pr
 export async function readReleaseIdentity(directory:string,file='release.json'):Promise<{commit:string;version:string}>{
  try{const value=JSON.parse(await readFile(join(directory,file),'utf8'));return {commit:releaseCommit(value.sourceCommit),version:releaseVersion(value.version)};}catch{return {commit:'unknown',version:'unknown'};}
 }
+
+export interface BusinessReleaseObserver {
+  observe?(): {ready:boolean;commit?:string;version?:string};
+}
+
+/** A rolling worker may differ from its resident entry. If the worker is
+ * unavailable its entry's manifest cannot stand in as evidence of readiness. */
+export async function readBusinessRelease(directory:string,business?:BusinessReleaseObserver){
+  if(!business?.observe)return readReleaseIdentity(directory);
+  try{
+    const current=business.observe();
+    const commit=releaseCommit(current.commit),version=releaseVersion(current.version);
+    if(current.ready===true&&commit.length===40&&version!=='unknown')return {commit,version};
+  }catch{/* No current observation. */}
+  return {commit:'unknown',version:'unknown'};
+}

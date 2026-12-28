@@ -18,6 +18,11 @@ it('requires Gitea login and same-origin start, binds callbacks to that browser,
  const call=(body:object,cookie=alice,origin=base)=>fetch(base+'/api/github-accounts',{method:'POST',headers:{cookie,origin,'content-type':'application/json'},body:JSON.stringify(body)});
  expect((await call({action:'list'},'')).status).toBe(401);
  expect((await call({action:'connect'},alice,'http://evil.test')).status).toBe(403);
+ for(const [path,action] of [['/api/github-accounts','list'],['/api/workspace','github_repos'],['/api/workspace','github_project']]){
+   const stale=await fetch(base+path,{method:'POST',headers:{cookie:bob,origin:base,'content-type':'application/json','x-coffee-expected-scope':'alice'},body:JSON.stringify({action})});
+   expect(stale.status).toBe(409);expect((await stale.json()).error).toContain('账号已改变');
+ }
+ expect((await fetch(base+'/api/github-accounts',{method:'POST',headers:{cookie:alice,origin:base,'content-type':'application/json','x-coffee-expected-scope':'alice'},body:JSON.stringify({action:'list'})})).status).toBe(200);
  expect((await call({action:'bind',token:'stolen'})).status).toBe(400);
  const start=await call({action:'connect'});expect(start.status).toBe(200);const target=new URL((await start.json()).authorizeUrl);expect(target.searchParams.get('code_challenge_method')).toBe('S256');expect(target.searchParams.get('scope')?.split(' ').sort()).toEqual(['offline_access','read:user','repo','workflow']);
  const callback=base+'/auth/github/callback?code=code&state='+target.searchParams.get('state');

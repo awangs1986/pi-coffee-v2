@@ -75,14 +75,17 @@ export function forPiModel(result:CoffeeResult,input?:readonly string[]){
 }
 
 export default async function hostEnvironment(pi: ExtensionAPI): Promise<void> {
-  if (process.env.PI_COFFEE_PEER_TOKEN && process.env.PI_COFFEE_PEER_URL) {
+  const names:string[]=[];
+  // The r1 plugin consumes its runtime token privately. Its protocol marker
+  // remains available regardless of the order Pi loads the extensions in.
+  if (process.env.PI_COFFEE_MISHU_PROTOCOL === undefined && process.env.PI_COFFEE_PEER_TOKEN && process.env.PI_COFFEE_PEER_URL) {
+    names.push(PEER_TOOL);
     pi.registerTool({name:PEER_TOOL,label:'协作对话',description:PEER_DESCRIPTION,parameters,
       async execute(_id,args,signal) {
         return {content:[{type:'text',text:JSON.stringify(await callPeer(args,signal))}],details:{}};
       },
     });
   }
-  const names:string[]=[];
   const registry=process.env.PI_COFFEE_INITIAL_MODE==='work'?registryEndpoint():undefined;
   const coffeeNames=fixedTools.map(tool=>'coffee_tools_'+tool.name);
   const ready=()=>{const active=pi.getActiveTools();return coffeeNames.every(name=>active.includes(name));};
@@ -128,7 +131,7 @@ export default async function hostEnvironment(pi: ExtensionAPI): Promise<void> {
   // This final platform hook intercepts ALL registered/native/nested tool calls,
   // independent of declarations, Harness activation, or a model-supplied name.
   pi.on('tool_call',event=>{
-    if(registry&&coffeeNames.includes(event.toolName)&&!ready())return {block:true,reason:'coffee_client_incomplete'};
+    if(coffeeNames.includes(event.toolName)&&(!registry||!ready()))return {block:true,reason:'coffee_client_incomplete'};
     if(nativeGui(event.toolName))return {block:true,reason:'native_desktop_denied: only Desktop Runner may operate the GUI'};
     if(reportOnly)return {block:true,reason:'Host report-only run: tools and new execution are forbidden'};
   });
@@ -165,7 +168,9 @@ export default async function hostEnvironment(pi: ExtensionAPI): Promise<void> {
     // Pi >=1.2 also invokes this hook for custom-message runs. Preserve their
     // report-only guard and dispatch identity; only real user turns reset them.
     if(event.messageType === "custom")return;
-    reportOnly=false;
+    // The private command is set only by Host after the final receipt check.
+    // Remain tool-free even if an input extension transformed the prompt.
+    reportOnly=nextDispatch?.id.startsWith("mishu-dispatch-inquiry-") === true;
     runId=nextDispatch?.hash===createHash('sha256').update(event.prompt).digest('hex')?nextDispatch.id:randomUUID();nextDispatch=undefined;
     try{pi.appendEntry('coffee-native-run',{version:1,runId,baselineId:ctx.sessionManager.getLeafId()});}catch{runId=undefined;}
   });
@@ -179,13 +184,18 @@ export default async function hostEnvironment(pi: ExtensionAPI): Promise<void> {
     return {systemPrompt:prompt};
   });
   pi.on("before_provider_request", (event, ctx) => {
-    const safe=restrictProviderTools(event.payload);
+    const safe=restrictProviderTools(event.payload,registry&&ready()?[]:coffeeNames);
+    if(reportOnly && record(safe)) {
+      const payload={...safe};
+      for(const key of ["tools","tool_choice","toolConfig","tool_config"])delete payload[key];
+      if(record(payload.config)){const config={...payload.config};delete config.tools;delete config.toolConfig;payload.config=config;}
+      return process.env.PI_COFFEE_INITIAL_MODE==="chat"?withoutSystemContext(payload):withHostEnvironment(payload,ctx.model?.api);
+    }
     if(process.env.PI_COFFEE_INITIAL_MODE==='chat'){const payload=withoutSystemContext(safe);return speechInstructions?withHostEnvironment(payload,ctx.model?.api,speechInstructions):payload;}
     const base=withHostEnvironment(safe,ctx.model?.api);
     const payload=registry&&!reportOnly?withHostEnvironment(base,ctx.model?.api,workHint):base;
     const scoped=accountGuidance?withHostEnvironment(payload,ctx.model?.api,accountGuidance):payload;return speechInstructions?withHostEnvironment(scoped,ctx.model?.api,speechInstructions):scoped;
   });
-  if(process.env.PI_COFFEE_PEER_TOKEN&&process.env.PI_COFFEE_PEER_URL)names.push(PEER_TOOL);
   if(names.length){
     // Register with the optional Harness before it selects the Chat tool table.
     const harness = await import('pi-coffee-harness').catch(error => {
@@ -196,7 +206,7 @@ export default async function hostEnvironment(pi: ExtensionAPI): Promise<void> {
   }
   const selectHostTools = () => {
     const active = pi.getActiveTools();
-    const safe = active.filter(name=>!nativeGui(name));
+    const safe = active.filter(name=>!nativeGui(name)&&(registry||!coffeeNames.includes(name)));
     if (!reportOnly && active.length) for (const name of names) if (!safe.includes(name)) safe.push(name);
     if (safe.length!==active.length || safe.some((name,i)=>name!==active[i])) pi.setActiveTools(safe);
     // Extensions may refuse activation or change the set on resume. Never
