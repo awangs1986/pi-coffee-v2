@@ -36,6 +36,7 @@ public/completion-speech-module.js
 *.log
 *.tgz
 !vendor/pi-coffee-desktop-provider-0.13.1.tgz
+!vendor/pi-coffee-desktop-provider-0.13.2.tgz
 *.zip
 *.tar
 *.tar.gz
