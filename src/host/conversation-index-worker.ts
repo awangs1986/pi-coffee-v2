@@ -1,6 +1,7 @@
 const {compactEntry,compactOperation}=await import(new URL(import.meta.url.endsWith('.ts')?'./conversation-projection.ts':'./conversation-projection.js',import.meta.url).href);
 // Source workers run directly under Node's type stripping; releases use JS.
 const {runLifecycle}=await import(new URL(import.meta.url.endsWith('.ts')?'../shared/run-lifecycle.ts':'../shared/run-lifecycle.js',import.meta.url).href);
+const {indexPageCursor}=await import(new URL(import.meta.url.endsWith('.ts')?'./conversation-index-hot.ts':'./conversation-index-hot.js',import.meta.url).href);
 /** SQLite work stays off the Host control/event loop. Never opens native runtimes. */
 import { parentPort } from 'node:worker_threads';
 import { DatabaseSync } from 'node:sqlite';
@@ -102,13 +103,35 @@ function boundedEntry(entry: any, revision: string, budget = BLOCK_BYTES): any {
   result.contentLength = (fields.text ?? fields.result ?? '').length;
   return result;
 }
+// Transaction-local projection of the operations we commit. The symbol never
+// goes into the saved state, command ledger or public frames.
+const deltaKey=Symbol();
+type Delta={bytes:number; operations:any[]|null};
+function collect(delta:Delta,op:any,weight:number) {
+  if (!delta.operations) return;
+  if (op.type==='deleteEntity' || delta.operations.length>=40) {
+    delta.operations=null;
+    return;
+  }
+  const entry=op.payload?.entry;
+  if (op.type==='replaceText' && (entry?.kind==='assistant'||entry?.kind==='user')) {
+    delta.bytes+=weight;
+    if (delta.bytes>MAX_BYTES) {delta.operations=null;return;}
+    delta.operations.push(op);
+  } else {
+    // Preserve revision continuity without tools, receipts or pending requests.
+    delta.operations.push({opId:op.opId,revision:op.revision,type:'setMetadata',payload:{}});
+  }
+}
 function operation(db: DatabaseSync, s: any, type: string, entityId: string, entityRevision: string, payload: any) {
   const rev = BigInt(s.headRevision) + 1n;
   if (rev > 9223372036854775807n) fail('revision_exhausted');
   s.headRevision = String(rev); s.snapshotId = `${s.bindingEpoch}:${s.headRevision}`;
   const op = { opId: `${s.bindingEpoch}:${rev}`, revision: String(rev), entityId, entityRevision, type, payload };
   const body = JSON.stringify(op);
-  db.prepare('INSERT INTO changes(revision,body,bytes) VALUES(?,?,?)').run(rev, body, Buffer.byteLength(body));
+  const weight=Buffer.byteLength(body);
+  db.prepare('INSERT INTO changes(revision,body,bytes) VALUES(?,?,?)').run(rev, body, weight);
+  if(s[deltaKey])collect(s[deltaKey],op,weight);
 }
 function upsert(db: DatabaseSync, s: any, entry: any, position?: number) {
   if (!entry || typeof entry.id !== 'string' || entry.id.length > 1024 || !['user','assistant','tool','note'].includes(entry.kind)) fail('invalid_entity');
@@ -116,6 +139,8 @@ function upsert(db: DatabaseSync, s: any, entry: any, position?: number) {
   const signature = hash(entry);
   const order = position ?? (prior ? Number(prior.position) : Number(db.prepare('SELECT COALESCE(MAX(position),-1)+1 AS n FROM entities').get()!.n));
   if (prior?.signature === signature) { if (Number(prior.position) !== order) db.prepare('UPDATE entities SET position=? WHERE id=?').run(order, entry.id); return; }
+  if (s[deltaKey]?.operations && prior && (entry.kind==='tool'||entry.kind==='note') &&
+      ['user','assistant'].includes(JSON.parse(String(prior.entry)).kind)) s[deltaKey].operations=null;
   const revision = String(BigInt(prior ? String(prior.revision) : String(db.prepare('SELECT revision FROM tombstones WHERE id=?').get(entry.id)?.revision ?? '0')) + 1n);
   db.prepare('INSERT INTO entities(id,position,revision,signature,entry) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET position=excluded.position,revision=excluded.revision,signature=excluded.signature,entry=excluded.entry').run(entry.id, order, revision, signature, JSON.stringify(entry));
   db.prepare('DELETE FROM tombstones WHERE id=?').run(entry.id);
@@ -134,9 +159,13 @@ function trim(db: DatabaseSync, s: any, retainBytes: number) {
   const rows = db.prepare('SELECT body,bytes FROM changes ORDER BY revision').all();
   for (const row of rows) { if (total <= retainBytes) break; const op = JSON.parse(String(row.body)); db.prepare('DELETE FROM changes WHERE revision=?').run(BigInt(op.revision)); total -= Number(row.bytes); s.oldestAvailableRevision = op.revision; }
 }
-function mutate(db: DatabaseSync, action: (s: any) => void, retainBytes: number) {
+function mutate(db: DatabaseSync, action: (s: any) => void, retainBytes: number, delta?:Delta) {
   db.exec('BEGIN IMMEDIATE');
-  try { const s = state(db); action(s); trim(db, s, retainBytes); save(db, s); db.exec('COMMIT'); return s; }
+  try {
+    const s = state(db);
+    if (delta) s[deltaKey]=delta;
+    action(s); trim(db, s, retainBytes); save(db, s); db.exec('COMMIT'); return s;
+  }
   catch (e) { db.exec('ROLLBACK'); throw e; }
 }
 function run(path: string, action: string, a: any): any {
@@ -150,12 +179,18 @@ function run(path: string, action: string, a: any): any {
       current.ownerGeneration=a.ownerGeneration;current.sourceFreshness='unknown';
     }
   },a.retainBytes);
-  const reading=['meta','page','changes','content','commands','commandsReady'].includes(action);
+  const reading=['meta','page','hotPage','changes','content','commands','commandsReady'].includes(action);
   if(reading)db.exec('BEGIN');
-  try {const result=dispatch(db,action,a);if(reading)db.exec('COMMIT');return result;}
+  try {
+    const delta:Delta|undefined=a.trackHot===true && ['reconcile','event','command'].includes(action)
+      ? {bytes:0,operations:[]} : undefined;
+    const result=dispatch(db,action,a,delta);
+    if(reading)db.exec('COMMIT');
+    return delta ? {meta:result,operations:delta.operations} : result;
+  }
   catch(error){if(reading)db.exec('ROLLBACK');throw error;}
 }
-function dispatch(db:DatabaseSync,action:string,a:any):any {
+function dispatch(db:DatabaseSync,action:string,a:any,delta?:Delta):any {
   let s = state(db);
   if(action==='recover')return identity(mutate(db,current=>{
     if(current.metadata?.recoveryGeneration===a.operationId&&!current.deleted)return;
@@ -210,26 +245,37 @@ function dispatch(db:DatabaseSync,action:string,a:any):any {
       }
       if(a.commandPath)recordReceipt(db,c,command,a.inputDigest);
       operation(db,c,'setMetadata','$command',c.headRevision,{command});
-    },a.retainBytes);return {...identity(current,a.id),command};
+    },a.retainBytes,delta);return {...identity(current,a.id),command};
   }
 
   if (action === 'reconcile') {
     return identity(mutate(db, current => {
       if (a.expectedEpoch && a.expectedEpoch !== current.bindingEpoch || a.expectedRevision && a.expectedRevision !== current.headRevision) fail('stale_audit');
-      if (a.binding && current.binding && current.binding !== a.binding) { const recoveryGeneration=current.metadata?.recoveryGeneration;db.exec('DELETE FROM entities; DELETE FROM changes; DELETE FROM tombstones;'); Object.assign(current, initial());if(recoveryGeneration)current.metadata.recoveryGeneration=recoveryGeneration; }
+      if (a.binding && current.binding && current.binding !== a.binding) {
+        if (delta) delta.operations=null;
+        const recoveryGeneration=current.metadata?.recoveryGeneration;db.exec('DELETE FROM entities; DELETE FROM changes; DELETE FROM tombstones;'); Object.assign(current, initial());if(recoveryGeneration)current.metadata.recoveryGeneration=recoveryGeneration;
+      }
       current.binding = a.binding ?? current.binding;
       const beforeOrder=db.prepare('SELECT id FROM entities ORDER BY position').all().map(row=>String(row.id));
+      // An empty index has no previous text window to advance. Initial
+      // population may be very large and must not invalidate the first open.
+      if(delta && !beforeOrder.length)delete current[deltaKey];
       const seen = new Set<string>();
       for (let i = 0; i < a.entries.length; i++) { const entry = a.entries[i]; if (seen.has(entry.id)) fail('duplicate_entity'); seen.add(entry.id); upsert(db,current,entry,i); }
       for (const row of db.prepare('SELECT id FROM entities').all()) if (!seen.has(String(row.id))) remove(db,current,String(row.id));
       const afterOrder=a.entries.map((entry:any)=>entry.id);
-      if(JSON.stringify(beforeOrder)!==JSON.stringify(afterOrder)&&beforeOrder.length)operation(db,current,'setMetadata','$metadata',current.headRevision,{pagesInvalidated:true});
+      if(JSON.stringify(beforeOrder)!==JSON.stringify(afterOrder)&&beforeOrder.length){
+        if (delta && !beforeOrder.every((id,i)=>id===afterOrder[i])) delta.operations=null;
+        operation(db,current,'setMetadata','$metadata',current.headRevision,{pagesInvalidated:true});
+      }
       current.sourceGeneration = a.sourceGeneration ?? null; current.sourceFreshness = a.sourceFreshness ?? 'unknown'; current.lastSourceCheckAt = a.checkedAt ?? null;
-    }, a.retainBytes), a.id);
+    }, a.retainBytes,delta), a.id);
   }
   if (action === 'event') {
     return identity(mutate(db, current => {
       const e = a.event;
+      if(delta && e.type==='sync_metadata' && (e.metadata?.pagesInvalidated ||
+        e.metadata?.recoveryGeneration!==current.metadata?.recoveryGeneration)) delta.operations=null;
       if (a.expectedEpoch && a.expectedEpoch !== current.bindingEpoch) fail('stale_event');
       current.sourceFreshness = 'unknown';
       if (e.type === 'run_started' || e.type === 'agent_start') { current.runId = e.runId ?? randomUUID(); current.liveMessage = null; }
@@ -272,26 +318,39 @@ function dispatch(db:DatabaseSync,action:string,a:any):any {
         operation(db,current,'setPendingRequest','$pending',current.headRevision,{requests:current.pendingRequests});
       } else if (e.type === 'sync_pending') {current.pendingRequests=e.requests;operation(db,current,'setPendingRequest','$pending',current.headRevision,{requests:e.requests});}
       else if (e.type === 'sync_metadata') {current.metadata=e.metadata;operation(db,current,'setMetadata','$metadata',current.headRevision,e.metadata);}
-    }, a.retainBytes),a.id);
+    }, a.retainBytes,delta),a.id);
   }
   if(action==='ingest_loss')return identity(mutate(db,current=>{current.sourceFreshness='unknown';if(current.runState==='running'){current.runState='unknown';operation(db,current,'setRunState','$run',current.headRevision,{runState:'unknown'});}},a.retainBytes),a.id);
   if (action === 'freshness') return identity(mutate(db,current=>{current.sourceFreshness=a.freshness;},a.retainBytes),a.id);
   if (action === 'delete') { s = mutate(db,c=>{c.deleted=true;c.bindingEpoch=randomUUID();c.sourceFreshness='unknown';c.pendingRequests=[];db.exec('DELETE FROM entities; DELETE FROM changes; DELETE FROM tombstones;');},a.retainBytes);return identity(s,a.id); }
   const limit = Math.max(1024,Math.min(MAX_BYTES,Number(a.limitBytes)||MAX_BYTES));
-  if (action === 'page') {
+  if (action === 'page' || action === 'hotPage') {
     let before: number | undefined;let anchorAdjusted=false;
     if(a.anchorEntityId){if(typeof a.anchorEntityId!=='string'||a.anchorEntityId.length>1024)fail('invalid_anchor');const anchor=db.prepare('SELECT position FROM entities WHERE id=?').get(a.anchorEntityId);if(anchor)before=Number(anchor.position)+1;else anchorAdjusted=true;}
     if (a.cursor) { let cursor:any;try{cursor=JSON.parse(Buffer.from(a.cursor,'base64url').toString());}catch{fail('invalid_cursor');}
       if(cursor.epoch!==s.bindingEpoch||cursor.snapshotId!==s.snapshotId||cursor.displayMode!==(a.displayMode??'detailed'))fail('reset_required',s,a.id);
       const row=db.prepare('SELECT position FROM entities WHERE id=?').get(cursor.beforeId);if(!row)fail('reset_required',s,a.id);before=Number(row.position);
     }
+    const result:any={...identity(s,a.id),baseRevision:s.headRevision,entries:[],olderCursor:null,pendingRequests:s.pendingRequests,...(a.anchorEntityId?{anchorEntityId:a.anchorEntityId,anchorAdjusted}:{})};
+    // A read may skip entity projection only inside the ordinary page transaction.
+    // Freshness and the envelope's size may change at the same headRevision.
+    let proof:string|undefined;
+    if (action==='hotPage' && !a.cursor && !a.anchorEntityId && limit===MAX_BYTES &&
+        s.ownerGeneration===a.ownerGeneration && s.sourceFreshness==='current' &&
+        typeof s.lastSourceCheckAt==='string' && Number.isFinite(Date.parse(s.lastSourceCheckAt)) &&
+        typeof s.binding==='string' && s.binding && typeof s.sourceGeneration==='string' &&
+        s.sourceGeneration && s.sourceGeneration!=='unknown') {
+      proof=hash(['index-page-v1',s.ownerGeneration,a.id,s.metadata?.recoveryGeneration,
+        s.binding,s.bindingEpoch,s.snapshotId,s.headRevision,s.sourceGeneration,
+        result.syncProtocol,a.displayMode??'detailed',limit,BLOCK_BYTES,bytes(result)]);
+      if (proof===a.hotProof) return {proof,page:result,reused:true};
+    }
     const visible=a.displayMode==='compact'?"json_extract(entry,'$.kind')!='tool'":'1';
     const rows = before === undefined ? db.prepare(`SELECT * FROM entities WHERE ${visible} ORDER BY position DESC LIMIT 41`).all() : db.prepare(`SELECT * FROM entities WHERE ${visible} AND position<? ORDER BY position DESC LIMIT 41`).all(before);
-    const result:any={...identity(s,a.id),baseRevision:s.headRevision,entries:[],olderCursor:null,pendingRequests:s.pendingRequests,...(a.anchorEntityId?{anchorEntityId:a.anchorEntityId,anchorAdjusted}:{})};
     for(const row of rows.slice(0,40)) { const entry=boundedEntry(a.displayMode==='compact'?compactEntry(JSON.parse(String(row.entry))):JSON.parse(String(row.entry)),String(row.revision),Math.min(BLOCK_BYTES,limit-bytes(result)-650)); if(bytes({...result,entries:[entry,...result.entries]})+650>limit)break;result.entries.unshift(entry); }
     if (rows.length && !result.entries.length) fail('limit_too_small');
-    const first=result.entries[0];if(first && (rows.length>result.entries.length))result.olderCursor=Buffer.from(JSON.stringify({epoch:s.bindingEpoch,snapshotId:s.snapshotId,displayMode:a.displayMode??'detailed',beforeId:first.id})).toString('base64url');
-    return result;
+    const first=result.entries[0];if(first && (rows.length>result.entries.length))result.olderCursor=indexPageCursor(s,a.displayMode??'detailed',first.id);
+    return action==='hotPage' ? {proof,page:result,reused:false} : result;
   }
   if (action === 'changes') {
     assertEpoch(s,a);if(!/^(0|[1-9][0-9]{0,18})$/.test(a.afterRevision ?? ''))fail('invalid_revision');const after=BigInt(a.afterRevision);

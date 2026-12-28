@@ -76,7 +76,7 @@ export function conversationPreviewNode(entry) {
  * Returns a disposable render handle. A subsequent render in this container
  * invalidates all controls from the old render, even if a caller kept the nodes.
  */
-export function renderConversationPreview(container, snapshot, { cached = true, pageSize = 40 } = {}) {
+export function renderConversationPreview(container, snapshot, { cached = true, pageSize = 40, hot = false } = {}) {
   const token = {};
   renders.set(container, token);
   const document = container.ownerDocument;
@@ -97,8 +97,12 @@ export function renderConversationPreview(container, snapshot, { cached = true, 
   const renderPage=(target,from,to)=>renderProcessEntries(target,entries.slice(from,to).map((entry,index)=>({id:'preview-'+(from+index),kind:entry.kind,error:entry.failure,node:entryNode(entry)})));
 
   const fragment = document.createDocumentFragment();
-  if (cached) fragment.append(note('正在显示本地缓存，正在同步最新对话…'));
-  if (snapshot?.truncated) fragment.append(note('更早的记录未包含在此预览中，完整历史仍保存在 User VM 中。'));
+  if (cached) {
+    const label=note(hot?'最近消息，正在同步…':'正在显示本地缓存，正在同步最新对话…');
+    label.dataset.previewSource=hot?'host':'local';
+    fragment.append(label);
+  }
+  if (snapshot?.truncated) fragment.append(note(hot?'仅显示最近消息片段，完整内容将在同步后提供。':'更早的记录未包含在此预览中，完整历史仍保存在 User VM 中。'));
   const earlier = document.createElement('button');
   earlier.type = 'button';
   earlier.className = 'msg-tool';

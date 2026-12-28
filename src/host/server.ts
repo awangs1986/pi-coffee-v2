@@ -55,6 +55,7 @@ import {dirname} from 'node:path';
 import type {GitHubAccounts} from './github-accounts.js';
 import {join} from "node:path";
 import {ConversationIndex,ConversationIndexError} from "./conversation-index.js";
+import {ConversationHotCache,hotCacheMode,type HotCacheMode,type HotPreviewScope} from './conversation-hot-cache.js';
 import {takeoverId,type TakeoverState} from "./takeover.js";
 
 import type { RunnerManager } from "./runners.js";
@@ -175,6 +176,8 @@ export interface HostServerOptions {
   /** Durable display index; defaults to the user workspace metadata directory. */
   conversationIndexRoot?: string;
   syncProtocolV2?: boolean;
+  /** Experimental display-only cache. No native execution or restore data. */
+  hotCacheMode?: HotCacheMode;
 }
 
 const REPOSITORY_UNAVAILABLE={configured:false,enabled:false,errorCode:'repository_status_unavailable',activationUnavailable:'Backup repository service is unavailable; configuration and coverage cannot be confirmed',jobs:[],points:[]};
@@ -217,6 +220,7 @@ interface UserSlot {
   factory: PiSessionFactory;
   registry: HostSessionRegistry;
   index?: ConversationIndex;
+  hot?:HotPreviewScope;
   broadcastTimer?: ReturnType<typeof setTimeout>;
   workspaces?: Workspaces;
   skills?: SkillManager;
@@ -321,6 +325,7 @@ export class HostServer {
   private readonly sshme?: RunnerManager;
   private readonly conversationIndexRoot?:string;
   private readonly syncV2Enabled:boolean;
+  private readonly hotCache?:ConversationHotCache;
   private readonly installation: MishuInstallation;
   private readonly coreSlot?:MishuCoreSlot;
   private mishuSuspended=false;
@@ -355,6 +360,8 @@ export class HostServer {
     this.peerAccess = new PeerAccess(options.collaborationScopes);
     this.conversationIndexRoot=options.conversationIndexRoot;
     this.syncV2Enabled=options.syncProtocolV2??process.env.PI_COFFEE_SYNC_V2!=="off";
+    const mode=hotCacheMode(options.hotCacheMode??process.env.PI_COFFEE_HOT_CACHE);
+    if(mode!=='off'&&this.syncV2Enabled)this.hotCache=new ConversationHotCache(mode);
     const requested = options.mishuEnabled === true;
     this.legacyEnabled = requested && options.mishuLegacy === true && Boolean(this.mishuExtension());
     const installed=loadMishu(requested && !options.mishuLegacy, options.runtimeStatus?.().mode === 'emergency');
@@ -555,6 +562,32 @@ export class HostServer {
     const rawActor=req.headers[ACTOR_HEADER],actor=normalizeUsername(rawActor);
     if(rawActor!==undefined&&!actor){json(res,400,{error:'Valid actor identity required'});return;}
     if ((rawUser!==undefined && !user) || (!user && this.requireUser)) {json(res,400,{error:"Valid user identity required"});return;}
+    // Before slotFor(): an optimization must not initialize a user scope,
+    // recover outstanding writes, schedule an audit or create a native CLI.
+    if(req.url?.includes('/hot-preview')){
+      const route=parseRequestTarget(req.url);
+      const match=route&&/^\/api\/conversations\/([^/]+)\/hot-preview$/.exec(route.pathname);
+      if(match&&route){
+        if(req.method!=='GET'){json(res,405,{error:'Use GET'});return;}
+        let id:string;
+        try{id=decodeURIComponent(match[1]);}catch{id='';}
+        const args=route.searchParams,mode=args.get('displayMode');
+        if(!id||id.length>256||/[/\\\x00]/.test(id)||args.size!==2||args.get('projection')!=='1'||
+            (mode!=='compact'&&mode!=='detailed')){
+          json(res,400,{error:'invalid_preview'});return;
+        }
+        const slot=this.hotCache&&await this.slots.get(user??'')?.catch(()=>undefined);
+        if(res.destroyed)return;
+        if(!slot?.hot||!slot.workspaces||this.closing){json(res,200,{hit:false});return;}
+        // No awaits between the final authenticated lookup and sending bytes.
+        const key=previewKey(slot.hot,slot.workspaces,slot.lifecycleLocks,id);
+        if(!key){
+          slot.hot.invalidate(id,true);
+          json(res,404,{error:'conversation_unavailable'});return;
+        }
+        json(res,200,slot.hot.preview(id,mode,key)??{hit:false});return;
+      }
+    }
     const preview = req.url === '/api/storage/preview';
     if (preview || req.url === '/api/storage' || req.url?.startsWith('/api/storage?')) {
       res.setHeader('cache-control','no-store');
@@ -630,7 +663,7 @@ export class HostServer {
     }
     if(req.url==='/api/history-pressure'){
       if(req.method!=='GET'){json(res,405,{error:'Use GET'});return;}
-      json(res,200,historyPressure());return;
+      json(res,200,{...historyPressure(),...(this.hotCache?{hotCache:this.hotCache.stats()}:{})});return;
     }
     // Revocation remains available even when ordinary mutations are fenced.
     if(req.url!=='/api/revoke-files' && (req.method!=='GET' || req.url?.endsWith('/retry')) &&
@@ -1054,6 +1087,7 @@ export class HostServer {
       return;
     }
     if(req.url === "/api/revoke-files" && req.method === "POST") {
+      slot.hot?.clear();
       slot.sshme?.revokeAssistance();
       await this.coffee.revalidate(user??'');
       for(const [grant,target] of this.transferTargets)if(await target.slot===slot){
@@ -1228,7 +1262,9 @@ export class HostServer {
       if(req.method === "GET") {
         const state=await ws.list();
         this.options.timing?.workspaceRead(res);
-        json(res,200,{...state,capabilities:{...state.capabilities,taskRepositories:true}});return;
+        const hot=slot.hot;
+        const conversations=hot?state.conversations.map(task=>({...task,viewKey:hot.viewKey(task)})):state.conversations;
+        json(res,200,{...state,conversations,capabilities:{...state.capabilities,taskRepositories:true,...(hot?{hotPreview:1}:{})}});return;
       }
       if(req.method!=="POST") {json(res,405,{error:"Method not allowed"});return;}
       const input=await readJson(req);
@@ -1543,7 +1579,10 @@ export class HostServer {
       const indexRoot=scope.workspaces?join(scope.workspaces.root,'.coffee','conversation-index'):this.conversationIndexRoot;
       const speech=scope.workspaces&&process.env.PI_COFFEE_COMPLETION_SPEECH!=='off'?createCompletionSpeech(join(scope.workspaces.root,'.coffee','completion-speech'),scope.workspaces,()=>scope.factory.list()):undefined;
       const sharedPreparation=scope.workspaces?this.preparationScopes.get(scope.workspaces):undefined;
-      const lifecycleLocks=sharedPreparation?.locks??new Set<string>();
+      const hot=scope.workspaces?this.hotCache?.scope():undefined;
+      const lifecycleLocks=sharedPreparation?.locks??(hot&&scope.workspaces?new PreviewLocks(id=>{
+        for(const owner of this.preparationScopes.get(scope.workspaces!)?.slots??[])owner.hot?.invalidate(id,true);
+      }):new Set<string>());
       const executorHolds=new Map<string,()=>void>();
       if (scope.workspaces && !sharedPreparation) {
         for (const id of await unresolvedHandoffs(scope.workspaces.root)) {
@@ -1569,6 +1608,7 @@ export class HostServer {
       }) : scope.factory;
       const index=indexRoot?new ConversationIndex({
         root: indexRoot,
+        hot,
         commandRoot: scope.workspaces ? join(scope.workspaces.root, '.coffee', 'command-journal') : undefined,
         commandFence: scope.workspaces?.backupWriterFence,
         userScope:key,factory:sessionFactory,onChange:meta=>{for(const socket of this.sockets)if(socket.user===user&&socket.sessionId===meta.conversationId)socket.send({v:1,type:'sync_changed',sessionId:meta.conversationId,conversationId:meta.conversationId,bindingEpoch:meta.bindingEpoch,headRevision:meta.headRevision,sourceFreshness:meta.sourceFreshness});}}):undefined;
@@ -1691,7 +1731,7 @@ export class HostServer {
       roster?.assignments.attach(registry, rosterActive, index);
       mishu?.attach(registry);mishu?.attachIndex(index);mishu?.attachHistoryReader(scope.factory.readHistory?.bind(scope.factory));mishu?.attachMemoryExtractor(scope.factory.extractMemory?.bind(scope.factory));
       mishu?.onWatch(frame=>{if(this.closing)return;for(const socket of this.sockets)if(socket.user===user)socket.send({v:1,type:'mishu_watch',...(frame.type==='panel'?{panel:{counts:frame.panel.counts,items:frame.panel.items.slice(0,50).map(i=>({key:i.key,kind:i.kind,conv:i.conv,text:i.text,link:i.link,priority:i.priority}))}}:{notice:{text:frame.notice.text,link:frame.notice.link,conv:frame.notice.conv,kind:frame.notice.rule}})});});
-      const slot: UserSlot = { user, roster, speech, backupAdministrator:this.options.backup?.administrator??(process.env.PI_COFFEE_BACKUP_ADMIN?.trim() || "!disabled!"),restore:this.options.backup?.restore,schedule:this.options.backup?.schedule,backup:this.options.backup?.coordinator,repository:this.options.backup?.repository,repositoryActivationUnavailable:this.options.backup?.activationUnavailable, mishu, githubAccounts:scope.githubAccounts, index, factory: scope.factory, registry, workspaces:scope.workspaces, runners:scope.runners, sshme:scope.sshme, skills:scope.skills ? new SkillManager(scope.skills,scope.workspaces) : undefined, lifecycleLocks, executorHolds, workspaceReads:new Map(),artifactHolds:new Map(),answerDeliveries, ...(scope.workdir === undefined ? {} : { workdir: scope.workdir }) };
+      const slot: UserSlot = { user, hot, roster, speech, backupAdministrator:this.options.backup?.administrator??(process.env.PI_COFFEE_BACKUP_ADMIN?.trim() || "!disabled!"),restore:this.options.backup?.restore,schedule:this.options.backup?.schedule,backup:this.options.backup?.coordinator,repository:this.options.backup?.repository,repositoryActivationUnavailable:this.options.backup?.activationUnavailable, mishu, githubAccounts:scope.githubAccounts, index, factory: scope.factory, registry, workspaces:scope.workspaces, runners:scope.runners, sshme:scope.sshme, skills:scope.skills ? new SkillManager(scope.skills,scope.workspaces) : undefined, lifecycleLocks, executorHolds, workspaceReads:new Map(),artifactHolds:new Map(),answerDeliveries, ...(scope.workdir === undefined ? {} : { workdir: scope.workdir }) };
       if(scope.workspaces){
         if(sharedPreparation){sharedPreparation.registries.add(registry);sharedPreparation.slots.add(slot);slot.preparation=sharedPreparation.preparation;}
         else{
@@ -2214,6 +2254,7 @@ export class HostServer {
 
   private async finishClose(): Promise<void> {
     this.closing = true;
+    this.hotCache?.close();
     this.drains.close();
     await this.coffee.close();
     this.detachWithdrawal?.();
@@ -2315,6 +2356,27 @@ function secretaryCapabilities(engine:'pi'|'codex') {
     ? {followUp:true,thinking:true,tools:false,stats:true,speed:false,contextPreset:false} : {})};
 }
 
+/** Invalidate all slots sharing this actual workspace as the mutation is
+ * admitted. Artifact-only holds do not replace tasks or their bindings. */
+class PreviewLocks extends Set<string>{
+  constructor(private readonly invalidate:(id:string)=>void){super();}
+  override add(id:string){
+    super.add(id);
+    if(blocksTaskInteraction(this,id))this.invalidate(id);
+    return this;
+  }
+}
+function previewKey(hot:HotPreviewScope,workspaces:Workspaces|undefined,locks:Set<string>,id:string){
+  if(blocksTaskInteraction(locks,id))return;
+  try{return workspaces?.previewKey?.(id,task=>hot.viewKey(task));}
+  catch{return undefined;}
+}
+function sameNativePage(session:HostSession,binding:string|undefined){
+  // Optional binding evidence must not fail the authoritative WS open.
+  try{return Boolean(binding)&&session.displayBinding()===binding;}
+  catch{return false;}
+}
+
 class HostSocket implements SessionSink {
   private readonly socket: WebSocket;
   private readonly slot: Promise<UserSlot>;
@@ -2344,6 +2406,8 @@ class HostSocket implements SessionSink {
   private attachedOwner?:string;
   private recoveryGeneration?:string;
   private index?:ConversationIndex;
+  private hot?:HotPreviewScope;
+  private hotOpened?:{key:string;binding?:string};
   private messageQueue: Promise<void>;
   private urgentControls=0;
   private incomingPrompt?:{id:string;epoch:string;generation:number};
@@ -2382,6 +2446,7 @@ class HostSocket implements SessionSink {
     this.messageQueue = this.slot.then((resolved) => {
       this.user = resolved.user;
       this.registry = resolved.registry;this.index=resolved.index;
+      this.hot=resolved.hot;
       this.factory=resolved.factory;this.mishu=resolved.mishu;this.roster=resolved.roster;
       this.workdir = resolved.workdir;
       this.workspaces = resolved.workspaces;
@@ -2474,6 +2539,9 @@ class HostSocket implements SessionSink {
     let expired=false;
     const current=()=>!this.closed&&this.session===target&&this.bindingEpoch===binding&&this.displayEpoch===epoch;
     const release=this.workspaces?taskRepositoryGate(this.workspaces).enter(id):undefined;
+    const owner=this.hotOpened;
+    const hot=this.hot&&owner&&previewKey(this.hot,this.workspaces,this.lifecycleLocks,id)===owner.key?this.hot:undefined;
+    const read=hot?.begin(id,frame.mode,owner?.key);
     const work=this.syncProtocol===2&&this.index
       ? this.index.page(id,{displayMode:frame.mode}).then(page=>({page,legacy:undefined}))
       : this.registry.open(id,undefined,this.recentHistory?this.displayMode:undefined,undefined,this.historyViewer.signal).then(legacy=>({page:undefined,legacy}));
@@ -2488,12 +2556,20 @@ class HostSocket implements SessionSink {
         const page=result.page;
         if(page.bindingEpoch!==binding)throw new Error('Conversation binding changed; reopen before reading history');
         this.send({v:1,type:'history',sessionId:id,...page,displayRefresh:true,syncProtocol:2,leafId:page.entries.at(-1)?.id??null,truncated:Boolean(page.olderCursor)});
+        if(hot&&read&&page.sourceFreshness==='current'&&page.lastSourceCheckAt){
+          hot.publish(read,previewKey(hot,this.workspaces,this.lifecycleLocks,id),page,'index');
+        }
       }else if(result.legacy){
         const snapshot=result.legacy;
         const entries=frame.mode==='compact'?snapshot.history.entries.map(compactEntry).filter(Boolean):snapshot.history.entries;
-        this.send({...boundedHistoryFrame(id,entries,snapshot.history.leafId),displayRefresh:true,completionId:snapshot.completionId,...(snapshot.recentPage?{recentPage:snapshot.recentPage,truncated:Boolean(snapshot.recentPage.olderCursor)}:{})});
+        const history={...boundedHistoryFrame(id,entries,snapshot.history.leafId),displayRefresh:true,completionId:snapshot.completionId,...(snapshot.recentPage?{recentPage:snapshot.recentPage,truncated:Boolean(snapshot.recentPage.olderCursor)}:{})};
+        this.send(history);
         for(const replay of snapshot.session.filterReplay(snapshot.replay))if(replay.type==='event'&&isTranscriptEvent(replay.event))this.send(replay);
         if(snapshot.resync)this.send({v:1,type:'resync_required',sessionId:id,...snapshot.resync});
+        else if(hot&&read){
+          if(snapshot.recentPage&&!sameNativePage(target,owner?.binding))hot.reject(read);
+          else hot.publish(read,previewKey(hot,this.workspaces,this.lifecycleLocks,id),history,snapshot.recentPage?'recent':'legacy');
+        }
       }
       this.send(target.queueFrame);this.send({v:1,type:'ack',operation:'set_display_mode',...rid(frame)});
     }).catch(error=>{if(!expired&&current())this.send({v:1,type:'error',code:error instanceof HistoryReadBusy?'history_read_busy':'display_unavailable',...historyPressureFields(error),message:'Display history unavailable; native task continues',...rid(frame)});})
@@ -2673,6 +2749,7 @@ class HostSocket implements SessionSink {
         }
         case "set_context":
           if (!this.session || !this.opened) throw new NotOpenError();
+          this.hot?.invalidate(this.session.id,true);
           await this.session.setContextPreset(frame.preset);
           this.send({v:1,type:"ack",operation:"set_context",...rid(frame)});
           this.metadataEpoch++;
@@ -2717,6 +2794,7 @@ class HostSocket implements SessionSink {
         case "compact": {
           if (!this.session || !this.opened) throw new NotOpenError();
           const target=this.session;
+          this.hot?.invalidate(target.id,true);
           // Keep the socket responsive to abort/reconnect while the session owns the operation.
           this.trackOperation(target.compact(frame.mode).then(()=>{
             if(this.session===target)this.send({v:1,type:"ack",operation:"compact",...rid(frame)});
@@ -2781,6 +2859,9 @@ class HostSocket implements SessionSink {
     const role = frame.sessionId ? await this.roster?.role(frame.sessionId) : undefined;
     const engine=role?.engine ?? task?.engine ?? listed?.engine ?? "pi";
     if(role && engine !== 'pi' && frame.nativeProtocol !== 1)throw Error('This Agent requires a native-capable client');
+    const hot=!role&&task&&frame.syncProtocol===2?this.hot:undefined;
+    const openingKey=hot&&task&&previewKey(hot,this.workspaces,this.lifecycleLocks,task.id);
+    const openingBinding=task?.nativeBinding?.id;
     // Resolve asynchronous metadata before taking the history/replay snapshot.
     // Nothing may yield between that snapshot, attaching and sending its replay.
     const sessionId = frame.sessionId ?? randomUUID();
@@ -2788,6 +2869,8 @@ class HostSocket implements SessionSink {
       : await this.factory.capabilities?.(sessionId) ?? capabilitiesFor(engine);
     if (this.closed) return;
     this.displayMode=frame.displayMode??"detailed";this.recentHistory=frame.recentHistory===true;
+    const read=hot&&openingKey&&openingKey===previewKey(hot,this.workspaces,this.lifecycleLocks,sessionId)
+      ?hot.begin(sessionId,this.displayMode,openingKey):undefined;
     let syncPage:any;
     let useSync=!role&&frame.syncProtocol===2&&this.syncV2Enabled&&Boolean(this.index);
     if(useSync){
@@ -2849,7 +2932,8 @@ class HostSocket implements SessionSink {
       ...('resumedAfter' in result && result.resumedAfter!==undefined?{resumedAfter:result.resumedAfter}:{}),
       state,
     });
-    this.send(syncPage?{v:1,type:'history',sessionId:result.session.id,entries:syncPage.entries,leafId:result.history.leafId,truncated:Boolean(syncPage.olderCursor),syncProtocol:2,bindingEpoch:syncPage.bindingEpoch,baseRevision:syncPage.baseRevision,headRevision:syncPage.headRevision,lastSourceCheckAt:syncPage.lastSourceCheckAt,snapshotId:syncPage.snapshotId,olderCursor:syncPage.olderCursor,sourceFreshness:syncPage.sourceFreshness}:{...boundedHistoryFrame(result.session.id, this.displayMode==='compact'?result.history.entries.map(compactEntry).filter(Boolean):result.history.entries, result.history.leafId),completionId:result.completionId,...(result.recentPage?{recentPage:result.recentPage,truncated:Boolean(result.recentPage.olderCursor)}:{})});
+    const history:Extract<ServerFrame,{type:'history'}>=syncPage?{v:1,type:'history',sessionId:result.session.id,entries:syncPage.entries,leafId:result.history.leafId,truncated:Boolean(syncPage.olderCursor),syncProtocol:2,bindingEpoch:syncPage.bindingEpoch,baseRevision:syncPage.baseRevision,headRevision:syncPage.headRevision,lastSourceCheckAt:syncPage.lastSourceCheckAt,snapshotId:syncPage.snapshotId,olderCursor:syncPage.olderCursor,sourceFreshness:syncPage.sourceFreshness}:{...boundedHistoryFrame(result.session.id, this.displayMode==='compact'?result.history.entries.map(compactEntry).filter(Boolean):result.history.entries, result.history.leafId),completionId:result.completionId,...(result.recentPage?{recentPage:result.recentPage,truncated:Boolean(result.recentPage.olderCursor)}:{})};
+    this.send(history);
     if(syncPage)this.index!.scheduleAudit(sessionId,true);
 
     if (result.resync) {
@@ -2871,6 +2955,13 @@ class HostSocket implements SessionSink {
     const replayed = new Set(replay.map((frame) => (frame.type === "event" ? frame.cursor : -1)));
     for (const pending of result.session.pendingUiRequests) {
       if (pending.type === "event" && !replayed.has(pending.cursor)) this.send(pending);
+    }
+    if(hot&&read&&openingKey&&!this.closed&&!result.resync){
+      const key=previewKey(hot,this.workspaces,this.lifecycleLocks,sessionId);
+      if(key===openingKey&&(!result.recentPage||sameNativePage(result.session,openingBinding))){
+        this.hotOpened={key,binding:openingBinding};
+        hot.publish(read,key,history,syncPage?'index':result.recentPage?'recent':'legacy');
+      }else hot.reject(read);
     }
     // Transfer inbox preparation may yield; finish replaying before live events resume.
     if (this.transfer && (!this.workspaces || task)) {

@@ -410,6 +410,19 @@ export class Workspaces {
     }
     const accounts=await this.githubAccounts?.list();return {...state,...(this.publicationError?{metadataPublicationError:this.publicationError}:{}),projects:state.projects.map(p=>({...p,...(accounts&&p.forge==='github'?{githubAccountLogin:accounts.find(a=>a.id===p.githubAccountId)?.login??null}:{})})),vmId:this.ownerId,capabilities:{...(this.preparationProjection?{taskPreparation:true}:{}),chatWorkspaces:true,taskGitHubAccounts:Boolean(this.githubAccounts),forges:{gitea:Boolean(this.forge),github:Boolean(this.githubAccounts||this.github),...(this.githubAccounts?{githubAccounts:true}:{})}}}; }
   async lookup(id:string) { await this.load();return this.state.conversations.find(c=>c.id===id); }
+  /** Cache-only reads must not call load(), run reconciliation or publish
+   * recovered data. Both the durable and live registry must authorize the
+   * same identity, even while an asynchronous mutation is being saved. */
+  previewKey(id:string,identity:(task:Conversation)=>string|undefined){
+    const state=this.committedState;
+    if(!state||this.startupReconciliationPending||this.publicationError||this.repositoryConflicts.has(id)||
+        this.repositoryPublication||state.legacyArchived?.includes(id)||this.state.legacyArchived?.includes(id))return;
+    const saved=state.conversations.find(task=>task.id===id);
+    const live=this.state.conversations.find(task=>task.id===id);
+    if(!saved||!live)return;
+    const key=identity(this.preparationProjection?.(saved)??saved);
+    if(key&&key===identity(this.preparationProjection?.(live)??live))return key;
+  }
   /** The capacity reader must never initialize, reconcile or export a task.
    * Use the last committed registry, including parked repository slots. */
   storageInventory() {

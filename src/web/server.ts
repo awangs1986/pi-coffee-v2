@@ -1,5 +1,6 @@
 import {publicHostHealth,publicHistoryPressure} from '../shared/service-health.js';
 import {publicPluginInventory} from '../shared/plugin-inventory.js';
+import {hotPreviewResponse,previewRequest} from './hot-preview.js';
 import {PluginPolicy,policyState} from '../shared/plugin-policy.js';
 import {maintenanceStatus} from './maintenance-status.js';
 import {rollbackId,rollbackRequest} from '../shared/release-rollback.js';
@@ -695,18 +696,29 @@ export class WebServer {
         json(response,result.status,{...await result.json(),oauthConfigured:Boolean(this.githubOAuth)});
       }catch(error){if(error instanceof IdentityUnavailableError)throw error;json(response,502,{error:'GitHub account management unavailable'});}return;
     }
-    if(/^\/api\/conversations\/[^/]+\/(meta|page|changes|content|commands|recent-page|recent-content|native-export|deliveries|desktop-receipt|control-receipt|upload-receipt)$/.test(path)) {
+    if(/^\/api\/conversations\/[^/]+\/(meta|page|changes|content|commands|recent-page|recent-content|hot-preview|native-export|deliveries|desktop-receipt|control-receipt|upload-receipt)$/.test(path)) {
       response.setHeader('cache-control','no-store');
       if(request.method!=='GET'){json(response,405,{error:'Use GET'});return;}
       const session=await this.identity?.authorize(request);
       if(this.identity&&!session){json(response,401,{error:'Login required'});return;}
       try {
-        const route=session?.route??{hostUrl:this.hostUrl,hostToken:this.hostToken??'',user:this.auth?.principalOf(request)?.user??this.defaultUser};
+        const principal=this.auth?.principalOf(request);
+        const route=session?.route??{hostUrl:this.hostUrl,hostToken:this.hostToken??'',user:principal?.user??this.defaultUser};
+        const previewScope=session?'gitea-'+session.id:principal?.user??this.defaultUser??null;
+        const preview=path.endsWith('/hot-preview')?previewRequest(target):undefined;
+        if(path.endsWith('/hot-preview')){
+          if(this.auth&&!principal){json(response,401,{error:'Login required'});return;}
+          if(!preview){json(response,400,{error:'invalid_preview'});return;}
+          const expected=request.headers['x-coffee-expected-scope'];
+          if(expected!==undefined&&expected!==encodeURIComponent(previewScope??'')){
+            json(response,409,{error:'account_changed'});return;
+          }
+        }
         const upstreamUrl=new URL(route.hostUrl);upstreamUrl.protocol=upstreamUrl.protocol==='wss:'?'https:':'http:';upstreamUrl.pathname=path;upstreamUrl.search=new URL(request.url??'/', 'http://web').search;
-        let signal=this.drain.signal(path.endsWith('/native-export')?120000:path.endsWith('/meta')?3000:10000);
+        let signal=this.drain.signal(preview?1500:path.endsWith('/native-export')?120000:path.endsWith('/meta')?3000:10000);
         // A departed reader no longer needs its place in the Host's history queue.
         // This cancellation is deliberately not attached to workspace mutations.
-        if(path.endsWith('/recent-page')){
+        if(preview||path.endsWith('/recent-page')){
           if(response.destroyed)return;
           const viewer=new AbortController();
           response.once('close',()=>{if(!response.writableFinished)viewer.abort();});
@@ -718,13 +730,29 @@ export class WebServer {
         // Receipt GETs already have one bounded retry at the browser boundary.
         const upstream=await fetch(upstreamUrl,init).catch(error=>{
           const cause=error?.cause?.code;
-          if(!['ECONNRESET','EPIPE','UND_ERR_SOCKET'].includes(cause)
+          if(preview||!['ECONNRESET','EPIPE','UND_ERR_SOCKET'].includes(cause)
             || path.endsWith('/commands') || path.endsWith('/native-export')
             || init.signal?.aborted || response.destroyed || this.drain.stopping)throw error;
           return fetch(upstreamUrl,init);
         });
         if(path.endsWith('/native-export')&&upstream.ok){const body=Buffer.from(await upstream.arrayBuffer());response.writeHead(200,{'content-type':'text/markdown; charset=utf-8','content-disposition':upstream.headers.get('content-disposition')??'attachment; filename=conversation.md'});response.end(body);return;}
         if(upstream.status===401){await upstream.body?.cancel();json(response,502,{error:'Host route authorization unavailable'});return;}
+        if(preview){
+          if(upstream.status!==200){
+            await upstream.body?.cancel();
+            json(response,upstream.status===404?404:502,{error:'preview_unavailable'});return;
+          }
+          const body=await hotPreviewResponse(upstream,preview,previewScope);
+          const current=session?await this.identity!.authorize(request):undefined;
+          const live=principal?this.auth!.principalOf(request):undefined;
+          if(session&&(!current||current.id!==session.id||current.login!==session.login||
+             current.route.hostUrl!==route.hostUrl||current.route.hostToken!==route.hostToken||current.route.user!==route.user)||
+             principal&&(!live||live.user!==principal.user||live.session!==principal.session)){
+            json(response,401,{error:'Login required'});return;
+          }
+          if(!response.destroyed)json(response,200,signal.aborted?{hit:false,userScope:previewScope}:body);
+          return;
+        }
         const userScope=session?`gitea-${session.id}`:this.auth?.principalOf(request)?.user??this.defaultUser??null;
         json(response,upstream.status,{...await upstream.json(),userScope});
       }catch{if(!response.destroyed)json(response,502,{error:'sync_unavailable'});}

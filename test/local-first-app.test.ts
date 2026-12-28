@@ -2035,3 +2035,130 @@ it.each([true,false])('uses actual Host turn activity, not the busy error, when 
  expect(next.mode).toBe(runActive?'follow_up':undefined);
  expect(allFrames.filter(f=>f.type==='prompt')).toHaveLength(2);
 });
+
+describe('server hot preview in the actual conversation controller',()=>{
+  const key='a'.repeat(64);
+  const preview=(id:string,changes:Record<string,unknown>={})=>Response.json({
+    hit:true, userScope:'synthetic-local-first-user', conversationId:id, displayMode:'compact',
+    source:'recent', projection:1, coverage:'preview', viewKey:key, truncated:true,
+    entries:[{kind:'assistant',text:'HOST-'+id+' <img src=x onerror=alert(1)>'}], ...changes,
+  });
+  async function start(read:(id:string)=>Promise<Response>|Response){
+    const app=await setup('codex',2);
+    app.network.hang=true;
+    const requests:{id:string,signal?:AbortSignal|null}[]=[];
+    const fallback=vi.mocked(fetch).getMockImplementation()!;
+    let viewKey=key;
+    vi.mocked(fetch).mockImplementation(async(url,options)=>{
+      const path=String(url);
+      if(path==='/api/workspace'&&!options?.method){
+        const data=await (await fallback(url,options)).json();
+        return Response.json({...data,capabilities:{...data.capabilities,hotPreview:1},
+          conversations:data.conversations.map((task:any)=>({...task,viewKey}))});
+      }
+      const match=path.match(/^\/api\/conversations\/([^/]+)\/hot-preview\?/);
+      if(!match)return fallback(url,options);
+      requests.push({id:match[1],signal:options?.signal});
+      return read(match[1]);
+    });
+    const refresh=async(next=key)=>{
+      viewKey=next;app.sockets.at(-1)!.receive({type:'sessions',sessions:app.conversations});await tick();
+    };
+    await refresh();
+    return {...app,refresh,requests};
+  }
+  it('renders only a plain-text preview while formal history and the CLI are blocked, then replaces it once',async()=>{
+    const app=await start(id=>preview(id));
+    choose('a');await tick(100);
+    expect(thread().textContent).toContain('HOST-a');
+    expect(thread().textContent).toContain('最近消息');
+    expect(thread().querySelector('img')).toBeNull();
+    expect(app.requests.map(r=>r.id)).toEqual(['a']);
+    draft('unsent');
+    expect(document.querySelector<HTMLButtonElement>('#send')!.disabled).toBe(true);
+    expect(allFrames.some(f=>['prompt','stop','abort','follow_up'].includes(f.type))).toBe(false);
+    const socket=app.sockets.at(-1)!;
+    socket.receive({type:'opened',sessionId:'a',engine:'codex',capabilities,state:{}});
+    expect(thread().textContent).toContain('HOST-a');
+    socket.receive({type:'history',sessionId:'a',entries:[{kind:'assistant',id:'m1',text:'FORMAL'}]});
+    await tick(100);
+    expect(thread().textContent).not.toContain('HOST-a');
+    expect(thread().textContent?.match(/FORMAL/g)).toHaveLength(1);
+    expect(prompt().value).toBe('unsent');
+    expect(allFrames.filter(f=>f.type==='prompt')).toEqual([]);
+    choose('b');await tick();choose('a');await tick();
+    expect(app.requests.map(r=>r.id)).toEqual(['a','b']);
+    expect(thread().textContent).toContain('FORMAL');
+  });
+  it('fences ABA and account or binding loss, and never retries a cancelled preview',async()=>{
+    const late = Promise.withResolvers<Response>();
+    let visits=0;
+    const app=await start(id=>id==='a'&&++visits===1?late.promise:preview(id));
+    choose('a');await tick();choose('b');await tick();choose('a');await tick();
+    expect(app.requests[0].signal?.aborted).toBe(true);
+    late.resolve(preview('a',{entries:[{kind:'assistant',text:'STALE'}]}));await tick();
+    expect(thread().textContent).toContain('HOST-a');
+    expect(thread().textContent).not.toContain('STALE');
+    await app.refresh('b'.repeat(64));
+    expect(thread().textContent).not.toContain('HOST-a');
+    expect(app.requests.map(r=>r.id)).toEqual(['a','b','a']);
+  });
+  it('cannot paint an older response on top of authoritative output',async()=>{
+    const read=Promise.withResolvers<Response>();
+    const app=await start(()=>read.promise);
+    await app.select('a');
+    read.resolve(preview('a'));await tick();
+    expect(thread().textContent).toContain('SYNC-a');
+    expect(thread().textContent).not.toContain('HOST-a');
+  });
+  it('keeps a verified task preview through busy and unknown empty history, without making it usable for sending',async()=>{
+    const app=await start(id=>preview(id));
+    choose('a');await tick();
+    const socket=app.sockets.at(-1)!;
+    socket.receive({type:'error',code:'history_read_busy',message:'history_read_busy'});
+    socket.receive({type:'opened',engine:'codex',sessionId:'a',syncProtocol:2,bindingEpoch:'epoch-a',state:{},capabilities});
+    socket.receive({type:'history',...app.snapshot('a'),entries:[],sourceFreshness:'unknown'});
+    draft('still a draft');await tick();
+    expect(thread().textContent).toContain('HOST-a');
+    expect(document.querySelector<HTMLButtonElement>('#send')!.disabled).toBe(true);
+    expect(allFrames.filter(f=>f.type==='prompt')).toEqual([]);
+    socket.receive({type:'history',...app.snapshot('a')});await tick(150);
+    expect(thread().textContent).toContain('SYNC-a');
+    expect(thread().textContent).not.toContain('HOST-a');
+    expect(prompt().value).toBe('still a draft');
+  });
+  it('does not request or store host previews when a legacy workspace has no capability',async()=>{
+    const app=await setup('codex',2);
+    await app.select('a');await app.select('b');await app.select('a');
+    expect(app.syncReads.filter(url=>url.includes('/hot-preview'))).toEqual([]);
+  });
+  it('can still read the selected preview if the formal open fails first',async()=>{
+    const read=Promise.withResolvers<Response>();
+    const app=await start(()=>read.promise);
+    choose('a');await tick();
+    app.sockets.at(-1)!.receive({type:'error',code:'operation_failed',message:'Synthetic offline Agent'});
+    read.resolve(preview('a'));await tick();
+    expect(thread().textContent).toContain('HOST-a');
+    expect(thread().textContent).toContain('Synthetic offline Agent');
+    draft('draft');
+    expect(document.querySelector<HTMLButtonElement>('#send')!.disabled).toBe(true);
+    expect(allFrames.some(frame=>frame.type==='prompt')).toBe(false);
+  });
+  it.each([{userScope:'other'}, {viewKey:'bad'}, {displayMode:'detailed'}, {projection:9}, {coverage:'current'},
+           {entries:[{kind:'tool',text:'HOST-a'}]}, {conversationId:'b'}])('drops a mismatched response %o',async wrong=>{
+    await start(id=>preview(id,wrong));
+    choose('a');await tick();
+    expect(thread().textContent).not.toContain('HOST-a');
+    expect(allFrames.some(f=>f.type==='open'&&f.sessionId==='a')).toBe(true);
+  });
+  it('clears the authenticated view on a current 401 without treating unsupported routes as logout',async()=>{
+    const app=await start(id=>id==='a'?preview(id):new Response(null,{status:id==='b'?404:401}));
+    choose('b');await tick();
+    expect(location.pathname).toBe('/conversations/b');
+    choose('a');await tick();expect(thread().textContent).toContain('HOST-a');
+    choose('c');await tick();
+    expect(thread().textContent).not.toContain('HOST-a');
+    expect(app.sockets.at(-1)?.readyState).toBe(3);
+    expect(document.querySelector('[data-session-id="a"]')).toBeNull();
+  });
+});

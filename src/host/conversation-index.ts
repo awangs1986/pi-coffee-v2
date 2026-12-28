@@ -4,6 +4,9 @@ import { join } from 'node:path';
 import type { WriterAdmissionFence } from './backup.js';
 import type { AgentSessionFactory } from './agent-adapter.js';
 import type { JsonValue, ServerFrame } from '../shared/protocol.js';
+import {candidateProof, latestMode, restoreIndexPage, serializeIndexPage, type HotIndexCache} from './conversation-index-hot.js';
+import {safeHotText} from './hot-preview-projection.js';
+export type {HotIndexCache} from './conversation-index-hot.js';
 
 export interface ConversationMeta {
   syncProtocol: 2; conversationId: string; bindingEpoch: string; headRevision: string;
@@ -45,8 +48,8 @@ function boundedWeight(value:unknown):number {
   while(pending.length&&bytes<=256*1024){const item=pending.pop();if(++visited>2048)return 256*1024+1;if(typeof item==='string')bytes+=item.length*3+16;else if(item&&typeof item==='object'){const keys=Object.keys(item);if(keys.length>2048)return 256*1024+1;bytes+=keys.length*16;for(const key of keys)pending.push((item as any)[key]);}else bytes+=16;}
   return bytes;
 }
-interface Actor {tail:Promise<any>;commandRevision?:number;bytes:number;audit?:Promise<void>;lastAccess:number;lastAudit:number;deleted:boolean;auditsSuspended?:boolean;}
-export interface ConversationIndexOptions { root:string; commandRoot?:string; commandFence?:WriterAdmissionFence; factory:AgentSessionFactory; userScope:string; onChange?:(meta:ConversationMeta)=>void; auditIntervalMs?:number; retainBytes?:number; }
+interface Actor {tail:Promise<any>;commandRevision?:number;bytes:number;audit?:Promise<void>;lastAccess:number;lastAudit:number;deleted:boolean;auditsSuspended?:boolean;hotEpoch?:symbol;hotPending?:number;}
+export interface ConversationIndexOptions { root:string; commandRoot?:string; commandFence?:WriterAdmissionFence; factory:AgentSessionFactory; userScope:string; onChange?:(meta:ConversationMeta)=>void; auditIntervalMs?:number; retainBytes?:number; hot?:HotIndexCache; }
 /** Per-conversation single writer; no native Session ownership and no prompt delivery. */
 export class ConversationIndex {
   private actors=new Map<string,Actor>();
@@ -77,20 +80,76 @@ export class ConversationIndex {
     void work.then(()=>this.pending.delete(work),()=>this.pending.delete(work));
     return work;
   }
-  private request(id:string,action:string,args:any={}) {if(this.closed)return Promise.reject(new ConversationIndexError('index_closed'));return this.track(pool.request(this.path(id),action,{...args,id,commandPath:this.options.commandRoot ? this.path(id,this.options.commandRoot) : undefined,ownerGeneration:this.ownerGeneration,retainBytes:this.options.retainBytes??4*1024*1024}));}
+  private optional<T>(fn:(cache:HotIndexCache)=>T):T|undefined {
+    // Cache failure cannot fail a committed command or a regular history read.
+    try {if(this.options.hot)return fn(this.options.hot);} catch {return undefined;}
+  }
+  private fenceHot(id:string,actor:Actor|undefined,hard:boolean,preserveBody=false) {
+    if (!this.options.hot) return;
+    if (actor) actor.hotEpoch=Symbol();
+    if (!preserveBody) this.optional(hot=>hot.invalidate(id,hard));
+  }
+  private request(id:string,action:string,args:any={},trackHot=false) {
+    if(this.closed)return Promise.reject(new ConversationIndexError('index_closed'));
+    // These writes bypass actor.tail. They enter the same worker queue before
+    // subsequent reads, so revoking issued permits here is sufficient.
+    if(this.options.hot){
+      if(action==='freshness')this.fenceHot(id,this.actors.get(id),false,args.freshness==='reconciling');
+      if(action==='ingest_loss'||action==='recover'||action==='delete')this.fenceHot(id,this.actors.get(id),true);
+    }
+    return this.track(pool.request(this.path(id),action,{...args,id,trackHot,commandPath:this.options.commandRoot ? this.path(id,this.options.commandRoot) : undefined,ownerGeneration:this.ownerGeneration,retainBytes:this.options.retainBytes??4*1024*1024}));
+  }
+  private committed(id:string,generation:symbol,frame:any) {
+    const {meta,operations}=frame;
+    const hot=this.options.hot!;
+    if(this.closing || this.optional(cache=>cache.generation(id))!==generation)return;
+    if (!operations || operations.some((op:any)=>op.type==='replaceText' &&
+        ['id','text','at','sourceMessageKey'].some(k=>k in op.payload.entry && !safeHotText(op.payload.entry[k])))) {
+      this.fenceHot(id,this.actors.get(id),true);
+      return;
+    }
+    if (!operations.length) return;
+    // Command information stays in its existing channel only.
+    const {command,...identity}=meta;
+    try {
+      hot.invalidate(id,false);
+      hot.commit(id,identity,operations);
+    } catch {this.fenceHot(id,this.actors.get(id),true);}
+  }
   private async write(id:string,action:string,args:any,weight=0,touch=true):Promise<ConversationMeta> {
-    const actor=this.actor(id,touch);if(actor.bytes+weight>256*1024)return Promise.reject(new ConversationIndexError('index_overloaded'));
+    const actor=this.actor(id,touch);
+    if(actor.bytes+weight>256*1024){
+      this.fenceHot(id,actor,true);
+      throw new ConversationIndexError('index_overloaded');
+    }
+    const hot=this.options.hot;
+    let generation:symbol|undefined;
+    if(hot){
+      actor.hotPending=(actor.hotPending??0)+1;
+      // An unchanged audit can keep the bytes. Its old permission is revoked
+      // now and the worker must independently verify the new source stamp.
+      this.fenceHot(id,actor,args.event?.type==='compaction_end',action==='reconcile');
+      generation=this.optional(cache=>cache.generation(id));
+    }
     actor.bytes+=weight;
     if(action==='command'||action==='recover')actor.commandRevision=(actor.commandRevision??0)+1;
     const work = actor.tail.then(() => {
       if (actor.deleted) throw new ConversationIndexError('conversation_deleted');
       if (action === 'reconcile' && actor.auditsSuspended) throw new ConversationIndexError('audit_suspended');
-      const write = () => this.request(id, action, args);
+      const write = () => this.request(id, action, args, generation!==undefined);
       return action === 'command' && this.options.commandFence
         ? this.options.commandFence.runWriter('platform', write) : write();
     });
-    actor.tail=work.catch(()=>undefined).finally(()=>{actor.bytes-=weight;});
-    return this.track(work.then(meta=>{this.options.onChange?.(meta);return meta;}));
+    const result=hot ? work.then(frame=>{
+      if(generation===undefined)return frame;
+      this.committed(id,generation,frame);
+      return frame.meta;
+    },error=>{
+      this.fenceHot(id,actor,action==='event');
+      throw error;
+    }).finally(()=>{actor.hotPending=(actor.hotPending??1)-1;}) : work;
+    actor.tail=result.catch(()=>undefined).finally(()=>{actor.bytes-=weight;});
+    return this.track(result.then(meta=>{this.options.onChange?.(meta);return meta;}));
   }
   async recentDisplay(id:string,enabled:boolean):Promise<void>{
     const existing=this.actors.get(id);if(!enabled&&!existing?.auditsSuspended)return;
@@ -99,7 +158,48 @@ export class ConversationIndex {
     else this.scheduleAudit(id,true);
   }
   async meta(id:string):Promise<ConversationMeta> {this.actor(id);const value=await this.request(id,'meta');this.scheduleAudit(id);return value;}
-  async page(id:string,args:any={}) {this.actor(id);const value=await this.request(id,'page',args);this.scheduleAudit(id);return value;}
+  async page(id:string,args:any={}) {
+    const actor=this.actor(id);
+    const mode=this.options.hot && latestMode(args);
+    const value=await (mode ? this.track(this.latest(id,actor,mode)) : this.request(id,'page',args));
+    this.scheduleAudit(id);
+    return value;
+  }
+  private async latest(id:string,actor:Actor,mode:'compact'|'detailed') {
+    const build=async()=>{
+      const page=await this.request(id,'page',{displayMode:mode});
+      this.optional(cache=>cache.built());
+      return page;
+    };
+    const epoch=actor.hotEpoch;
+    const slot=this.optional(cache=>cache.enabled && !actor.hotPending && !actor.auditsSuspended
+      ? cache.generation(id) : undefined);
+    if(slot===undefined)return build();
+    const hotProof=this.optional(cache=>candidateProof(cache.get(id,mode)));
+    // The internal action is never selected by HTTP query parameters.
+    const {page,proof,reused}=await this.request(id,'hotPage',{displayMode:mode,hotProof});
+    const valid=!this.closing && !actor.deleted && actor===this.actors.get(id) &&
+      actor.hotEpoch===epoch && !actor.hotPending && !actor.auditsSuspended &&
+      this.optional(cache=>cache.enabled && cache.generation(id)===slot);
+    if(!reused){
+      this.optional(cache=>cache.built());
+      if(valid && proof)this.optional(cache=>{
+        const record=serializeIndexPage(proof,page,safeHotText);
+        if(record)cache.set(id,mode,record);
+      });
+      return page;
+    }
+    if(valid && proof===hotProof){
+      const restored=this.optional(cache=>restoreIndexPage(proof,cache.get(id,mode),mode,page,safeHotText));
+      if(restored){this.optional(cache=>cache.reused());return restored;}
+      this.optional(cache=>cache.invalidate(id,false));
+    }
+    // A writer, retirement, or eviction won the race. Do one ordinary read,
+    // with no speculative publication or recursive retry.
+    await actor.tail;
+    if(actor.deleted || actor!==this.actors.get(id))throw new ConversationIndexError('conversation_deleted');
+    return build();
+  }
   async peerPage(id:string,cursor?:string) {
     const actor = this.actor(id);
     const args = {displayMode:'compact',cursor,limitBytes:32000};
@@ -158,13 +258,13 @@ export class ConversationIndex {
     if(this.recoveryOperations.get(id)===operationId)return;
     const pending=this.recoveryJobs.get(id);if(pending){await pending;return this.recover(id,operationId);}
     const work=(async()=>{
-      const previous=this.actors.get(id);if(previous){previous.deleted=true;await previous.audit?.catch(()=>undefined);await previous.tail.catch(()=>undefined);this.actors.delete(id);}
+      const previous=this.actors.get(id);if(previous){previous.deleted=true;this.fenceHot(id,previous,true);await previous.audit?.catch(()=>undefined);await previous.tail.catch(()=>undefined);this.actors.delete(id);}
       const actor=this.actor(id);actor.auditsSuspended=true;
       const update=this.request(id,'recover',{operationId});actor.tail=update.catch(()=>undefined);try{const meta=await update;this.recoveryOperations.set(id,operationId);this.options.onChange?.(meta);}finally{actor.auditsSuspended=false;}
     })();this.recoveryJobs.set(id,work);try{await work;}finally{if(this.recoveryJobs.get(id)===work)this.recoveryJobs.delete(id);}
   }
   async reconcile(id:string,entries:any[],options:any={}) {return this.write(id,'reconcile',{entries,...options});}
-  async remove(id:string) {const actor=this.actor(id);actor.deleted=true;return this.track(actor.tail.then(()=>this.request(id,'delete')));}
+  async remove(id:string) {const actor=this.actor(id);actor.deleted=true;this.fenceHot(id,actor,true);return this.track(actor.tail.then(()=>this.request(id,'delete')));}
   async flush(id?:string) {await Promise.all([...this.actors].filter(([key])=>!id||id===key).map(([,actor])=>actor.tail));}
   close():Promise<void> {
     if(this.closePromise)return this.closePromise;
@@ -172,6 +272,7 @@ export class ConversationIndex {
     // Audits own source reads as well as SQLite requests: returning before either
     // finishes lets a late lookup/worker recreate files during caller cleanup.
     this.closing=true;if(this.timer)clearInterval(this.timer);
+    if(this.options.hot)for(const [id,actor] of this.actors)this.fenceHot(id,actor,true);
     return this.closePromise=(async()=>{
       await Promise.allSettled([...this.actors.values()].map(actor=>actor.audit));
       await this.flush();

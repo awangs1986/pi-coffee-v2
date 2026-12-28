@@ -34,6 +34,7 @@ import {initMishuRoster, mishuSecretaryIcon, mishuEyeIcon} from './mishu-roster.
 import {randomId} from './ids.js';
 import {createConversationNavigation,conversationHref} from './conversation-navigation.js';
 import {ConversationDisplay} from './conversation-display.js';
+import {HotPreviewReader} from './hot-preview.js';
 import {ConversationModels} from './conversation-models.js';
 import {splitUploadedFilesText as parseUploadedFiles,uploadManifest} from './uploaded-files.js';
 const splitUploadedFilesText = text => parseUploadedFiles(text, downloadUrl);
@@ -165,7 +166,10 @@ function requestConversationSync(){
   const id=activeId,user=currentUser;
   syncHintTimer=setTimeout(()=>{syncHintTimer=null;if(user===currentUser)void conversationRepository.sync(id,{priority:0}).catch(()=>{});},75);
 }
-const conversationDisplay=new ConversationDisplay({onState:state=>{completionIndexState=state;maybeReadCompletion();},repository:conversationRepository,view:syncedView,status:syncStatus,renderNative:frame=>{
+const conversationDisplay=new ConversationDisplay({
+  onIndex:()=>{hotPreview.cancel();previewVisible=false;visiblePreviewFingerprint=undefined;visiblePreviewKey=undefined;},
+  onUnavailable:()=>{hotPreview.cancel();dropHotPreview();},
+  onState:state=>{completionIndexState=state;maybeReadCompletion();},repository:conversationRepository,view:syncedView,status:syncStatus,renderNative:frame=>{
   // Only a reader who scrolled up in this preview should keep a pixel offset.
   const readingPreview = previewVisible && syncedView.anchor.followTail === false;
   const top = ui.scroller.scrollTop;
@@ -175,6 +179,7 @@ const conversationDisplay=new ConversationDisplay({onState:state=>{completionInd
   if (!readingPreview && nearBottom()) syncedView.anchor.observe({followTail:true});
 }});
 function selectConversationView(id){
+  hotPreview.reset();
   subagentBar.reset();
   goalControls.reset();
   clearTimeout(displayTimer);displayRequest=null;displayAnchor=null;
@@ -275,7 +280,7 @@ const thinkingLabel=level=>level==='medium'?'med':level;
 let entries = [], historyBatch=null;
 const recentConversations=new RecentConversations();
 const previewStore=new ConversationPreviewStore();
-let previewVisible=false, visiblePreviewFingerprint, historyPrefix=[], historyTruncated=false, previewTimer=null;
+let previewVisible=false, visiblePreviewFingerprint, visiblePreviewKey, historyPrefix=[], historyTruncated=false, previewTimer=null;
 const CACHE_CLEAR_KEY='pi-coffee.preview-clear.v1';
 function announceCacheClear(kind='identity'){try{localStorage.setItem(CACHE_CLEAR_KEY,`${kind}:${Date.now()}:${Math.random()}`);}catch{}}
 const previewKey=id=>JSON.stringify([currentUser,id]);
@@ -287,7 +292,35 @@ function previewAllowed(id){
   const task=workspaceState?.conversations.find(c=>c.id===id);
   return !task?.archived&&!task?.workspaceRemoved&&!task?.cleanupStarted&&!workspaceState?.legacyArchived?.includes(id);
 }
+function hotViewKey() {
+  if(!preferDurableSync || !activeId || !currentUser || workspaceState?.capabilities?.hotPreview!==1 ||
+     !previewAllowed(activeId))return;
+  const task=currentTask();
+  if(!task || (task.creationState && task.creationState!=='ready') || task.takeover?.status==='preparing' ||
+     task.forking?.status==='preparing'||task.fork?.status==='preparing')return;
+  return task.viewKey;
+}
+function dropHotPreview(){
+  if(!visiblePreviewKey)return;
+  conversationDisplay.discardHot();
+  ui.thread.querySelector('[data-hot-preview]')?.remove();
+  previewVisible=false;visiblePreviewFingerprint=undefined;visiblePreviewKey=undefined;
+}
+const hotPreview=new HotPreviewReader({
+  target:()=>{
+    if(historyReady||previewVisible||conversationDisplay.hasIndex||conversationDisplay.mode!=='preview'||
+       conversationDisplay.id!==activeId||conversationRepository.scope!==currentUser||
+       entries.some(entry=>entry.k!=='note'))return;
+    const viewKey=hotViewKey();
+    if(viewKey)return {viewKey,scope:currentUser,id:activeId,mode:displayMode,epoch:taskSelectionEpoch,fingerprint:previewFingerprint(activeId)};
+  },
+  show:(target,snapshot)=>displayPreview(target.id,{...snapshot,displayMode:target.mode,
+    displayProjection:2,fingerprint:target.fingerprint},target.viewKey),
+  unauthorized:()=>{revokeCachedIdentity();void clearPreviews();scheduleReconnect();},
+});
+window.addEventListener('pagehide',()=>hotPreview.cancel());
 function invalidatePreview(id){
+  if(id===activeId)hotPreview.cancel();
   if(id===activeId && workspaceDetailOpen)closeWorkspaceDetail();
   conversationModels.delete(id);
   if(id===activeId){models=null;modelPreview=null;renderAgentSettings();}
@@ -298,6 +331,7 @@ function invalidatePreview(id){
   if(id===activeId && previewVisible)resetThread();
 }
 function clearPreviews(){
+  hotPreview.cancel();dropHotPreview();
   conversationModels.clear();modelPreview=null;models=null;renderAgentSettings();
   clearTimeout(previewTimer);previewTimer=null;recentConversations.clear();return Promise.all([previewStore.clear(),conversationRepository.clear()]);
 }
@@ -319,30 +353,45 @@ function scheduleRecentThread(){
   if(previewTimer!==null)return;
   previewTimer=setTimeout(()=>{previewTimer=null;rememberRecentThread();},250);
 }
-function displayPreview(id,snapshot){
+function displayPreview(id,snapshot,hotKey){
   if(snapshot.displayMode!==displayMode||snapshot.displayProjection!==2)return false;
   const fingerprint=previewFingerprint(id);
   // Once metadata arrives, reject either a missing saved binding or a saved
   // binding whose task is now absent. Wait for authoritative history instead.
   if(!previewAllowed(id) || (workspaceState&&(snapshot.fingerprint||fingerprint)&&fingerprint!==snapshot.fingerprint)){invalidatePreview(id);return false;}
-  if(!conversationDisplay.preview(()=>{renderConversationPreview(ui.thread,snapshot);return true;}))return false;
-  previewVisible=true;visiblePreviewFingerprint=snapshot.fingerprint;
+  if(!conversationDisplay.preview(()=>{
+    if(hotKey){
+      const host=document.createElement('div');
+      host.className='synced-transcript';host.dataset.hotPreview=snapshot.source;
+      renderConversationPreview(host,snapshot,{hot:true});
+      // A launch error may have arrived before this independent read.
+      // Keep that notice and its retry state visible below the preview.
+      if(entries.length)ui.thread.prepend(host);else ui.thread.replaceChildren(host);
+    }else renderConversationPreview(ui.thread,snapshot);
+    return true;
+  },hotKey?snapshot:undefined))return false;
+  if(!hotKey)hotPreview.cancel();
+  previewVisible=true;visiblePreviewFingerprint=snapshot.fingerprint;visiblePreviewKey=hotKey;
+  if(hotKey && ['idle','syncing','synced'].includes(syncStatus.state)){
+    syncStatus.update({conversationId:id,state:'syncing',message:'最近消息，正在同步…'});
+  }
   scrollToEnd();
   ui.thread.removeAttribute('inert');
   return true;
 }
 function showRecentThread(id){
-  if(!id || !previewAllowed(id)||conversationDisplay.hasIndex)return;
+  if(!id || !previewAllowed(id)||conversationDisplay.hasIndex||previewVisible)return;
   const cached=recentConversations.get(previewKey(id));
-  if(cached){displayPreview(id,cached);return;}
+  if(cached&&displayPreview(id,cached))return;
   // Identity must have been verified by /auth/me before reading disk on page startup.
   if(!currentUser)return;
-  const user=currentUser,selection=taskSelectionEpoch;
+  const user=currentUser,selection=taskSelectionEpoch,generation=conversationDisplay.generation;
   void previewStore.get(user,id).then(snapshot=>{
-    if(!snapshot||user!==currentUser||selection!==taskSelectionEpoch||id!==activeId||historyReady||conversationDisplay.hasIndex||previewVisible)return;
+    if(!snapshot||generation!==conversationDisplay.generation||user!==currentUser||selection!==taskSelectionEpoch||id!==activeId||historyReady||conversationDisplay.hasIndex||previewVisible)return;
     recentConversations.put(previewKey(id),snapshot,snapshot.entries.reduce((n,e)=>n+e.text.length*2+128,256));
     displayPreview(id,snapshot);
   });
+  void hotPreview.request();
 }
 
 const nativeItems=new Map();let nativeCursor=0;let pendingDelivery=null;let pendingPromptRequestId=null;let admittedPrompt=null;let mishuChangingId=null;let mishuControls=null;let mishuCommands=null;let mishuMemory=null;let mishuEvidence=null;let mishuUsage=null;let mishuCollaboration=null;
@@ -1070,6 +1119,7 @@ function requestDisplaySync(){
 function applyDisplayMode(mode) {
   if(mode===displayMode)return;
   displayAnchor=activeId?{id:activeId,anchor:syncedView.capture()}:null;
+  hotPreview.reset();dropHotPreview();
   displayMode=mode;renderDesktopReceipt();clearTimeout(previewTimer);previewTimer=null;recentConversations.clear();
   conversationRepository.setDisplayMode(mode);syncedView.clear();
   if(activeId){conversationDisplay.select(activeId);requestDisplaySync();}
@@ -1229,7 +1279,7 @@ function resetThread({preserveQueue=false}={}) {
   lastUserText='';
   viewScheduler.setView(currentRenderView());
   pendingAssistantRenders.clear();pendingToolFills.clear();
-  previewVisible=false;visiblePreviewFingerprint=undefined;historyPrefix=[];historyTruncated=false;
+  previewVisible=false;visiblePreviewFingerprint=undefined;visiblePreviewKey=undefined;historyPrefix=[];historyTruncated=false;
   if(!preserveQueue)queueControls.reset();
   ui.thread.innerHTML = '';
   nativeItems.clear();nativeCursor=0;
@@ -2235,6 +2285,7 @@ async function whoAmI(epoch, signal, live=false) {
   }
 }
 function revokeCachedIdentity({discardDrafts=false}={}){
+  hotPreview.cancel();
   clearTimeout(maintenanceTimer);clearTimeout(openHistoryTimer);pendingHistoryRead=null;maintenanceError=null;maintenanceProgress.clear();clearRecovery();detachedAnswers.clear();
   repositoryControls?.resetOwner();repositoryChangingId=null;
   subagentBar.reset();workbench.reset();
@@ -2902,6 +2953,7 @@ function handleFrame(frame, ws) {
       }
       if(retainOnHistory)queueControls.reset();
       if(!conversationDisplay.history(frame,{retainNative:retainOnHistory}))return;
+      hotPreview.cancel();
       retainOnHistory=false;
       retainedStream=streamEpoch && !conversationDisplay.indexed
         ? {user:currentUser,id:activeId,mode:displayMode,selection:taskSelectionEpoch,engine,
@@ -3056,10 +3108,12 @@ function handleFrame(frame, ws) {
       }
       if(engine!=="pi" && frame.cursor){if(frame.cursor<=nativeCursor && frame.event?.type!=="native_request")return;nativeCursor=Math.max(nativeCursor,frame.cursor);}
       if(frame.event?.type==='subagent_count'){subagentBar.update(frame);return;}
+      if(isTranscriptEvent(frame.event))hotPreview.cancel();
       if(conversationDisplay.indexed){
         requestConversationSync();
         if(isTranscriptEvent(frame.event))return;
       }
+      if(isTranscriptEvent(frame.event))dropHotPreview();
       const observed=['native_request','extension_ui_request'].includes(frame.event?.type)
         ? {...frame.event,controlEpoch:frame.controlEpoch,dialogCursor:frame.cursor}:frame.event;
       handleEvent(observed || {},{replayed:Number.isSafeInteger(frame.cursor)&&frame.cursor<=openedEventCursor});
@@ -4905,6 +4959,12 @@ async function loadWorkspace() {
     const data=await workspaceApi();if(seq!==workspaceRequestSeq)return;
     applyDisplayMode(data.displayMode==='detailed'?'detailed':'compact');
     const previous=workspaceState,before=currentTask();workspaceState=data;takeoverControls.sync(currentTask());forkControls.sync();
+    // A restored task may retain its id and native binding. Its dedicated
+    // display generation still fences old responses and visible previews.
+    if((visiblePreviewKey&&visiblePreviewKey!==hotViewKey()) ||
+       (before?.viewKey&&before.viewKey!==hotViewKey())){
+      hotPreview.cancel();dropHotPreview();
+    }
     // Applies equally to mutations from another tab. A new attachment invalidates
     // stale file grants, pending Diff requests, PR state and workspace details.
     if(before&&currentTask()&&(before.repositoryRevision??0)!==(currentTask().repositoryRevision??0)){
@@ -4917,6 +4977,7 @@ async function loadWorkspace() {
     if(previewVisible&&(visiblePreviewFingerprint||previewFingerprint(activeId))&&visiblePreviewFingerprint!==previewFingerprint(activeId))invalidatePreview(activeId);
     for(const task of data.conversations||[])if(task.archived||task.workspaceRemoved||task.cleanupStarted)invalidatePreview(task.id);
     for(const id of data.legacyArchived||[])invalidatePreview(id);
+    if(activeId&&!historyReady&&!previewVisible)void hotPreview.request();
     for(const task of data.conversations||[])conversationModels.get(task.id,{engine:task.engine||'pi',fingerprint:previewFingerprint(task.id)});
     if(!models){restoreModelPreview();renderAgentSettings();}
     $('#project-controls').classList.remove('hidden');$('#files-toggle').classList.remove('hidden');
