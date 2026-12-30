@@ -1,0 +1,9 @@
+[
+ {"name":"inspect","result":{"status":"observed","view":"v1","windowId":"w1","access":"view","controls":[]}},
+ {"name":"inspect","result":{"status":"refused","reason":"ambiguous_window","dispatch":"not_sent","windows":[{"id":"w1","title":"Document"},{"id":"w2","title":"Document"}]}},
+ {"name":"run","result":{"status":"verified","dispatch":"sent","operationId":"example-1","effect":"value_changed"}},
+ {"name":"run","result":{"status":"delivered","dispatch":"sent","operationId":"example-2","effect":"save_requested"}},
+ {"name":"run","result":{"status":"effect_unknown","dispatch":"unknown","operationId":"example-3","reason":"receipt_unavailable"}},
+ {"name":"close","result":{"confirmed":true}},
+ {"name":"open","error":"desktop_locked"}
+]

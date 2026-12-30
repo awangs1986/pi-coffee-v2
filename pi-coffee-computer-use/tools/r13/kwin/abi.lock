@@ -1,0 +1,5 @@
+kwin-wayland 4:6.3.6-1
+libkwin6 4:6.3.6-1
+libqt6core6t64 6.8.2+dfsg-9+deb13u2
+libkf6coreaddons6 6.13.0-1
+libkf6configcore6 6.13.0-2

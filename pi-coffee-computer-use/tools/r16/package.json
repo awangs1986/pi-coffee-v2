@@ -1,0 +1,13 @@
+{
+  "name": "@computer-use/provider",
+  "version": "0.16.0-rc.1",
+  "type": "module",
+  "engines": { "node": ">=22.19" },
+  "exports": {
+    ".":{"types":"./provider/index.d.mts","import":"./provider/index.mjs"},
+    "./cli":{"types":"./provider/cli-host.d.mts","import":"./provider/cli-host.mjs"}
+  },
+  "bin": {"computer-use":"provider/cli.mjs"},
+  "files": ["provider", "windows/framing.mjs", "DELIVERY.md", "examples", "README.md", "COMPATIBILITY.md", "CLI.md", "TRANSFER.md"],
+  "scripts": {"test":"node --test test/*.test.mjs"}
+}
