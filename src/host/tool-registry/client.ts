@@ -1,9 +1,9 @@
 import {createHash} from 'node:crypto';
-import {INDEPENDENT_SSH_RULE,PREVIOUS_WORK_TARGET_RULE,PREVIOUS_WORK_TOOLS_HINT} from '../session-instructions.js';
+import {INDEPENDENT_SSH_RULE,PREVIOUS_HOST_ENVIRONMENT,PREVIOUS_WORK_POLICY,PREVIOUS_WORK_TARGET_RULE,PREVIOUS_WORK_TOOLS_HINT} from '../session-instructions.js';
 export interface DesktopEndpoint {registry:true;url:string;token:string;access:'session'}
 const object={type:'object',additionalProperties:false} as const;
 export const fixedTools=[
- {name:'search',annotations:{readOnlyHint:true,openWorldHint:false},description:'Remote tests, files, GUI, work.report. Check runner.inspect first. Projects: intent=test and platform, omit origin for default. Explicit dedicated: origin=testing. Personal: origin=sshme. Saved logins: query=connections then target. Remember test choices: runner.select. Logs/status/files: target + intent=maintain. Continue: resume=auto or workRef. Never substitute.',
+ {name:'search',annotations:{readOnlyHint:true,openWorldHint:false},description:'Remote tests, files, GUI, work.report. Check managed targets with runner.inspect as needed. Projects: intent=test and platform, omit origin for default. Explicit dedicated: origin=testing. Personal: origin=sshme. Saved logins: query=connections then target. GUI after native Windows SSH: query=desktop.ssh. Future test choices: runner.select (native for unregistered SSH). Logs/status/files: target + intent=maintain. Continue: resume=auto or workRef. Do not redirect a pending operation.',
   inputSchema:{...object,properties:{query:{type:'string',minLength:1,maxLength:256},limit:{type:'integer',minimum:1,maximum:5},
     origin:{type:'string',enum:['testing','sshme']},intent:{type:'string',enum:['test','assist','maintain']},
     job:{type:'string',pattern:'^[a-zA-Z0-9_.-]{1,48}$',description:'Stable non-secret work label for the same suite across turns.'},
@@ -128,7 +128,8 @@ const originalWorkHint='Use Coffee Tools for testing, files and remote GUI. Run 
 const desktopHint='For authorized GUI work use desktop.inspect with window read-only first, then its returned ID with requestControl=true for edits. Use desktop.run with the latest control view. Verify results. Never use shell GUI input, switch machines or replay uncertain actions.';
 const targetGuard='Verify purpose=sshme with inspect before acting. Never read runner configuration, use a test machine or substitute another connection. If unavailable, stop and request /sshme again.';
 export const legacyAssistanceHints=[
- PREVIOUS_WORK_TARGET_RULE,PREVIOUS_WORK_TOOLS_HINT,
+ PREVIOUS_HOST_ENVIRONMENT,PREVIOUS_WORK_TARGET_RULE,PREVIOUS_WORK_TOOLS_HINT,PREVIOUS_WORK_POLICY,
+ PREVIOUS_WORK_POLICY+' Use Coffee Tools for managed remote work and GUI. Check runner.inspect for managed target status.',
  "Use Coffee Tools for remote tests and GUI. Never test on this Host. Run project tests remotely. Honor the user's selected machine and scope across turns.",
  "Never test on this Host. Run project tests remotely. Honor the user's selected machine and scope across turns.",
  'Use Coffee Tools for remote tests and GUI. Never test on this Host.',

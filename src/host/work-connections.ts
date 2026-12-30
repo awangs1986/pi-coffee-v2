@@ -16,7 +16,17 @@ export type SavedConnection=Omit<Row,'credential'>&{hasPassword:boolean};
 export type ConnectionScope='conversation'|'project'|'account';
 export type ConnectionStore={scope:ConnectionScope;project:string;store:WorkConnections};
 export type TestPlatform='windows'|'linux';
-export type TestChoice={platform?:TestPlatform;target?:SavedKey|'testing'|'sshme';binding?:string;after?:number;job?:string;borrowId?:string};
+// A preference can outlive an Agent login. Never accept credentials or
+// turn this address into a saved connection or execution capability.
+export type NativeTarget={host:string;port?:number;username?:string};
+export function isNativeTarget(value:unknown):value is NativeTarget{
+ if(!value||typeof value!=='object'||Array.isArray(value)||
+    Object.keys(value).some(k=>!['host','port','username'].includes(k)))return false;
+ const {host,port,username}=value as NativeTarget;
+ return validSshHost(host)&&(port===undefined||Number.isInteger(port)&&port>=1&&port<=65535)&&
+  (username===undefined||typeof username==='string'&&/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(username));
+}
+export type TestChoice={platform?:TestPlatform;native?:NativeTarget;target?:SavedKey|'testing'|'sshme';binding?:string;after?:number;job?:string;borrowId?:string};
 export type TestChoices={revision:string;choices:TestChoice[]};
 export type ConnectionVersion=Readonly<{owner:symbol;sequence:number}>;
 export type ConnectionEpoch=Partial<Record<ConnectionScope,ConnectionVersion>>;
@@ -86,14 +96,18 @@ export class WorkConnections {
  }
  constructor(private readonly root:string,private readonly serial:<T>(fn:()=>Promise<T>)=>Promise<T>,
   private readonly atomic:(path:string,data:string)=>Promise<void>,private readonly validate:(row:Runner)=>unknown){}
- private async open(project:string){
+ private async folder(project:string){
   if(!/^[a-f0-9]{64}$/.test(project))throw changed();
   const folder=join(this.root,'connections',project);
   for(const dir of [dirname(this.root),this.root,dirname(folder),folder]){
    const info=await lstat(dir).catch(missing);
-   if(!info)return {folder,rows:[] as Row[]};
+   if(!info)break;
    if(!info.isDirectory())throw changed();
   }
+  return folder;
+ }
+ private async open(project:string){
+  const folder=await this.folder(project);
   const raw=await privateFile(join(folder,'index.json'),1024*1024);
   if(raw===undefined)return {folder,rows:[] as Row[]};
   const rows:Row[]=JSON.parse(raw);
@@ -127,15 +141,16 @@ export class WorkConnections {
       (c.target==='testing'||c.target==='sshme'?typeof c.binding!=='string'||!/^[a-f0-9]{64}$/.test(c.binding):
        c.binding!==undefined||c.target!==undefined&&!isSavedKey(c.target))||
       c.after!==undefined&&(c.target!==undefined||!Number.isSafeInteger(c.after)||c.after<1)||
-      Object.keys(c).some(k=>!['platform','target','after','binding','job','borrowId'].includes(k))))throw changed();
+      c.native!==undefined&&(!isNativeTarget(c.native)||c.target!==undefined||c.after!==undefined)||
+      Object.keys(c).some(k=>!['platform','native','target','after','binding','job','borrowId'].includes(k))))throw changed();
   return {revision,choices};
  }
  testChoices(project:string){
-  return this.serial(async()=>this.readChoices((await this.open(project)).folder));
+  return this.serial(async()=>this.readChoices(await this.folder(project)));
  }
  updateTestChoices(project:string,previous:string,choices:TestChoice[],current:()=>boolean){
   return this.serial(async()=>{
-   const {folder}=await this.open(project);
+   const folder=await this.folder(project);
    if((await this.readChoices(folder)).revision!==previous)throw changed();
    await mkdir(folder,{recursive:true,mode:0o700});
    if(this.retired||!current())throw changed();

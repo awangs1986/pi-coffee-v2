@@ -88,7 +88,7 @@ export const HOST_STRIPPED_ENV_KEYS = [
   "SERPER_API_KEY",
   "PI_COFFEE_ASSIST_CLI","PI_COFFEE_ASSIST_TOKEN","PI_COFFEE_ASSIST_URL",
   "PI_COFFEE_WORK_STATUS","PI_COFFEE_WORK_STATUS_URL","PI_COFFEE_WORK_STATUS_TOKEN",
-  "COFFEE_TOOLS_URL","COFFEE_TOOLS_TOKEN","COFFEE_DESKTOP_TOKEN","COFFEE_DESKTOP_URL","COFFEE_DESKTOP_ACCESS",
+  "PI_COFFEE_DESKTOP_LOGIN_CLI","COFFEE_TOOLS_URL","COFFEE_TOOLS_TOKEN","COFFEE_DESKTOP_TOKEN","COFFEE_DESKTOP_URL","COFFEE_DESKTOP_ACCESS",
   "PI_COFFEE_GITEA_CLIENT_SECRET",
   // Host-side Gitea forge token (workspace/git helper); never inherit into Agent children.
   "PI_COFFEE_GITEA_TOKEN",
@@ -312,7 +312,8 @@ export class RpcPiSessionFactory implements PiSessionFactory {
         ...statusEnvironment(reader),
         ...(coffee?.assistanceOnly?{PI_COFFEE_ASSIST_URL:coffee.url,PI_COFFEE_ASSIST_TOKEN:coffee.token,
           PI_COFFEE_ASSIST_CLI:fileURLToPath(new URL('../../../src/host/tool-registry/assist.js',import.meta.url))}:
-          coffee&&environment.PI_COFFEE_INITIAL_MODE==='work'?{COFFEE_TOOLS_URL:coffee.url,COFFEE_TOOLS_TOKEN:coffee.token}:{}),
+          coffee&&environment.PI_COFFEE_INITIAL_MODE==='work'?{COFFEE_TOOLS_URL:coffee.url,COFFEE_TOOLS_TOKEN:coffee.token,
+           PI_COFFEE_DESKTOP_LOGIN_CLI:fileURLToPath(new URL('../../../src/host/tool-registry/desktop-ssh.js',import.meta.url))}:{}),
         PI_COFFEE_DISPATCH_CONTROL: dispatchToken,
         PI_COFFEE_CONTEXT_CONTROL: "1",
         PI_COFFEE_ROOT_SESSION: this.options.runtimeIdForSession?.(options.workspaceSessionId ?? options.sessionId) ?? options.sessionId,

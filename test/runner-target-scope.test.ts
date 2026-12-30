@@ -163,6 +163,70 @@ it.each(['logout','end_sshme'] as const)('delivers a queued legacy association a
  }
 });
 
+it('remembers an independent conversation destination without saving credentials or inventing a test',async()=>{
+ const root=await sandbox(),a=await setup(root),pi=a.work('pi');
+ const windows=await pi.add('win','conversation','windows'),project=await pi.add('other','project');
+ const native={host:'linux.test',port:2202,username:'ops'};
+ const choice={action:'set',scope:'conversation',platform:'linux',native};
+ await pi.begin();
+ await pi.choose({...choice,native:undefined,scope:'project',target:project});
+ await pi.choose({action:'set',scope:'conversation',platform:'windows',target:windows});
+ for(const bad of [{scope:'project'},{scope:'account'},{target:'testing'},{action:'restore'},
+   {native:{...native,password:secret}},{native:{host:'user@host'}},{native:{host:'bad',port:0}}])
+  expect(await pi.choose({...choice,...bad})).toMatchObject({status:'refused',dispatch:'not_sent'});
+ expect(await pi.choose(choice)).toMatchObject({...choice,status:'verified',dispatch:'not_sent'});
+ expect(a.received).toEqual([]);
+ expect((await pi.request('search',{query:'connections'})).connections).toHaveLength(2);
+ await a.tools.close();
+ const b=await setup(root),codex=b.work('codex');
+ await codex.begin();
+ const expected={status:'observed',native,platform:'linux',selectedBy:'conversation',dispatch:'not_sent',matches:[]};
+ expect(await codex.search('linux',{resume:'auto'})).toMatchObject(expected);
+ expect(await codex.request('search',{query:'runner.inspect',platform:'linux'})).toMatchObject(expected);
+ expect(await codex.recover({origin:'testing',platform:'linux'})).toMatchObject({...expected,gui:false});
+ expect((await codex.search('windows')).matches[0]).toMatchObject({target:windows});
+ expect((await codex.choose({scope:'conversation',action:'restore',platform:'linux'})).status).toBe('verified');
+ expect((await codex.search('linux')).matches[0]).toMatchObject({target:project});
+ expect(b.received).toEqual([]);
+});
+
+it('honors the explicit machine for this job even when a different destination was remembered',async()=>{
+ const a=await setup(await sandbox()),c=a.work('codex');
+ const once=await c.add('once');
+ await c.begin();
+ const native={host:'preferred.test'};
+ await c.choose({action:'set',scope:'conversation',platform:'linux',native});
+ const [selected]=(await c.search('linux',{target:once})).matches;
+ expect(selected.target).toBe(once);
+ expect(await c.execute(selected.handle)).toMatchObject({status:'verified',stdout:'once.test'});
+ expect(a.received).toEqual(['once.test']);
+ expect(await c.search('linux')).toMatchObject({native,dispatch:'not_sent',matches:[]});
+});
+
+it('keeps native preferences usable when an unrelated saved login inventory cannot be read',async()=>{
+ const a=await setup(await sandbox()),client=a.work('codex');
+ const folder=join(a.sshme.forConversation('work').root,'connections',client.projectIdentity);
+ await mkdir(folder,{recursive:true,mode:0o700});
+ await writeFile(join(folder,'index.json'),'{incomplete',{mode:0o600});
+ await client.begin();
+ const native={host:'named.example'};
+ expect(await client.choose({action:'set',scope:'conversation',platform:'linux',native})).toMatchObject({status:'verified'});
+ expect(await client.search('linux')).toMatchObject({native,matches:[]});
+ expect(a.received).toEqual([]);
+});
+
+it('does not report a saved destination when writing the preference fails',async()=>{
+ const a=await setup(await sandbox()),c=a.work('pi');
+ await c.begin();
+ const store=a.sshme.connectionStores('work',c.projectIdentity,'main')[0].store;
+ vi.spyOn(store,'updateTestChoices').mockRejectedValueOnce(Object.assign(Error('write failed'),{code:'ENOSPC'}));
+ const action={action:'set',scope:'conversation',native:{host:'new.test'}};
+ expect(await c.choose(action)).toMatchObject({status:'refused',reason:'selection_storage_failed',dispatch:'not_sent'});
+ expect((await store.testChoices(c.projectIdentity)).choices).toEqual([]);
+ expect(await c.choose(action)).toMatchObject({status:'verified',native:{host:'new.test'}});
+ expect(await c.search()).toMatchObject({native:action.native,matches:[]});
+});
+
 it('persists independent Windows and Linux choices across a Pi to Codex switch and cold restart without running a test on selection',async()=>{
  const root=await sandbox(),a=await setup(root),pi=a.work('pi');
  const windows=await pi.add('win','conversation','windows'),linux=await pi.add('linux');

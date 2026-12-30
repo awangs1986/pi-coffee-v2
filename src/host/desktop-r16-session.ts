@@ -25,7 +25,8 @@ function project(reply:Reply,id?:string):DesktopReply{
  return rest;
 }
 
-export function adaptR16Session(session:Session,binding:DesktopBinding,mode:Mode,close:()=>Promise<void>){
+export function adaptR16Session(session:Session,binding:DesktopBinding,mode:Mode,close:()=>Promise<void>,
+ allowLaunch=binding.target.purpose==='testing'){
  const testing=binding.target.purpose==='testing';
  const observed=new Set<string>();
  let control:{view:string;frame?:string}|undefined;
@@ -58,7 +59,7 @@ export function adaptR16Session(session:Session,binding:DesktopBinding,mode:Mode
     const {base,steps}=args;
     if(!operationId||typeof base!=='string'||Object.keys(args).some(k=>k!=='base'&&k!=='steps')||
        !Array.isArray(steps)||!steps.length||steps.some(s=>!s||typeof s!=='object'||Array.isArray(s)))return refused('invalid_arguments');
-    if(!testing&&steps.some(s=>s.op==='launch'))return refused('launch_not_authorized');
+    if(!allowLaunch&&steps.some(s=>s.op==='launch'))return refused('launch_not_authorized');
     if(mode==='background'&&steps.some(s=>!['set','invoke','select','wait','check'].includes(s.op)))return refused('background_only');
     if(steps.some(s=>['click','doubleClick','drag','scroll'].includes(s.op)&&(!previous.frame||s.frame!==previous.frame)))
      return refused('fresh_frame_required');

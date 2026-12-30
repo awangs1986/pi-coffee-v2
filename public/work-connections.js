@@ -42,7 +42,7 @@ export function initWorkConnections({context,onOpen,onOnce}){
   for(const choice of testChoices.choices){
    const line=document.createElement('div');
    const login=connections.find(row=>row.target===choice.target);
-   const label=login?name(login):choice.target==='testing'?'专用测试机':choice.target==='sshme'?'SSHME':
+   const label=choice.native?'SSH '+choice.native.host:login?name(login):choice.target==='testing'?'专用测试机':choice.target==='sshme'?'SSHME':
     choice.target?'登录已变更，请重新选择':choice.restored?'已恢复默认':'已清除';
    const scope=choice.job?'临时借用 '+choice.job:labels[choice.scope];
    line.textContent=[scope,choice.platform==='windows'?'Windows':choice.platform==='linux'?'Linux':'全部用途',label].join(' · ');

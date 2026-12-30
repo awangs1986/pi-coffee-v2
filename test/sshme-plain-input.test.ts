@@ -92,6 +92,22 @@ async function fixture(){
  return {initial,open,first,runners,sshme,personal,connect,prompt,send,find,execute,calls,receipt,task,reboot,api};
 }
 
+it.each(['image','file'])('delivers an ordinary %s once and keeps the next personal request on the same login',async kind=>{
+ const f=await fixture();
+ const requestId='web-'+randomUUID();
+ const text=kind==='image'?'picture':'report\n\n[已上传到工作目录的文件]\n- ../attachments/report.txt (3 B)';
+ const images=kind==='image'?[{type:'image',mimeType:'image/png',data:'YWJj'}]:undefined;
+ f.initial.send({type:'prompt',requestId,text,images});
+ await f.initial.until(frame=>frame.type==='ack'&&frame.requestId===requestId);
+ await f.initial.until(frame=>frame.event?.type==='agent_settled');
+ expect(f.initial.frames.filter(frame=>frame.event?.type==='agent_start')).toHaveLength(1);
+ expect(f.personal.run).not.toHaveBeenCalled();
+ await f.send();
+ const result=await f.find('sshme');
+ expect(await f.execute(result.matches[0].handle)).toMatchObject({origin:'sshme',stdout:'home'});
+ expect(f.calls).toEqual(['home']);
+},12000);
+
 it('accepts plain Work once, keeps it through a WebSocket reconnect and opens only the requested resource',async()=>{
  const f=await fixture();
  const requestId=await f.send();

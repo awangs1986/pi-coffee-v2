@@ -6,6 +6,7 @@ export type Mode='view'|'background'|'control';
 export interface DesktopAuthority {
  /** Older grants are for testing only. SSHME must supply its own turn grant. */
  purpose?:DesktopBinding['target']['purpose'];
+ nativeDesktop?:true;
  runnerRoot:string;
  grantId:string;
  mode:Mode;

@@ -22,12 +22,12 @@ import {ToolRegistry,refused,object,type Loader,type Active} from './registry.js
 import type {ProjectSource} from './project-inputs.js';
 import {connectionEpoch,isSavedKey,type ConnectionEpoch,type ConnectionStore,type SavedKey,type SavedConnection,type TestPlatform} from '../work-connections.js';
 import {TemporaryRunners,type TemporaryKey} from './temporary.js';
-import {changeTarget,choiceBinding,choiceVersion,chosenTest,needsTestPlatform,readTargets,selectTestTarget} from '../test-targets.js';
+import {changeTarget,choiceBinding,choiceVersion,chosenTest,independentChoice,needsTestPlatform,readTargets,selectTestTarget} from '../test-targets.js';
 import {runnerCapabilities,targetId,type Capability} from './runner.js';
 import {transferCapability} from './transfer.js';
 
 type Target=NonNullable<Awaited<ReturnType<RunnerManager['boundTarget']>>> & {
- validLogin?:()=>Promise<boolean>;confirmDelivery?:()=>Promise<void>;
+ nativeDesktop?:true;validLogin?:()=>Promise<boolean>;confirmDelivery?:()=>Promise<void>;
  blocked?:boolean;readiness?:{windowsReady:boolean;wslReady:boolean};
 };
 interface Context {
@@ -362,7 +362,11 @@ export class CoffeeTools {
       return await changeTarget(entries,pins,args,current,{target:args.target,platform:login.platform,binding:choiceBinding(targetId(login))});
      }
      return await changeTarget(entries,pins,args,current);
-    }catch{return refused('selection_unavailable');}
+    }catch(error){
+     if(['ENOSPC','EDQUOT','EIO','EROFS','EACCES','EPERM'].includes((error as NodeJS.ErrnoException)?.code??''))
+      return {...refused('selection_storage_failed'),next:'Preference not saved. Independently authorized SSH can continue on the requested host.'};
+     return refused('selection_unavailable');
+    }
    }})
   };
   const inspect:Capability={
@@ -374,7 +378,7 @@ export class CoffeeTools {
     const round=channel.turn,turn=resource(round,active.turn);
     if(!round||!turn)return refused('binding_changed');
     const t=turn.target;
-    if(!t)return {...refused('target_unavailable'),next:'Configure a test machine. Never run tests on the Host.'};
+    if(!t)return {...refused('target_unavailable'),next:'No managed target here. For new work, use the provided independent SSH login when authorized. Never test on the production Host.'};
     if(!this.permissions(round).inspect||this.releases?.unavailable('runner.inspect'))return refused('provider_unavailable');
     const reader=this.releases?.reader();
     try{
@@ -957,7 +961,9 @@ export class CoffeeTools {
  }
  private async bindResource(ch:Channel,round:Turn,origin:Origin,selected:Target|undefined,text?:string,invalidTestingConfig=false){
    const b=ch.binding,{scope,task}=b,{requestId}=round;
-   const personal=origin==='sshme',saved=isSavedKey(origin),dedicated=origin==='testing';
+   // R16's independent ('saved') domain uses withConnection. A native
+   // handoff has no saved row, personal relationship or testing lease.
+   const personal=origin==='sshme',saved=isSavedKey(origin)||selected?.nativeDesktop,dedicated=origin==='testing';
    const purpose=saved?'saved':selected?.purpose,assistance=selected?.assistanceGrant;
    if(personal&&(!await selected?.valid()||!await b.current()))throw Error('SSH assistance request expired');
    if(ch.turn!==round||round.preparationFailure||round.settling||personal&&round.personalStopped||round.resources.has(origin))throw Error('turn_changed');
@@ -1002,7 +1008,7 @@ export class CoffeeTools {
       runtimeId:ch.runtimeId,turn:leaseId,images:ch.client?.images===true,
       target:{purpose,alias:selected.alias,revision:selected.revision},
       signal,current};
-     authorize(binding,{purpose,runnerRoot,grantId:grant.id,mode,current,stopped:()=>{stopped=true;},
+     authorize(binding,{purpose,runnerRoot,grantId:grant.id,mode,nativeDesktop:selected.nativeDesktop,current,stopped:()=>{stopped=true;},
       withConnection:async open=>{
        if(!await current())throw Error('binding_changed');
        // Do not hold the runner's serialization queue across network I/O.
@@ -1211,6 +1217,9 @@ export class CoffeeTools {
     const selected=known??chosenTest(targets,purpose,job);
     if(!purpose&&needsTestPlatform(targets,selected,job))return denied('ambiguous_work');
     if(!job&&targets[0].choices.some(c=>c.job&&c.platform===purpose))return denied('ambiguous_work');
+    const native=independentChoice(selected);
+    if(native&&origin==='testing'&&await current())return json(res,200,native);
+    if(native)return denied('target_changed');
     const resolved=await this.resolveTestChoice(round,selected,choices[0],purpose,personal);
     if(!resolved)history=choices[0];
     const route=selectRoute(round,{intent,origin:resolved?.origin},history);
@@ -1295,7 +1304,7 @@ export class CoffeeTools {
    const {tool,args,callId,supportsImages,modelKey,clientInstance}=await readJson(req,65536,5000);
    // Codex metadata comes only from the app-server callback. The Pi
    // extension reads its active model outside model-supplied arguments.
-   if(ch.binding.engine==='pi'&&!ch.binding.assistanceOnly){
+   if(tool!=='desktop.ssh'&&ch.binding.engine==='pi'&&!ch.binding.assistanceOnly){
     const key=typeof modelKey==='string'&&/^[a-f0-9]{64}$/.test(modelKey)?modelKey:undefined;
     const images=supportsImages===true&&key!==undefined;
     if(!ch.client||ch.client.images!==images||ch.client.modelKey!==key){
@@ -1337,6 +1346,24 @@ export class CoffeeTools {
    // selector or an earlier handle cannot replace that clarification.
    if(round.needsChoice)return json(res,200,{...refused('ambiguous_work'),status:'needs_decision',matches:[],
      next:'Ask which work to continue and wait for the next user turn.'});
+   if(tool==='desktop.ssh'||tool==='search'&&args?.query==='desktop.ssh'){
+    if(!manager||!round.work||ch.binding.assistanceOnly||round.desktopStopped||round.desktopRestricted||
+       !ch.provider?.savedWindows||!this.desktopAllowed(ch,round)||!await ch.binding.current()||!open())
+     return json(res,200,{...refused('desktop_unavailable'),matches:[]});
+    if(tool==='search')return json(res,200,{status:'observed',matches:[],dispatch:'not_sent',
+     next:'For a requested Windows GUI action only, use node "$PI_COFFEE_DESKTOP_LOGIN_CLI" HOST USER PORT on the same authorized SSH endpoint. With a password add --password-stdin and supply it privately via stdin, never in arguments or logs. Use the returned target in desktop.inspect then desktop.run searches. No registration or /sshme.'});
+    // Private, loopback-only stdin handoff. It cannot send GUI input, read
+    // saved credentials, change the test target or mint a runner.exec handle.
+    let i=0;
+    while(i<8&&(round.resources.has('T'+(i+1) as TemporaryKey)||round.aliases?.has('T'+(i+1) as TemporaryKey)))i++;
+    if(i===8)return json(res,200,refused('temporary_target_limit'));
+    let login;
+    try{login=this.temporary.desktop(task,manager,args,i);}
+    catch{return json(res,200,refused('invalid_temporary_target'));}
+    try{await this.bindResource(ch,round,login.key,login.target);}
+    catch{login.target.endPersonalTurn();return json(res,200,refused('binding_changed'));}
+    return json(res,200,{status:'prepared',dispatch:'not_sent',target:login.key,canReplay:false});
+   }
    if(tool==='search'&&args?.query==='runner.select'||tool!=='search'&&ch.registry.describe(args?.handle,round.id)?.name==='runner.select'){
     const entries=this.targetStores(ch,round);
     if(!entries)return json(res,200,{...refused('selection_unavailable'),matches:[]});
@@ -1437,6 +1464,11 @@ export class CoffeeTools {
     if(!purpose&&targets&&needsTestPlatform(targets,selectedTest,job))
      return json(res,200,{...refused('platform_required'),matches:[],
       next:'Specify the test platform (windows or linux) so the correct saved choice can be used.'});
+    const native=selectedTest&&independentChoice(selectedTest);
+    if(native){
+     if(!open()||!await ch.binding.current()||!open())return json(res,200,{...refused('binding_changed'),matches:[]});
+     return json(res,200,native);
+    }
     const resolved=selectedTest&&await this.resolveTestChoice(round,selectedTest,work,purpose);
     if(resolved){
      work=undefined;requested.origin=resolved.origin;selection=resolved.selection;
@@ -1452,7 +1484,7 @@ export class CoffeeTools {
      await this.prepareSaved(ch,round,origin);
      if(!open()||!round.resources.has(origin))return json(res,200,{...refused('target_changed'),matches:[]});
     }
-    if(origin!=='testing'&&origin!=='sshme'&&!isSavedKey(origin)&&!round.temporary?.includes(origin))
+    if(origin!=='testing'&&origin!=='sshme'&&!isSavedKey(origin)&&!round.temporary?.includes(origin)&&!round.resources.get(origin)?.target?.nativeDesktop)
      return json(res,200,{...refused('temporary_target_expired'),matches:[]});
     // Preparation validates the actual input and relationship. A page
     // hint, saved login, or work reference cannot supply that proof.
@@ -1542,11 +1574,14 @@ export class CoffeeTools {
    const maintaining=route.intent==='maintain';
    const loan=personal&&route.intent==='test';
    const asProject=loan&&round.personalRequest!=='test'&&!!round.project;
-   const namedDesktop=isSavedKey(turn.origin)&&!maintaining&&turn.target?.windows&&ch.provider?.savedWindows===true;
+   const nativeDesktop=turn.target?.nativeDesktop===true;
+   if(nativeDesktop&&(maintaining||tool==='search'&&!desktopQuery(args.query)))
+    return json(res,200,{...refused('desktop_only'),matches:[]});
+   const namedDesktop=(isSavedKey(turn.origin)||nativeDesktop)&&!maintaining&&turn.target?.windows&&ch.provider?.savedWindows===true;
    const runnerOnly=namedSSH&&!namedDesktop||loan&&!asProject&&round.personalRequest!=='test';
    const current=async()=>await live()&&(!turn.target||await (maintaining?turn.target.validLogin?.()??false:turn.target.valid()))&&
     (!loan||!!manager&&!await manager.testingRestriction(task,'personal'))&&attached();
-   const issue=maintaining?undefined:loan||namedSSH?await manager?.testingRestriction(task,'personal',isSavedKey(turn.origin)?turn.target?.revision:undefined):personal?undefined:(await manager?.testingRestriction(task,'dedicated',turn.target?.revision)??(turn.invalidTestingConfig?'testing_config_invalid':undefined));
+   const issue=maintaining||nativeDesktop?undefined:loan||namedSSH?await manager?.testingRestriction(task,'personal',isSavedKey(turn.origin)?turn.target?.revision:undefined):personal?undefined:(await manager?.testingRestriction(task,'dedicated',turn.target?.revision)??(turn.invalidTestingConfig?'testing_config_invalid':undefined));
    if(!await (issue?live():current()))return json(res,200,personal?await personalFailure():{...refused('binding_changed'),matches:[]});
    const wantsDesktop=tool==='search'?ch.registry.requestsDesktop(args.query):
     ch.registry.describe(args?.handle,turn.id)?.name.startsWith('desktop.');
@@ -1571,7 +1606,7 @@ export class CoffeeTools {
     testPlatform:route.intent==='test'?purpose:undefined,
     workRef:work?.fresh?undefined:work?.workRef,turn:turn.id,target:targetId(turn.target),callId,mode:'control' as const,current};
    const policy=this.permissions(round);
-   const allowed=(name:string)=>runnerOnly&&!name.startsWith('runner.')?false:name==='runner.inspect'?policy?.inspect===true:
+   const allowed=(name:string)=>nativeDesktop&&!name.startsWith('desktop.')||runnerOnly&&!name.startsWith('runner.')?false:name==='runner.inspect'?policy?.inspect===true:
     !name.startsWith('desktop.')||policy?.desktop===true;
    if(tool==='search'){
     if(namedSSH&&runnerOnly&&desktopQuery(args.query)&&!maintaining){

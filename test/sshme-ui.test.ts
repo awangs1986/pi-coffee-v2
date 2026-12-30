@@ -209,7 +209,8 @@ it('keeps blocked web-sshme delivery explicit and never retries it as an ordinar
 
 it('keeps a blocked confirmation as an /sshme draft in the actual composer and requires reconfirmation',()=>actualComposer(false));
 it('submits one ordinary WebSocket frame through the actual composer without renewing an expired ticket',()=>actualComposer(true));
-async function actualComposer(plain:boolean){
+it('uploads one ordinary file with a stale personal ticket through the actual composer',()=>actualComposer(true,true));
+async function actualComposer(plain:boolean,file=false){
  vi.useFakeTimers();
  try{
   document.documentElement.innerHTML=readFileSync('public/index.html','utf8');
@@ -244,6 +245,7 @@ async function actualComposer(plain:boolean){
     if(body.action==='resume_testing')return json({ok:true});
     return json({requestId:'web-sshme-ready',prompt:'Read my file'});
    }
+   if(file&&String(url).includes('/prepare-upload?'))return json({sessionId:'upload',files:Object.fromEntries(Object.keys(body.files).map(id=>[id,'upload-token']))});
    if(body?.action==='files')return json({url:'http://vm.example',scope:'task-a',token:'fixture',files:[]});
    if(body?.action==='status')return json({state:'synced',branch:'task'});
    if(body?.action==='changes')return json({sessionId:conversation.id,scope:'branch',branch:'task',files:[],patch:'',checks:[],checkpointPaths:[]});
@@ -262,6 +264,27 @@ async function actualComposer(plain:boolean){
   };
   if(plain){
    expect(input('sshme-session').hidden).toBe(false);
+   if(file){
+    socket.receive({type:'transfer',sessionId:conversation.id,scope:'task-a',url:location.origin,token:'file-grant'});
+    vi.stubGlobal('XMLHttpRequest',class{
+     status=200;upload={};onload:any;responseText=JSON.stringify({path:'../attachments/plain.txt',sha256:'c'.repeat(64)});
+     open(){}send(){queueMicrotask(()=>this.onload());}
+    });
+    const picker=input('file');
+    Object.defineProperty(picker,'files',{configurable:true,value:[new File(['note'],'plain.txt',{type:'text/plain'})]});
+    picker.dispatchEvent(new Event('change'));await vi.advanceTimersByTimeAsync(20);
+    await send('read it');
+    // WebCrypto digest completion is independent of the mocked clock.
+    await vi.waitFor(()=>expect(frames.filter(f=>f.type==='prompt')).toHaveLength(1),{timeout:3000});
+    const prompts=frames.filter(f=>f.type==='prompt');
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0].text).toBe('read it\n\n[已上传到工作目录的文件]\n- ../attachments/plain.txt (4 B)');
+    expect(prompts[0].requestId).not.toContain('sshme');
+    expect(prompts[0]).not.toHaveProperty('sshmeRelation');
+    expect(requests.map(x=>x.action)).toEqual(['resume_sshme']);
+    expect(input('sshme-session').hidden).toBe(false);
+    return;
+   }
    await send('HI');
    expect(requests.map(x=>x.action)).toEqual(['resume_sshme']);
    expect(frames.filter(f=>f.type==='prompt')).toMatchObject([{text:'HI',sshmeRelation:relation}]);
@@ -683,7 +706,7 @@ it.each(['project','chat'])('sends ordinary %s text immediately when page recove
  for(const call of ready.mock.calls)expect(call[2]).toBeUndefined();
 });
 
-it('passes only the relationship hint for ordinary Work and leaves attachment and explicit requests protected',async()=>{
+it('sends ordinary Work attachments once without a ticket and keeps the next personal lookup usable',async()=>{
  const {controller,ready}=setup(),calls:string[]=[];
  vi.stubGlobal('fetch',vi.fn(async(_url,init)=>{
   const body=JSON.parse(init.body);calls.push(body.action);
@@ -700,8 +723,11 @@ it('passes only the relationship hint for ordinary Work and leaves attachment an
  expect(JSON.stringify(ready.mock.calls)).not.toContain('expired-page-ticket');
  for(const proof of [{images:[{type:'image'}]},{manifest:'attachment',files:[{}]}])
   await controller.follow({...value,proof});
- expect(calls).toEqual(['resume_sshme','resume_sshme','resume_sshme']);
- expect(ready).toHaveBeenCalledTimes(1);
+ expect(calls).toEqual(['resume_sshme']);
+ expect(ready).toHaveBeenCalledTimes(3);
+ for(const args of ready.mock.calls.slice(1))expect(args.slice(2)).toEqual([undefined,undefined]);
+ await controller.follow({...value,text:'继续协助'});
+ expect(ready).toHaveBeenLastCalledWith('继续协助',expect.anything(),undefined,'original');
  await controller.open({conversationId:value.activeId,request:'继续',context:{...value,followUp:false,text:'/sshme 继续'}});
- expect(ready).toHaveBeenCalledTimes(1);
+ expect(ready).toHaveBeenCalledTimes(4);
 });

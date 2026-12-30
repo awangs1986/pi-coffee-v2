@@ -4572,7 +4572,7 @@ $('#composer').addEventListener('submit', (event) => {
     const editor=ui.prompt.value,wasStreaming=streaming;
     queuedPrompt={afterUpload:()=>current()&&opened&&binding===activeBindingEpoch&&recovery===activeRecoveryGeneration&&
       revision===promptEditRevision&&editor===ui.prompt.value&&wasStreaming===streaming&&
-      (!follow||sshmePanel.hasSession({activeId,user:currentUser}))};
+      (!follow||workspaceState?.capabilities?.sshmePlainInput&&currentTask()?.workspaceKind==='project'||sshmePanel.hasSession({activeId,user:currentUser}))};
     const pending=draftFiles;draftFiles=[];
     void uploadFiles(pending).then(()=>flushFirstPrompt());
     return;
@@ -4827,15 +4827,16 @@ refreshWorkConnections=initWorkConnections({
 });
 initRunners({onOpen:()=>{closeBrandMenu();closeSidebarOnMobile();}});
 function sendAssistance(prompt,context,requestId,relation){
-  const ordinary=context.followUp===true&&requestId===undefined&&!context.proof?.manifest&&!context.proof?.images?.length;
+  const ordinary=context.followUp===true&&requestId===undefined;
   if(sshmeSubmission||!ordinary&&(typeof requestId!=='string'||!requestId.startsWith('web-sshme-'))||typeof prompt!=='string'||!prompt.trim())return false;
   // Chromium ignores requestSubmit() inside a trusted form submission,
-  // even from its microtask checkpoint. This text already passed the normal
-  // composer checks. Dispatch once through the existing outbox.
+  // even from its microtask checkpoint. follow() just checked the draft
+  // and its full upload proof. Dispatch once through the ordinary outbox.
   if(ordinary&&context.plainInput===true){
-    if(attachments.length||uploads.length||draftFiles.length||filesAwaitingTransfer.length||temporaryPending)return false;
-    return submitPrompt(prompt,[],undefined,undefined,false,relation);
+    if(draftFiles.length||filesAwaitingTransfer.length||uploads.some(u=>u.state!=='done')||temporaryPending||currentLogins())return false;
+    return submitPrompt(prompt,attachments.slice(),undefined,undefined,false,relation);
   }
+  if(ordinary&&(context.proof?.manifest||context.proof?.images?.length||context.proof?.files?.length))return false;
   // Only the synchronous submit receives the prepared body. A blocked submit
   // leaves the original /sshme command in the composer, never plain text.
   const submission={prompt,requestId,draft:context.text,followUp:context.followUp===true,accepted:false};

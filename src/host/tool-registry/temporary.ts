@@ -88,7 +88,14 @@ export class TemporaryRunners {
   };
   return this.destination(task,manager,{runner},login);
  }
- private destination(task:string,manager:RunnerManager,entry:Omit<Destination,'key'>,login?:()=>Promise<string|undefined>){
+ // Explicit native GUI handoff. A Web one-shot test login stays test-only.
+ desktop(task:string,manager:RunnerManager,value:unknown,index:number){
+  if(!value||typeof value!=='object'||Object.keys(value).some(k=>!['host','username','port','password'].includes(k)))
+   throw Error('invalid_temporary_target');
+  const entry=parse({...value,platform:'windows'},index);
+  return {key:entry.key,target:{...this.destination(task,manager,entry,undefined,true),nativeDesktop:true as const}};
+ }
+ private destination(task:string,manager:RunnerManager,entry:Omit<Destination,'key'>,login?:()=>Promise<string|undefined>,desktop=false){
   const {runner:row}=entry;
   const endpoint=digest([row.host,row.port,row.username,row.platform]);
   const revision=digest([endpoint,row.id]);
@@ -98,7 +105,7 @@ export class TemporaryRunners {
   // dispatch guard for tests and for maintenance, including after DNS.
   const validLogin=async()=>!disposed&&
     (!login||await login().then(()=>true,()=>false))&&!disposed;
-  const valid=async()=>!await manager.testingRestriction(task,'personal',login?revision:undefined)&&await validLogin();
+  const valid=async()=>(desktop||!await manager.testingRestriction(task,'personal',login?revision:undefined))&&await validLogin();
   const endPersonalTurn=()=>{disposed=true;delete entry.password;};
   const run=async(op:RunnerOperation,current:()=>Promise<boolean>=valid)=>{
    if(!await current()||!await validLogin())throw Error('temporary_target_expired');
@@ -110,13 +117,19 @@ export class TemporaryRunners {
    const clean=(s:string)=>password?s.replaceAll(password,'[redacted]'):s;
    return {...result,stdout:clean(result.stdout),stderr:clean(result.stderr)};
   };
+  // R16 uses strict host keys. Prepare the ordinary SSH trust record once,
+  // on first use only, under the same live binding as the GUI connection.
+  let ready:Promise<void>|undefined;
   return {purpose:'testing' as const,revision,alias:endpoint.slice(0,16),windows:row.platform==='windows',platform:row.platform,
    nativeRoute:()=>({host:row.host,port:row.port,username:row.username,managed:
     !!entry.password||'hasPassword' in row&&row.hasPassword===true}),
    valid,validLogin,endPersonalTurn,runner:{stateRoot:root,workdir:'',run},withConnection:async<T>(open:(r:Runner,knownHosts:string,password?:string)=>T):Promise<T>=>{
-    if(!login||row.platform!=='windows'||!await valid())throw Error('reusable_login_required');
+    if(!login&&!desktop||row.platform!=='windows'||!await valid())throw Error('reusable_login_required');
     await mkdir(root,{recursive:true,mode:0o700});
-    const password=await login();
+    if(desktop)await (ready??=run({kind:'test'}).then(result=>{
+     if(result.code!==0||!result.stdout.includes('coffee-runner-ready'))throw Error('login_unavailable');
+    }));
+    const password=login?await login():entry.password;
     if(disposed)throw Error('binding_changed');
     return open(row,join(root,'known_hosts'),password);
    }};

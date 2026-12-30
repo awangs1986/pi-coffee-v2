@@ -1,4 +1,5 @@
 import {once} from 'node:events';
+import {spawn} from 'node:child_process';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import type {AddressInfo} from 'node:net';
@@ -192,6 +193,67 @@ describe.skipIf(!assets)('isolated named Work login',()=>{
    expect(sent.filter(m=>m.name==='inspect')).toHaveLength(1);
    expect(sent.some(m=>m.name==='run')).toBe(false);
   });
+ },30000);
+});
+
+describe.skipIf(!assets)('native SSH desktop handoff',()=>{
+ it.each(engines)('%s uses the original independent login for one GUI turn only',async engine=>{
+  const {tools,endpoint,provider,sshme,contexts,sent}=await fixture(engine,'business');
+  const secret='test-'+crypto.randomUUID();
+  const probes:string[]=[];
+  tools.temporary.run=async(row,password,_known,op)=>{
+   expect(op.kind).toBe('test');
+   expect(password===secret).toBe(true);
+   probes.push(row.host);
+   return {code:0,stdout:'coffee-runner-ready',stderr:''};
+  };
+  await tools.begin('scope','task','read the logs via native SSH','web-log');
+  await tools.settle('scope','task');
+  expect(sent).toEqual([]);
+  await tools.begin('scope','task','open Notepad on that computer','web-gui');
+  const original=provider.open.bind(provider);
+  provider.open=async binding=>{
+   const grant=await resolveAuthorizedWindowsTurn(binding);
+   await grant!.withConnection!((row,_known,pw)=>{
+    expect(row).toMatchObject({host:'independent.invalid',username:'ops',port:2202});
+    expect(pw===secret).toBe(true);
+   });
+   return original(binding);
+  };
+  await throughWorkTools(engine,endpoint,async({invoke})=>{
+   const hint=(await invoke('search',{query:'desktop.ssh'})).report;
+   expect(hint.next).toContain('PI_COFFEE_DESKTOP_LOGIN_CLI');
+   const child=spawn(process.execPath,['dist/src/host/tool-registry/desktop-ssh.js','independent.invalid','ops','2202','--password-stdin'],
+    {env:{COFFEE_TOOLS_URL:endpoint.url,COFFEE_TOOLS_TOKEN:endpoint.token}});
+   const exit=once(child,'close');
+   let log='';child.stdout.on('data',b=>log+=b);child.stderr.on('data',b=>log+=b);
+   child.stdin.end(secret+'\n');
+   expect((await exit)[0]).toBe(0);
+   expect(log).not.toContain(secret);
+   const {target}=JSON.parse(log);
+   expect(target).toMatch(/^T[1-8]$/);
+   const find=async(query:string)=>(await invoke('search',{query,target})).report;
+   expect((await find('runner.exec')).matches).toEqual([]);
+   const read=await find('desktop.inspect');
+   expect(read.matches[0]).toMatchObject({origin:'temporary',target});
+   expect(sent).toEqual([]);expect(probes).toEqual([]);
+   const inspect=async(window:string,requestControl=false)=>invoke('inspect',{handle:read.matches[0].handle,arguments:{window,requestControl}});
+   expect((await inspect('Notepad')).report).toMatchObject({status:'observed',windowId:'w1',target,purpose:'temporary'});
+   expect((await inspect('w1',true)).report).toMatchObject({status:'observed',access:'control'});
+   const write=await find('desktop.run');
+   const run=await invoke('run',{handle:write.matches[0].handle,arguments:{base:'v1',steps:[{op:'launch',ref:'notepad'}]}});
+   expect(run.report).toMatchObject({status:'delivered',target,purpose:'temporary'});
+   expect(JSON.stringify([read,run,sent,contexts])).not.toContain(secret);
+   expect(probes).toEqual(['independent.invalid']);
+   expect(contexts).toMatchObject([{target:{domain:'saved'},mode:'control'}]);
+   expect(sent.filter(m=>m.name==='run')).toHaveLength(1);
+   expect((await invoke('search',{query:'connections'})).report.connections).toEqual([]);
+   await tools.settle('scope','task');
+   await tools.begin('scope','task','continue','web-after');
+   expect((await inspect('Notepad')).report.dispatch).toBe('not_sent');
+   expect((await find('desktop.inspect')).matches).toEqual([]);
+  });
+  expect((await sshme.forConversation('task').connections.snapshot('a'.repeat(64))).rows).toEqual([]);
  },30000);
 });
 

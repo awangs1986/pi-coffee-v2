@@ -139,12 +139,13 @@ export function initSshme({onOpen,isCurrent,beforeSend,onReady,onResumed,notify=
  });
  async function follow(value){
   const repairing=pending?.owner===key(value)?pending:undefined;
-  // Plain text never waits for a page ticket. The Host can use the
-  // relationship ID only as a constraint on this authenticated Work input.
+  // Ordinary uploads belong to Work. Never convert them to personal
+  // transfers or require a page ticket. Explicit /sshme still uses open().
   const current=sessions.get(key(value));
   const proof=value.proof;
-  if(value.plainInput===true&&proof&&!proof.manifest&&!proof.images?.length&&!proof.files?.length){
-   const relation=value.workspaceKind==='project'&&!current?.ending&&!current?.blocked?current?.relation:undefined;
+  const attached=!!(proof?.manifest||proof?.images?.length||proof?.files?.length);
+  if(value.plainInput===true&&proof&&(!attached||value.workspaceKind==='project'&&value.followUp===true)){
+   const relation=!attached&&value.workspaceKind==='project'&&!current?.ending&&!current?.blocked?current?.relation:undefined;
    // Recheck the selection and draft after same-event navigation or edits.
    await Promise.resolve();
    if(!isCurrent(value))return;
