@@ -1,13 +1,13 @@
 import {it,expect} from 'vitest';
 const coffeeTools=async()=>({url:'http://127.0.0.1:1/coffee-tools',token:'synthetic'});
-const hint='Use Coffee Tools for remote tests and GUI. Never test on this Host. Check runner.inspect for current dedicated test policy, independent of personal access. Honor explicit SSH targets. Authorized SSH may use multiple servers concurrently.';
+const previousHint='Use Coffee Tools for remote tests and GUI. Never test on this Host. Check runner.inspect for current dedicated test policy, independent of personal access. Honor explicit SSH targets. Authorized SSH may use multiple servers concurrently.';
 const environment='You are running on a Linux server and the user interacts with you through a Web interface; before bulk deletion, overwriting data without a backup, interrupting services, or changing system security settings, explain the impact and obtain user consent, without asking again for actions the user has already explicitly authorized.';
 import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {hostSessionInstructions} from '../src/host/session-instructions.js';
-import {legacyAssistanceHints} from '../src/host/tool-registry/client.js';
+import {legacyAssistanceHints,workHint as hint} from '../src/host/tool-registry/client.js';
 import {HostSession} from '../src/host/session.js';
 import {RunnerManager} from '../src/host/runners.js';
 import {RpcPiSessionFactory} from '../src/host/pi-adapter.js';
@@ -17,9 +17,10 @@ it('keeps native instructions free of runner paths across configure, rebind and 
  const root=await mkdtemp(join(tmpdir(),'runner-native-')),log=join(root,'args.json'),manager=new RunnerManager(join(root,'runners'));
  const baseline=hostSessionInstructions();
  expect(baseline).toContain(environment);
+ expect(hint).toContain('No saved connection or /sshme is required.');
  const instructions=async()=>hostSessionInstructions();
  const pi=new RpcPiSessionFactory({cwd:root,sessionDir:join(root,'sessions'),cliPath:resolve('test/fixtures/fake-pi-rpc.mjs'),env:{RUNNER_ARGS_LOG:log},instructions});
- const codex=new CodexSessionFactory({coffeeTools,cwd:root,codexHome:join(root,'codex'),cliPath:process.execPath,commandArgs:[resolve('test/fixtures/fake-codex-app-server.mjs')],instructions,env:{RUNNER_ARGS_LOG:log,FAKE_DEVELOPER_INSTRUCTIONS:'Keep native guidance.\n'+hint}});
+ const codex=new CodexSessionFactory({coffeeTools,cwd:root,codexHome:join(root,'codex'),cliPath:process.execPath,commandArgs:[resolve('test/fixtures/fake-codex-app-server.mjs')],instructions,env:{RUNNER_ARGS_LOG:log,FAKE_DEVELOPER_INSTRUCTIONS:'Keep native guidance.\n'+previousHint}});
  try{
   let session=await pi.create({sessionId:randomUUID()});await session.getState();await session.stop();expect(JSON.parse(await readFile(log,'utf8'))).toContain(baseline);
   const saved:any=await manager.handle({action:'save',runner:{name:'runner',host:'localhost',port:22,username:'test',platform:'windows',workdir:''}});

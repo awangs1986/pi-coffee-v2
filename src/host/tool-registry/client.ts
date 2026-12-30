@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {INDEPENDENT_SSH_RULE} from '../session-instructions.js';
 export interface DesktopEndpoint {registry:true;url:string;token:string;access:'session'}
 const object={type:'object',additionalProperties:false} as const;
 export const fixedTools=[
@@ -36,6 +37,16 @@ export async function requestTool(endpoint:DesktopEndpoint,tool:string,args:unkn
   headers:{authorization:'Bearer '+endpoint.token,'content-type':'application/json'},body:JSON.stringify({tool,args,callId,supportsImages,modelKey,clientInstance})});
  if(!response.ok)throw Error('Coffee tools unavailable. Do not repeat pending input.');
  const {image,...report}=await response.json();
+ // A refused discovery is not an SSH login attempt. Preserve personal,
+ // continuation and dispatch decisions while describing independent new work.
+ const lookup=args as {origin?:string;intent?:string;resume?:string}|undefined;
+ if(tool==='search'&&report.status==='refused'&&report.dispatch==='not_sent'&&
+    (report.reason==='target_changed'||report.reason==='target_unavailable')&&
+    lookup?.origin!=='sshme'&&lookup?.intent!=='assist'&&!lookup?.resume&&
+    report.origin!=='sshme'&&!report.workRef&&!report.operationId){
+  const prior=typeof report.next==='string'?report.next+' ':'';
+  report.next=prior+'This managed lookup dispatched no operation. '+INDEPENDENT_SSH_RULE;
+ }
  const content:({type:'text';text:string}|{type:'image';data:string;mimeType:string})[]=[{type:'text',text:JSON.stringify(report)}];
  if(image?.mimeType==='image/png'||image?.mimeType==='image/jpeg')content.push({type:'image',data:image.data,mimeType:image.mimeType});
  // The original lookup remains refused. Only a complete list with a Host
@@ -56,7 +67,8 @@ export type CoffeeEndpoint={assistanceOnly?:boolean;url:string;token:string;disp
  // Host-only notification after the adapter has persisted the native binding.
  codexBound?:(nativeId:string,emptyPredecessor?:string)=>Promise<void>;
  updateClient?:(status:{ready:boolean;images:boolean})=>void};
-export const workHint='Use Coffee Tools for remote tests and GUI. Never test on this Host. Check runner.inspect for current dedicated test policy, independent of personal access. Honor explicit SSH targets. Authorized SSH may use multiple servers concurrently.';
+const previousWorkHint='Use Coffee Tools for remote tests and GUI. Never test on this Host. Check runner.inspect for current dedicated test policy, independent of personal access. Honor explicit SSH targets. Authorized SSH may use multiple servers concurrently.';
+export const workHint='Use Coffee Tools for managed remote work and GUI. Never test on this Host. Run project tests remotely. Honor explicit SSH targets. '+INDEPENDENT_SSH_RULE;
 
 // Codex approves by name. Each entry is restricted to one typed capability,
 // unlike Pi's generic call. Parameters are still loaded through search.
@@ -71,6 +83,7 @@ const originalWorkHint='Use Coffee Tools for testing, files and remote GUI. Run 
 const desktopHint='For authorized GUI work use desktop.inspect with window read-only first, then its returned ID with requestControl=true for edits. Use desktop.run with the latest control view. Verify results. Never use shell GUI input, switch machines or replay uncertain actions.';
 const targetGuard='Verify purpose=sshme with inspect before acting. Never read runner configuration, use a test machine or substitute another connection. If unavailable, stop and request /sshme again.';
 export const legacyAssistanceHints=[
+ previousWorkHint,
  originalWorkHint,
  'Use Coffee Tools for remote tests and GUI. Never test on this Host. Ordinary authorized SSH administration may use multiple servers independently.',
  'This confirmed SSHME request targets the user computer only. Search Coffee Tools for runner.inspect, runner.exec or runner.transfer for commands and files. '+targetGuard+' '+desktopHint,
