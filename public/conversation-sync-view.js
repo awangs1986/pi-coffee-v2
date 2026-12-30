@@ -191,7 +191,7 @@ export class ConversationSyncView {
     try {
       let page;
       if(!this.olderBuffer.length){
-        page=await this.repository.loadOlder(id,cursor);
+        page=await this.repository.loadOlder(id,cursor,this.window.entries[0]?.id);
         if(generation!==this.generation||id!==this.active||!page)return;
         this.olderBuffer=page.entries.slice();this.window={...this.window,olderCursor:page.olderCursor};
       }

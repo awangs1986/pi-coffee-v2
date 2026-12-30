@@ -2927,9 +2927,10 @@ class HostSocket implements SessionSink {
     let useSync=!role&&frame.syncProtocol===2&&this.syncV2Enabled&&Boolean(this.index);
     if(useSync){
       syncPage=await this.index!.page(sessionId,{displayMode:this.displayMode});
-      // An old successful audit does not prove today's native history is indexed.
-      // Unverified/stale sources must use native history on this explicit open.
-      if(!syncPage.lastSourceCheckAt || syncPage.sourceFreshness!=='current'){useSync=false;syncPage=undefined;}
+      // Do not enroll an unverified source. When a same-binding audit explicitly
+      // found missing durable user history, keep showing the retained index with
+      // unknown freshness rather than reopening the known-incomplete native view.
+      if(!syncPage.lastSourceCheckAt || (syncPage.sourceFreshness!=='current'&&syncPage.retainedUserHistory!==true)){useSync=false;syncPage=undefined;}
     }
     if(this.closed)return;
     if (frame.ownerEpoch) this.registry.requireOwner(sessionId, frame.ownerEpoch);
@@ -2943,11 +2944,20 @@ class HostSocket implements SessionSink {
       }
     }
     const result = useSync ? await (async()=>{
+      const retained=syncPage.retainedUserHistory===true;
       const session=await this.registry.connect(sessionId);
       syncPage=await this.index!.page(sessionId,{displayMode:this.displayMode});
+      // A retained transcript is owner-sensitive. Reconfirm the exact source
+      // binding and connected native identity before pairing it with controls.
+      if(retained||syncPage.retainedUserHistory===true){
+        const execution=session.execution();
+        syncPage=await bounded(()=>this.index!.retainedDisplayPage(sessionId,{displayMode:this.displayMode},execution),Math.min(10000,this.metadataTimeoutMs)).catch(()=>undefined);
+        const current=session.execution();
+        if(!execution||current?.ownerEpoch!==execution.ownerEpoch||current?.state!=='connected')syncPage=undefined;
+      }
       // Native startup can yield long enough for another audit to invalidate
       // the admission snapshot. Recheck the page that will actually be sent.
-      if(!syncPage.lastSourceCheckAt || syncPage.sourceFreshness!=='current'){
+      if(!syncPage?.lastSourceCheckAt || (syncPage.sourceFreshness!=='current'&&syncPage.retainedUserHistory!==true)){
         useSync=false;syncPage=undefined;
         if (frame.ownerEpoch) this.registry.requireOwner(sessionId, frame.ownerEpoch);
         return this.registry.open(sessionId,frame.after,this.recentHistory?this.displayMode:undefined,frame.resume,this.historyViewer.signal);
