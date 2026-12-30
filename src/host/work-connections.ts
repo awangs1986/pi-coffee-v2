@@ -151,9 +151,9 @@ export class WorkConnections {
  updateTestChoices(project:string,previous:string,choices:TestChoice[],current:()=>boolean){
   return this.serial(async()=>{
    const folder=await this.folder(project);
-   if((await this.readChoices(folder)).revision!==previous)throw changed();
+   if((await this.readChoices(folder)).revision!==previous)throw Error('selection_changed');
    await mkdir(folder,{recursive:true,mode:0o700});
-   if(this.retired||!current())throw changed();
+   if(this.retired||!current())throw Error('binding_changed');
    const revision=randomUUID();
    const data=JSON.stringify({revision,choices});
    if(Buffer.byteLength(data)>16384)throw changed();

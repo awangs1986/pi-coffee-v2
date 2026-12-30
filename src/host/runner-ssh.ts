@@ -6,7 +6,7 @@ import {isIP} from 'node:net';
 import {resolve} from 'node:path';
 import type {Writable} from 'node:stream';
 import type {Runner} from './runners.js';
-export type RunnerOperation=({kind:'test';environment?:'windows'|'wsl'}|{kind:'exec';command:string;requireKnownHost?:true;localSendInput?:Buffer;desktopSetup?:boolean;desktopInput?:Buffer;desktopTimeoutMs?:number;checkDesktop?:boolean;environment?:'windows'|'wsl'}|{kind:'upload';local:string;requireKnownHost?:true;desktopSetup?:boolean;desktopTimeoutMs?:number;remote:string}|{kind:'download';local:string;remote:string})&{signal?:AbortSignal;singleFile?:boolean};
+export type RunnerOperation=({kind:'test';environment?:'windows'|'wsl';requireKnownHost?:true}|{kind:'exec';command:string;requireKnownHost?:true;localSendInput?:Buffer;desktopSetup?:boolean;desktopInput?:Buffer;desktopTimeoutMs?:number;checkDesktop?:boolean;environment?:'windows'|'wsl'}|{kind:'upload';local:string;requireKnownHost?:true;desktopSetup?:boolean;desktopTimeoutMs?:number;remote:string}|{kind:'download';local:string;remote:string})&{signal?:AbortSignal;singleFile?:boolean};
 export interface RunnerResult {code:number;stdout:string;stderr:string;}
 const sh=(s:string)=>"'"+s.replaceAll("'","'\\''")+"'";
 const ps=(s:string)=>"'"+s.replaceAll("'","''")+"'";

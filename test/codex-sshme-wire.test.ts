@@ -149,7 +149,7 @@ it.skipIf(!cli)('refreshes legacy personal pause guidance on Work resume without
  const root=await mkdtemp(join(tmpdir(),'work-resume-wire-'));
  const legacy='SSHME authorization ended. Never use a previous target or saved config. For personal access ask for /sshme again. Testing remains paused for this task.';
  const correction='Check runner.inspect for managed target status.';
- const requests:{all:string;latest:string;user:string;catalog:boolean}[]=[];
+ const requests:{all:string;latest:string;user:string;catalog:boolean;instructions:unknown}[]=[];
  const questions=['wire-0','HI','  Explain this function.  \n','I quote: SSHME authorization ended.  \n'];
  const fixture=localProvider([]);
  const server=createServer((req,res)=>{
@@ -158,7 +158,7 @@ it.skipIf(!cli)('refreshes legacy personal pause guidance on Work resume without
   req.on('end',()=>{
    const {input,tools,instructions}=JSON.parse(Buffer.concat(chunks).toString());
    const items=input.slice(input.findLastIndex((i:any)=>i.role==='assistant')+1);
-   requests.push({all:JSON.stringify(input),latest:JSON.stringify(items.filter((i:any)=>i.role==='developer')),
+   requests.push({all:JSON.stringify(input),latest:JSON.stringify(items.filter((i:any)=>i.role==='developer')),instructions,
     catalog:JSON.stringify([input,tools,instructions]).includes('coffee_tools'),
     user:items.filter((i:any)=>i.role==='user').at(-1)?.content?.find((p:any)=>p.type==='input_text')?.text});
   });
@@ -202,6 +202,14 @@ it.skipIf(!cli)('refreshes legacy personal pause guidance on Work resume without
     expect(request.all).toContain(correction);
     expect(request.latest).not.toMatch(/pi_coffee_sshme|pi_coffee_input|Personal SSHME status|Previous turns do not|SSHME authorization ended|runners\.json/);
    }
+   await resumed.compact();
+   expect(resumed.getHistoryBinding!()).toBe(binding);
+   const postCompact='Continue on the current machine after compact';
+   await resumed.prompt(postCompact);
+   await expect.poll(async()=>requests.at(-1)?.user===postCompact&&!(await resumed.getState()).isStreaming,{timeout:10000}).toBe(true);
+   const current=requests.at(-1);
+   expect(current?.all.includes('Use the current environment, not old summaries')).toBe(true);
+   expect(JSON.stringify(current?.instructions??'').includes('Testing remains paused for this task')).toBe(false);
   }finally{await resumed.stop();}
   const fork=await factory.forkNative(binding!,{sessionId:'copy',cwd:root,sourceCwd:root});
   try{
@@ -218,6 +226,8 @@ it.skipIf(!cli)('refreshes legacy personal pause guidance on Work resume without
    cwd:root,env:{...env,PATH:process.env.PATH,CODEX_HOME:root,LANG:'C.UTF-8'}});
   expect(requests.at(-1)?.user).toBe(plain);
   expect(requests.at(-1)?.latest).not.toMatch(/pi_coffee_sshme|pi_coffee_input|SSHME authorization ended|ask for \/sshme again/);
+  expect(/Only inside PI Coffee production Work|Never test on this Host/.test(JSON.stringify(requests.at(-1)?.instructions??'')))
+   .toBe(false);
  }finally{
   await factory.close();server.closeAllConnections();server.close();
   await rm(root,{recursive:true,force:true});

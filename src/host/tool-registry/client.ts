@@ -41,6 +41,11 @@ const recoverySteps={
  sshme_preparation_failed:['preparation','The personal connection could not be checked. Do not replace its login.'],
  sshme_attachment_changed:['attachment','The attachment changed. Ask for the original file again.'],
  sshme_reconfirmation_required:['authorization','Confirm /sshme only for this personal operation.'],
+ ssh_host_key_unverified:['authorization','Verify the original SSH host key with the same native SSH login before continuing.'],
+ ssh_authentication_failed:['authorization','Check the current login for the original machine. Do not repeat the failed password.'],
+ desktop_login_probe_failed:['preparation','Check SSH availability on the same machine. No GUI input was sent.'],
+ selection_changed:['selection','Read the current test preference before applying the requested change.'],
+ selection_storage_failed:['selection','The test preference store could not be read or updated. Do not claim the preference was saved.'],
  permission_revoked:['authorization','Access was revoked. Do not bypass this restriction.'],
  coffee_client_incomplete:['registration','Restore the tool entry. Check original dispatch status before any other action.'],
 } as const;

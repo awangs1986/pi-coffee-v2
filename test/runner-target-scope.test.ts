@@ -324,7 +324,7 @@ it('keeps scoped defaults and private locks separate and never moves a previousl
  expect(await bob.choose({action:'set',scope:'account',target:account})).toMatchObject({status:'refused'});
 });
 
-it('prefers an applicable continuous SSHME connection and fences the exact relationship and the legacy dedicated login',async()=>{
+it('keeps a logs-only SSHME connection separate from tests and fences the exact relationship and the legacy dedicated login',async()=>{
  const a=await setup(await sandbox()),client=a.work('codex');
  const shared=await client.add('team','project');
  const device=a.sshme.forConversation('work',async()=>({work:true,workspace:'ab'.repeat(32),generation:'cd'.repeat(32)}));
@@ -345,7 +345,21 @@ it('prefers an applicable continuous SSHME connection and fences the exact relat
  expect((await client.search()).matches[0]).toMatchObject({origin:'testing'});
  const set=(scope:string,platform:string,target:string)=>client.choose({action:'set',scope,platform,target});
  expect((await set('project','linux',shared)).status).toBe('verified');
- expect((await client.search('linux')).matches[0]).toMatchObject({selection:'sshme',origin:'sshme',locked:false});
+ const firstTest=(await client.search('linux',{job:'same-suite'})).matches[0];
+ expect(firstTest).toMatchObject({selection:'project',target:shared,locked:false});
+ a.tools.temporary.run=async row=>{
+  a.received.push(row.host);
+  return {code:0,stdout:'COFFEE_TEST_CASE_STARTED_V1\n',stderr:''};
+ };
+ expect(await client.execute(firstTest.handle)).toMatchObject({testStarted:true,target:shared});
+ await client.begin(first.relation);
+ const logs=await client.request('search',{query:'runner.exec',origin:'sshme',intent:'assist'});
+ expect(await client.execute(logs.matches[0].handle)).toMatchObject({origin:'sshme',dispatch:'sent'});
+ await client.begin(first.relation);
+ const continued=(await client.search('linux',{job:'same-suite',resume:'auto'})).matches[0];
+ expect(continued).toMatchObject({selection:'history',target:shared});
+ expect(await client.execute(continued.handle)).toMatchObject({testStarted:true,target:shared});
+ receiver.mockClear();
  expect((await client.search('windows')).matches[0]).toMatchObject({origin:'testing'});
  expect((await set('project','linux','sshme')).status).toBe('refused');
  expect((await set('conversation','linux','sshme')).status).toBe('verified');
@@ -360,7 +374,7 @@ it('prefers an applicable continuous SSHME connection and fences the exact relat
  }
  expect((await client.choose({action:'restore',scope:'conversation',platform:'linux'})).status).toBe('verified');
  expect((await client.search('linux')).matches[0]).toMatchObject({selection:'project',target:shared});
- expect(a.received).toEqual([]);
+ expect(a.received).toEqual(['team.test','team.test']);
  expect(await a.sshme.hasLiveWorkSession('work')).toBe(true);
 });
 
@@ -382,8 +396,8 @@ it('resumes an evidenced test on a continuously authorized personal login withou
  const first=await connect(),job='lint',platform='linux';
  const resume=()=>client.search(platform,{job,resume:'auto'});
  await client.begin(first.relation);
- const initial=(await client.search(platform,{job})).matches[0];
- expect(initial).toMatchObject({selection:'sshme',origin:'sshme'});
+ const initial=(await client.search(platform,{job,origin:'sshme'})).matches[0];
+ expect(initial).toMatchObject({selectedBy:'explicit',origin:'sshme'});
  const receipt=await client.execute(initial.handle);
  expect(receipt).toMatchObject({dispatch:'sent',testStarted:true});
  await client.begin(first.relation);
@@ -547,7 +561,7 @@ it('reports the exact applied scope, overrides old test history, and keeps an un
  const previous=(await client.request('search',{query:'runner.select'})).matches[0];
  expect((await lock(next)).status).toBe('verified');
  expect(await client.request('call',{handle:previous.handle,arguments:{action:'clear',scope:'conversation',platform}}))
-  .toMatchObject({status:'refused',reason:'stale_handle'});
+  .toMatchObject({status:'refused',reason:'selection_changed',dispatch:'not_sent'});
  expect(await query({resume:'auto'})).toMatchObject({selection:'conversation',selectedBy:'conversation',locked:true,target:next});
  const plain=async()=>client.request('search',{query:'runner.exec',resume:'auto'});
  expect((await plain()).matches[0]).toMatchObject({target:next,selection:'conversation'});

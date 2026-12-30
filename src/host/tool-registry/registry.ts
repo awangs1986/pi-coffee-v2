@@ -202,7 +202,8 @@ export class ToolRegistry {
   const ticket=this.handles.get(input.handle);
   if(!ticket||ticket.revision!==this.revisions.get(ticket.name))return refused('stale_handle');
   const previous=ticket.active;
-  if(previous.turn!==active.turn||previous.target!==active.target||previous.mode!==active.mode)return refused('stale_handle');
+  if(previous.turn!==active.turn||previous.mode!==active.mode)return refused('stale_handle');
+  if(previous.target!==active.target)return refused(ticket.name==='runner.select'?'selection_changed':'stale_handle');
   const d=this.eligible(ticket.name,active)[0];
   if(!d||Object.keys(input).some(k=>k!=='arguments'&&k!=='handle')||
      !Check(d.inputSchema as TSchema,input.arguments))return refused('invalid_arguments');

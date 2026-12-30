@@ -1,9 +1,9 @@
 import {once} from 'node:events';
 import {spawn} from 'node:child_process';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import type {AddressInfo} from 'node:net';
-import {tmpdir} from 'node:os';
+import {homedir,tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {describe,expect,it,onTestFinished} from 'vitest';
 import {resolveAuthorizedWindowsTurn} from '../src/host/desktop-authority.js';
@@ -47,7 +47,7 @@ async function fixture(engine:typeof engines[number],mode:'view'|'business'){
   return endpoint;
  };
  const endpoint=open('scope','task');
- return {tools,open,endpoint,sshme,dedicated,sent,contexts,provider};
+ return {tools,open,endpoint,sshme,dedicated,sent,contexts,provider,manager};
 }
 
 async function search(invoke:Invoke,query:string,origin:'testing'|'sshme'='testing'):Promise<string>{
@@ -201,10 +201,13 @@ describe.skipIf(!assets)('native SSH desktop handoff',()=>{
   const {tools,endpoint,provider,sshme,contexts,sent}=await fixture(engine,'business');
   const secret='test-'+crypto.randomUUID();
   const probes:string[]=[];
-  tools.temporary.run=async(row,password,_known,op)=>{
-   expect(op.kind).toBe('test');
+  tools.temporary.run=async(row,password,known,op,fence)=>{
+   expect(op).toMatchObject({kind:'test',requireKnownHost:true,signal:expect.any(AbortSignal)});
+   expect(known).toBe(join(homedir(),'.ssh','known_hosts'));
    expect(password===secret).toBe(true);
+   expect(await fence?.current()).toBe(true);
    probes.push(row.host);
+   if(probes.length===1)return {code:255,stdout:'',stderr:'Host key verification failed.'};
    return {code:0,stdout:'coffee-runner-ready',stderr:''};
   };
   await tools.begin('scope','task','read the logs via native SSH','web-log');
@@ -221,6 +224,10 @@ describe.skipIf(!assets)('native SSH desktop handoff',()=>{
    return original(binding);
   };
   await throughWorkTools(engine,endpoint,async({invoke})=>{
+   for(const selectors of [{origin:'sshme'},{target:'T1'},{platform:'linux'},{resume:'auto'},{job:'other'}]){
+    expect((await invoke('search',{query:'desktop.ssh',...selectors})).report)
+     .toMatchObject({reason:'invalid_query',dispatch:'not_sent'});
+   }
    const hint=(await invoke('search',{query:'desktop.ssh'})).report;
    expect(hint.next).toContain('PI_COFFEE_DESKTOP_LOGIN_CLI');
    const child=spawn(process.execPath,['dist/src/host/tool-registry/desktop-ssh.js','independent.invalid','ops','2202','--password-stdin'],
@@ -234,17 +241,21 @@ describe.skipIf(!assets)('native SSH desktop handoff',()=>{
    expect(target).toMatch(/^T[1-8]$/);
    const find=async(query:string)=>(await invoke('search',{query,target})).report;
    expect((await find('runner.exec')).matches).toEqual([]);
+   expect((await invoke('search',{query:'desktop.inspect',target,intent:'test'})).report)
+    .toMatchObject({reason:'intent_not_authorized',dispatch:'not_sent'});
    const read=await find('desktop.inspect');
    expect(read.matches[0]).toMatchObject({origin:'temporary',target});
    expect(sent).toEqual([]);expect(probes).toEqual([]);
    const inspect=async(window:string,requestControl=false)=>invoke('inspect',{handle:read.matches[0].handle,arguments:{window,requestControl}});
+   expect((await inspect('Notepad')).report).toMatchObject({reason:'ssh_host_key_unverified',dispatch:'not_sent'});
+   expect(sent).toEqual([]);
    expect((await inspect('Notepad')).report).toMatchObject({status:'observed',windowId:'w1',target,purpose:'temporary'});
    expect((await inspect('w1',true)).report).toMatchObject({status:'observed',access:'control'});
    const write=await find('desktop.run');
    const run=await invoke('run',{handle:write.matches[0].handle,arguments:{base:'v1',steps:[{op:'launch',ref:'notepad'}]}});
    expect(run.report).toMatchObject({status:'delivered',target,purpose:'temporary'});
    expect(JSON.stringify([read,run,sent,contexts])).not.toContain(secret);
-   expect(probes).toEqual(['independent.invalid']);
+   expect(probes).toEqual(['independent.invalid','independent.invalid']);
    expect(contexts).toMatchObject([{target:{domain:'saved'},mode:'control'}]);
    expect(sent.filter(m=>m.name==='run')).toHaveLength(1);
    expect((await invoke('search',{query:'connections'})).report.connections).toEqual([]);
@@ -255,6 +266,28 @@ describe.skipIf(!assets)('native SSH desktop handoff',()=>{
   });
   expect((await sshme.forConversation('task').connections.snapshot('a'.repeat(64))).rows).toEqual([]);
  },30000);
+});
+
+it.skipIf(!assets).each(['paused','unknown'])('blocks native GUI project tests when test policy is %s and allows non-test GUI',async state=>{
+ const {tools,endpoint,manager,sent}=await fixture('pi','business');
+ await tools.begin('scope','task','Windows project test then ordinary GUI','web-test-gui');
+ const prepare=async(intent:string)=>fetch(endpoint.url,{method:'POST',
+  headers:{authorization:'Bearer '+endpoint.token,'content-type':'application/json'},
+  body:JSON.stringify({tool:'desktop.ssh',args:{host:'fixture.invalid',port:22,username:'ops',intent}})}).then(r=>r.json());
+ const testing=await prepare('test');
+ expect(testing).toMatchObject({status:'prepared',dispatch:'not_sent'});
+ await mkdir(manager.root,{recursive:true,mode:0o700});
+ await writeFile(join(manager.root,'testing-policy.json'),state==='paused'?'{"version":1,"pause":"all"}':'{', {mode:0o600});
+ const reason=state==='paused'?'testing_paused':'testing_policy_unknown';
+ expect(await prepare('test')).toMatchObject({reason,dispatch:'not_sent'});
+ const ordinary=await prepare('assist');
+ expect(ordinary).toMatchObject({status:'prepared',dispatch:'not_sent'});
+ await throughWorkTools('pi',endpoint,async({invoke})=>{
+  const find=(target:string)=>invoke('search',{query:'desktop.inspect',target});
+  expect((await find(testing.target)).report).toMatchObject({reason,dispatch:'not_sent',matches:[]});
+  expect((await find(ordinary.target)).report.matches[0]).toMatchObject({intent:'assist',target:ordinary.target});
+ });
+ expect(sent).toEqual([]);
 });
 
 it.skipIf(!assets)('keeps one-use SSH login out of saved GUI and does not silently pick the dedicated Windows device',async()=>{
