@@ -199,15 +199,18 @@ export class DesktopTurn {
    const b=this.binding;
    let session:DesktopSession & Partial<Pick<ProviderSession,'receipt'|'reconcile'>>;
    try{
-    // Verify an independent SSH login before creating the provider session.
-    // A refused read-only login probe must not poison that session.
-    if(!this.session&&b.target.purpose==='saved'&&name==='desktop.inspect'){
-     const grant=await resolveAuthorizedWindowsTurn(b);
-     if(grant?.nativeDesktop)await grant.withConnection?.(()=>undefined,signal);
+    if(!this.session){
+     // Only a first open can discard preparation after a refused login.
+     // An existing session must stay available for its closing receipt.
+     if(b.target.purpose==='saved'&&name==='desktop.inspect'){
+      const grant=await resolveAuthorizedWindowsTurn(b);
+      if(grant?.nativeDesktop)await grant.withConnection?.(()=>undefined,signal);
+     }
+     if(signal.aborted||!await b.current())return refused('desktop_permission_changed');
+     this.device??=this.refs?.pin('device');
+     this.session=this.provider.open(b);
     }
-    if(signal.aborted||!await b.current())return refused('desktop_permission_changed');
-    this.device??=this.refs?.pin('device');
-    session=await (this.session??=this.provider.open(b));
+    session=await this.session;
    }catch(error){
     this.device?.();this.device=undefined;
     this.session=undefined;
