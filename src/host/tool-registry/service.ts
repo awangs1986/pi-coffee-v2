@@ -1,54 +1,127 @@
 import {automatedConversationRequest} from '../../shared/conversation-relay.js';
+import {remoteInput} from '../../shared/runner-input.js';
 import {PluginPolicy} from '../../shared/plugin-policy.js';
 import type {ReportInput,TrustedFileSpec} from '@pi-coffee/desktop-provider';
-import {operationNames,projectModelReport} from './client.js';
+import {invocation,operationNames,projectModelReport} from './client.js';
 import {DesktopReleases,type DesktopLease} from './desktop-releases.js';
-import {DesktopTurn,desktopEntries,desktopLimit} from './desktop.js';
+import {DesktopTurn,desktopEntries,desktopLimit,desktopQuery} from './desktop.js';
 import {randomBytes,randomUUID} from 'node:crypto';
 import type {IncomingMessage,ServerResponse} from 'node:http';
 import {json,readJson} from '../../shared/http.js';
 import type {RunnerManager} from '../runners.js';
+import {independentAddress,testAddress} from '../runner-ssh.js';
+import type {TransferServer} from '../transfer.js';
+import {mergeUploadChecks,UnconfirmedAssistanceRevocation} from '../sshme-continuity.js';
 import {authorize,type ManagedProvider as DesktopProvider} from '../desktop-authority.js';
 import type {DesktopBinding} from '../desktop-provider.js';
 import type {ImageInput} from '../../shared/protocol.js';
 import {settleOperation,reconcileDesktop,readOperation,readTaskSafety,revokeTask,confirmRevocation,
- findWork,sameWorkTarget,type WorkReference} from './operations.js';
+ continuationChoices,findHistory,findWork,pendingWork,sameWorkTarget,type WorkReference,type WorkRoute} from './operations.js';
 import type {ToolReleases} from './releases.js';
-import {ToolRegistry,refused,object,type Loader} from './registry.js';
-import {runnerCapabilities,type Capability} from './runner.js';
+import {ToolRegistry,refused,object,type Loader,type Active} from './registry.js';
+import type {ProjectSource} from './project-inputs.js';
+import {connectionEpoch,isSavedKey,type ConnectionEpoch,type ConnectionStore,type SavedKey,type SavedConnection,type TestPlatform} from '../work-connections.js';
+import {TemporaryRunners,type TemporaryKey} from './temporary.js';
+import {changeTarget,choiceBinding,choiceVersion,chosenTest,needsTestPlatform,readTargets,selectTestTarget} from '../test-targets.js';
+import {runnerCapabilities,targetId,type Capability} from './runner.js';
 import {transferCapability} from './transfer.js';
 
 type Target=NonNullable<Awaited<ReturnType<RunnerManager['boundTarget']>>> & {
- confirmDelivery?:()=>Promise<void>;
+ validLogin?:()=>Promise<boolean>;confirmDelivery?:()=>Promise<void>;
  blocked?:boolean;readiness?:{windowsReady:boolean;wslReady:boolean};
 };
 interface Context {
+ transfer?:Pick<TransferServer,'bind'>;
  scope:string;task:string;engine:'pi'|'codex';generation:string;workspace:string;
- assistanceOnly?:boolean;manager?:RunnerManager;sshme?:RunnerManager;current:()=>Promise<boolean>;
+ requireInputSnapshot?:boolean;statusUrl?:string;
+ projectIdentity?:string;projectId?:string;temporaryGeneration?:()=>Promise<string|undefined>;assistanceOnly?:boolean;manager?:RunnerManager;sshme?:RunnerManager;current:()=>Promise<boolean>;
 }
-export type Binding=Context & {target:(id:string)=>Promise<Target|undefined>};
+export type Binding=Context & {target:(id:string)=>Promise<Target|undefined>;
+ projectInput:(id:string)=>Promise<ProjectSource|Turn['personalFailure']|null>};
 type ClientState={ready:boolean;images:boolean;modelKey?:string};
-type Origin='testing'|'sshme';
+type Origin=WorkRoute['origin'];
+// The first relevant search starts the work. Concurrent searches share
+// the result, including failure. Dropping a turn drops all three promises.
+function deferred<T>(start:()=>Promise<T>){
+ let result:Promise<T>|undefined;
+ return ()=>result??=start();
+}
 type Resource={
- id:string;origin:Origin;intent:'test'|'assist';target?:Target;invalidTestingConfig?:boolean;
+ prepareDesktop?:()=>Promise<void>;checkLimit?:boolean;
+ id:string;origin:Origin;target?:Target;invalidTestingConfig?:boolean;
  reports?:DesktopProvider['reports'];cancel:AbortController;
  installDesktop?:()=>DesktopTurn|undefined;switching?:boolean;observation?:symbol;
- desktop?:DesktopTurn;lease?:DesktopLease;desktopMode?:ReturnType<typeof desktopLimit>;frame?:string;documentOwner?:string;
+ desktop?:DesktopTurn;lease?:DesktopLease;desktopCancel?:AbortController;desktopMode?:ReturnType<typeof desktopLimit>;frame?:string;documentOwner?:string;
 };
 type Turn={
- id:string;requestId:string;primary:Origin;mixed:boolean;resources:Map<Origin,Resource>;
+ id:string;requestId:string;work:boolean;routeGroup?:string;personalRequest?:WorkRoute['intent'];resources:Map<Origin,Resource>;
+ personalRelation?:string;projectReadRelation?:string;
+ projectEpoch?:symbol|null;queuedTarget?:string;ready?:Promise<void>;preparationFailure?:'turn_preparation_failed'|'binding_changed';
+ prepareProject?:()=>Promise<void>;prepareTesting?:()=>Promise<void>;
+ targetVersion?:number;permissionVersion?:number;desktopStopped?:boolean;desktopRestricted?:boolean;
+ narrowing?:Promise<boolean>;recheckAttachment?:()=>Promise<void>;
+ projectUnknown?:boolean;project?:{revision:string;workdir:string;available:boolean};temporary?:TemporaryKey[];
+ connectionEpoch?:ConnectionEpoch;aliases?:Map<TemporaryKey,SavedKey>;
  initializing:boolean;personalStopped?:boolean;needsChoice?:boolean;preparePersonal?:()=>Promise<void>;preparing?:Promise<void>;settling?:Promise<void>;
+ personalFailure?:'sshme_attachment_changed'|'sshme_preparation_failed';
 };
+// Only immutable Work pins survive settlement. Never retain the input body,
+// the page proof, a temporary login, a device resource or a registry ticket.
+type Continuation=Pick<Turn,'requestId'|'routeGroup'|'projectEpoch'|'projectReadRelation'|'personalRelation'|'personalRequest'|
+ 'connectionEpoch'|'targetVersion'|'permissionVersion'|'queuedTarget'|'needsChoice'|'desktopStopped'|'narrowing'|'recheckAttachment'> &
+ {generation:string;policy:{inspect:boolean;desktop:boolean}};
 function resource(turn:Turn|undefined,id:string){
  if(turn)for(const item of turn.resources.values())if(item.id===id)return item;
+}
+function testPurpose(platform?:TestPlatform,work?:WorkReference):TestPlatform|undefined{
+ return platform??(work?.platform==='windows'||work?.platform==='linux'?work.platform:undefined);
+}
+// The agent supplies selectors. Neither prompt text nor tool ranking selects
+// a machine. A receipt is resolved before this point and cannot be retargeted.
+function selectRoute(round:Turn,request:Partial<WorkRoute>,resume?:WorkReference){
+ let {origin,intent}=resume??request;
+ const denied=()=>refused('intent_not_authorized');
+ if(intent==='maintain'){
+  if(!round.work||!origin||origin==='testing'||origin==='sshme')return denied();
+  return {origin,intent} as const;
+ }
+ if(!origin){
+  if(intent==='assist'||!intent&&round.personalRequest)origin='sshme';
+  else{
+   if(round.temporary)return {...refused('choose_temporary_target'),targets:round.temporary,
+    next:'Use the requested target label or origin=testing for the dedicated runner.'};
+   if(round.ready&&remoteInput(round.requestId).singleUse)return refused('temporary_target_expired');
+   if(round.projectUnknown)return refused('project_source_unverified');
+   origin=round.project||round.personalRequest==='test'?'sshme':'testing';
+   intent='test';
+  }
+ }
+ if(origin!=='sshme'){
+  if(!round.work||intent==='assist')return denied();
+  return {origin,intent:'test'} as const;
+ }
+ if(round.personalRequest==='test')return intent==='assist'?denied():{origin,intent:'test'} as const;
+ if(intent!=='test')return {origin,intent:'assist'} as const;
+ if(!round.work||round.projectUnknown)return denied();
+ // A test on a continuous login does not relocate the project. Both the
+ // normal and recovery paths must still bind this turn's live relationship
+ // and compare its exact identity with the evidenced receiver below.
+ if(resume&&!round.project&&(!resume.fact||resume.name!=='runner.exec'||!round.personalRelation||round.personalStopped))
+  return denied();
+ return {origin,intent:'test'} as const;
 }
 const personalRequired=()=>({...refused('sshme_reconfirmation_required'),matches:[],
  next:'Confirm /sshme for this personal operation. Do not substitute another device.'});
 function workChoice(ref:WorkReference,personal:boolean){
+ const fact=ref.fact?{job:ref.job||undefined,platform:ref.platform||undefined}:{};
+ if(isSavedKey(ref.origin))return {label:'Saved SSH connection',target:ref.origin,...fact,...(ref.fresh?{}:{workRef:ref.workRef})};
+ if(ref.origin.startsWith('T'))return {label:'Temporary SSH connection',target:ref.origin,workRef:ref.workRef};
  const label=ref.origin==='testing'?'Project test':ref.intent==='test'?'Temporary personal test':
   ref.name==='runner.transfer'?'Personal file':ref.name==='desktop.run'?'Personal desktop':'Personal command';
- if(ref.origin==='sshme'&&!personal)return {label,confirmationRequired:true};
- return {label,origin:ref.origin,intent:ref.intent,workRef:ref.workRef};
+ // A choice requests clarification, not fresh credentials. Only a check of
+ // the selected resource can establish whether a connection is missing.
+ if(ref.origin==='sshme'&&!personal)return {label};
+ return {label,origin:ref.origin,intent:ref.intent,...fact,...(ref.fresh?{}:{workRef:ref.workRef})};
 }
 const testingGuidance={
  runner_busy:'The designated test machine is reserved. Wait or ask for an authorized alternative.',
@@ -57,7 +130,9 @@ const testingGuidance={
  testing_policy_unknown:'The testing policy could not be verified. Ask the operator to check it.',
  testing_config_invalid:'Check the test machine settings. The configuration is unreadable.'
 };
-type Channel={client?:ClientState&{retired:AbortController};document?:{owner:string;spec:TrustedFileSpec};notice?:{target:string;text:string};runtimeId:string;provider?:DesktopProvider;token:string;binding:Binding;registry:ToolRegistry;turn?:Turn;version:number};
+type ReceiptRoute={origin:Origin;generation:string;revision:string;relationship?:string};
+type Channel={receipt?:ReceiptRoute;client?:ClientState&{retired:AbortController};document?:{owner:string;spec:TrustedFileSpec};notice?:{target:string;text:string};runtimeId:string;provider?:DesktopProvider;token:string;binding:Binding;registry:ToolRegistry;turn?:Turn;version:number;
+ inputs:Map<string,InputSnapshot>;continuation?:Continuation;statusToken?:string};
 function changeClient(ch:Channel,client:ClientState){
  const previous=ch.client;
  ch.client={...client,retired:new AbortController()};
@@ -96,10 +171,60 @@ export const desktopScope=(s:string)=>s===''?'@local':s.startsWith('@')?'@'+s:s;
 export const hostScope=(s:string)=>s==='@local'?'':s.startsWith('@@')?s.slice(1):s;
 const key=(scope:string,task:string)=>JSON.stringify([scope,task]);
 const stores=(roots:(string|undefined)[])=>[...new Set(roots.filter((value):value is string=>!!value))];
-const targetId=(t?:Target)=>JSON.stringify([t?.purpose,t?.revision,t?.blocked]);
+type InputSnapshot={generation:string;projectEpoch?:symbol|null;connections?:ConnectionEpoch;relation?:string;
+ targetVersion?:number;permissionVersion?:number;projectReadRelation?:string};
+// A damaged desktop restriction must not become a control grant. Preserve
+// the original file and withhold only the affected runner's desktop.
+function unavailableDesktopLimit(){
+ console.warn('[pi-coffee] desktop_restriction_unavailable');
+ return undefined;
+}
 
 /** The process has a directory endpoint, never a durable grant to a device. */
 export class CoffeeTools {
+ readonly temporary=new TemporaryRunners();
+ // Capture versions before the first await and publish them only after
+ // command acceptance succeeds. A duplicate cannot replace an earlier pin.
+ rememberInput(scope:string,task:string,requestId:string,sshme?:RunnerManager,relation?:string){
+  const channel=this.channels.get(key(scope,task));
+  if(!channel||channel.binding.assistanceOnly||automatedConversationRequest(requestId))return;
+  const {manager,projectIdentity,generation}=channel.binding;
+  const pending=channel.inputs,input:InputSnapshot={generation,projectEpoch:sshme?.projectVersion(task),
+   targetVersion:manager?.targetVersion,permissionVersion:manager?.permissionVersion};
+  if(projectIdentity&&sshme)input.connections=connectionEpoch(sshme.connectionStores(task,projectIdentity,channel.binding.projectId));
+  if(relation)input.relation=relation;
+  else if(!remoteInput(requestId).sshme)input.projectReadRelation=sshme?.projectReadRelation(task);
+  return ()=>{if(channel.inputs===pending&&!pending.has(requestId))pending.set(requestId,input);};
+ }
+ forgetInput(scope:string,task:string,requestId:string){
+  const pending=this.channels.get(key(scope,task))?.inputs,input=pending?.get(requestId);
+  pending?.delete(requestId);
+  return input;
+ }
+ revokeTemporary(scope:string,task?:string){
+  this.temporary.revoke(scope,task);
+  for(const ch of this.channels.values()){
+   if(ch.binding.scope!==scope||task&&ch.binding.task!==task)continue;
+   // Detach admissions that are still waiting for the command receipt.
+   ch.inputs=new Map();
+   delete ch.continuation;
+   delete ch.receipt;
+   const round=ch.turn;
+   if(round){
+    // A missing login inventory is not permission to switch to the
+    // dedicated default. Fence dispatch, status and subsequent settlement.
+    // Already running dedicated commands keep their own cancellation signal.
+    round.preparationFailure='binding_changed';
+    delete round.connectionEpoch;
+    delete round.preparePersonal;
+    ch.binding.sshme?.discardAssociation(ch.binding.task,round.requestId);
+    for(const item of round.resources.values()){
+     if(item.origin==='testing')void this.detachDesktop(ch,item);
+     else this.retire(ch,round,item);
+    }
+   }
+  }
+ }
  private readonly pendingDesktop=new Map<string,Set<()=>void>>();
  private stopping=new Map<string,Promise<void>>();
  maintenanceBlocked(){
@@ -115,7 +240,7 @@ export class CoffeeTools {
   if(!row)this.activity.set(id,row={revision:0,revoked:false,unknown:false,unresolved:0,inFlight:0,revoking:0});
   return row;
  }
- async toolActivity(scope:string,task:string,...roots:(string|undefined)[]){
+ private async readSafety(scope:string,task:string,...roots:(string|undefined)[]){
   const row=this.state(scope,task);
   const paths=stores([row.root,...roots]);
   const revision=row.revision;
@@ -130,6 +255,10 @@ export class CoffeeTools {
     if(!row.revoked&&saved.some(v=>v.revoked)){row.revoked=true;row.revision++;this.end(scope,task);}
    }catch{unknown=true;}
   }
+  return {row,unknown};
+ }
+ async toolActivity(scope:string,task:string,...roots:(string|undefined)[]){
+  const {row,unknown}=await this.readSafety(scope,task,...roots);
   return {revision:row.revision,revoked:row.revoked,unknown:unknown||row.unknown,
    inFlight:row.inFlight,unresolved:row.unresolved,revoking:!!row.revoking||this.stopping.has(key(scope,task))};
  }
@@ -151,6 +280,7 @@ export class CoffeeTools {
  }
  async revokeTools(scope:string,task:string,roots?:Promise<(string|undefined)[]>){
   const row=this.state(scope,task);
+  this.revokeTemporary(scope,task);
   row.revoked=true;row.revision++;row.revoking++;
   this.end(scope,task);
   try{
@@ -163,6 +293,7 @@ export class CoffeeTools {
  }
  private channels=new Map<string,Channel>();
  private sessions=new Map<string,Channel>();
+ private statusReaders=new Map<string,Channel>();
  private readonly turnPolicy=new WeakMap<Turn,{inspect:boolean;desktop:boolean}>();
  // The initial grant is a ceiling. Every subsequent lookup and dispatch
  // can narrow it, including a policy read that fails closed.
@@ -173,17 +304,67 @@ export class CoffeeTools {
   ceiling.desktop&&=live.desktop;
   return ceiling;
  }
+ private desktopAllowed(ch:Channel,round:Turn){
+  const {scope,task}=ch.binding;
+  const policy=this.permissions(round);
+  if(!ch.provider||!policy.desktop||this.state(scope,task).unknown)return false;
+  try{return ch.provider.accepts?.(desktopScope(scope),task)!==false;}
+  catch{
+   // A failed provider check can only take away desktop permissions.
+   policy.desktop=false;
+   return false;
+  }
+ }
  constructor(private provider?:DesktopProvider,private releases?:ToolReleases,private policy=new PluginPolicy()){}
- open(url:string,ctx:Context){
+ open<T extends string|undefined>(url:T,ctx:Context){
   const id=key(ctx.scope,ctx.task);
   this.state(ctx.scope,ctx.task).root=ctx.manager?.root??ctx.sshme?.root;
   this.withdraw(ctx.scope,ctx.task);
-  const loaders:Record<string,Loader>=Object.create(null);
-  const registry=new ToolRegistry('work',loaders);
-  const binding:Binding={...ctx,target:async id=>resource(channel.turn,id)?.target};
+  const binding:Binding={...ctx,target:async id=>resource(channel.turn,id)?.target,
+   projectInput:async id=>{
+    const round=channel.turn;
+    const item=resource(round,id);
+    if(!round||!item)return null;
+    if(item.origin==='sshme'){
+     if(round.personalRequest==='test'&&(round.projectUnknown||round.project&&
+      (round.project.revision!==item.target?.revision||round.project.workdir!==item.target?.runner.workdir)))return null;
+     return;
+    }
+    if(round.projectUnknown)return null;
+    if(!round.project)return;
+    if(round.project.available||round.personalRelation)await this.preparePersonal(round);
+    if(round.personalFailure)return round.personalFailure;
+    const readOnly=round.projectReadRelation;
+    const source=round.resources.get('sshme')?.target??(readOnly&&item.origin!=='testing'?
+     await ctx.sshme?.projectReader(ctx.task,ctx.workspace,readOnly):undefined);
+    if(!source||source.revision!==round.project.revision||source.runner.workdir!==round.project.workdir||
+       !await source.valid()||channel.turn!==round||round.settling)return null;
+    return source;
+   }};
   const owner={scope:desktopScope(ctx.scope),task:ctx.task};
-  const provider=this.provider?.accepts?.(owner.scope,owner.task)===false?undefined:this.provider;
-  const channel:Channel={runtimeId:randomUUID(),provider,binding,registry,token:randomBytes(32).toString('base64url'),version:0};
+  const select:Capability={
+   definition:selectTestTarget,
+   load:async()=>({invoke:async(args,signal,_operation,active)=>{
+    const round=channel.turn;
+    if(!round?.work||round.id!==active.turn||!round.connectionEpoch||!ctx.projectIdentity||!ctx.sshme)
+     return refused('binding_changed');
+    const pins=round.connectionEpoch;
+    const current=()=>channel.turn===round&&!round.settling&&round.connectionEpoch===pins&&!signal.aborted;
+    try{
+     const entries=await readTargets(ctx.sshme.connectionStores(ctx.task,ctx.projectIdentity,ctx.projectId));
+     if(choiceVersion(entries)!==active.target||!await ctx.current()||!current())return refused('binding_changed');
+     if((args.action==='set'||args.action==='borrow')&&(args.target==='sshme'||args.target==='testing')){
+      const personal=args.target==='sshme';
+      if(personal)await this.preparePersonal(round);else await round.prepareTesting?.();
+      const login=round.resources.get(args.target)?.target;
+      if(!login||personal&&(!login.workVersion||login.workVersion!==ctx.sshme.projectReadRelation(ctx.task)||
+         !await login.valid()))return refused('target_changed');
+      return await changeTarget(entries,pins,args,current,{target:args.target,platform:login.platform,binding:choiceBinding(targetId(login))});
+     }
+     return await changeTarget(entries,pins,args,current);
+    }catch{return refused('selection_unavailable');}
+   }})
+  };
   const inspect:Capability={
    definition:{name:'runner.inspect',version:1,description:'Check the current target and dedicated test policy without connecting. Unverified discovery is not a pause. Never run tests on the Host.',
     aliases:['测试机','测试环境','remote machine','test environment'],tags:['runner','environment'],effect:'read',
@@ -197,8 +378,10 @@ export class CoffeeTools {
     if(!this.permissions(round).inspect||this.releases?.unavailable('runner.inspect'))return refused('provider_unavailable');
     const reader=this.releases?.reader();
     try{
-     const summary=await reader?.inspect({purpose:t.purpose,platform:t.platform});
-     return {status:'observed',state:'configured',purpose:t.purpose,alias:t.alias,platform:t.platform,revision:t.revision.slice(0,12),
+     // A named login is not the dedicated test runner. Its public label
+     // is attached below, independent of the underlying SSH transport.
+     const summary=t.validLogin?undefined:await reader?.inspect({purpose:t.purpose,platform:t.platform});
+     return {status:'observed',state:'configured',purpose:t.purpose,engine:ctx.engine,selectedBy:active.selectedBy,alias:t.alias,platform:t.platform,revision:t.revision.slice(0,12),
       // Only the dedicated runner reaches this point through both policy and binding checks.
       ...(turn.origin==='testing'?{testingPolicy:'allowed',connectivity:'unchecked'}:{}),
       ...(reader?{implementation:reader.version,summary}:{})};
@@ -228,15 +411,35 @@ export class CoffeeTools {
       {status:'error',reason:'report_unavailable',canReplay:false};
     }
    }})};
-  for(const {definition,load} of [inspect,...runnerCapabilities(binding),transferCapability(binding),
-   ...(provider?.reports&&!ctx.assistanceOnly?[report]:[]),
-   ...desktopEntries(provider,id=>({invoke:(...args)=>this.invokeDesktop(channel,id,...args)}))]){
-   loaders[definition.entrypointId]=load;
-   if(!registry.register(definition))throw Error('Invalid capability '+definition.name);
-  }
+  // Build the optional declarations before publishing this channel. A malformed
+  // desktop schema must neither leave partial tools nor hide SSH and files.
+  const catalog=(provider?:DesktopProvider)=>{
+   const loaders:Record<string,Loader>=Object.create(null);
+   const registry=new ToolRegistry('work',loaders);
+   const extra=desktopEntries(provider,id=>({invoke:(...args)=>this.invokeDesktop(channel,id,...args)}));
+   for(const {definition,load} of [inspect,...(ctx.assistanceOnly?[]:[select]),...runnerCapabilities(binding),transferCapability(binding),
+    ...(provider?.reports&&!ctx.assistanceOnly?[report]:[]),...extra]){
+    if(Object.hasOwn(loaders,definition.entrypointId))throw Error('Duplicate capability');
+    loaders[definition.entrypointId]=load;
+    if(!registry.register(definition))throw Error('Invalid capability '+definition.name);
+   }
+   return {registry,provider};
+  };
+  let tools:ReturnType<typeof catalog>|undefined;
+  if(!url)tools={registry:new ToolRegistry('work',{}),provider:undefined};
+  else try{
+   const selected=this.provider?.forTask?this.provider.forTask(owner.scope,owner.task):this.provider;
+   if(selected&&selected.accepts?.(owner.scope,owner.task)!==false)tools=catalog(selected);
+  }catch{console.warn('[pi-coffee] desktop_manifest_unavailable');}
+  const channel:Channel={runtimeId:randomUUID(),binding,...(tools??catalog()),token:randomBytes(32).toString('base64url'),version:0,inputs:new Map()};
   this.channels.set(id,channel);
-  this.sessions.set(channel.token,channel);
+  if(url)this.sessions.set(channel.token,channel);
+  if(ctx.statusUrl&&!ctx.assistanceOnly){
+   channel.statusToken=randomBytes(32).toString('base64url');
+   this.statusReaders.set(channel.statusToken,channel);
+  }
   return {url,token:channel.token,assistanceOnly:ctx.assistanceOnly,
+   workStatus:ctx.statusUrl&&channel.statusToken?{url:ctx.statusUrl,token:channel.statusToken}:undefined,
    // Only the Host can certify an empty native thread replacement. Never
    // carry a live grant, a document proof or a tool handle across it.
    rebindGeneration:(from:string,to:string)=>{
@@ -272,6 +475,33 @@ export class CoffeeTools {
    return {eventId:id,system,notes};
   }
  }
+ // A Web refresh can follow the last actual GUI action in this Work, not
+ // a search, target supplied by a browser, or another conversation's login.
+ // undefined keeps the existing dedicated read. null means the private
+ // route was retired. Never substitute the dedicated device in that case.
+ async privateReceipt(scope:string,task:string,generation:string){
+  const id=key(scope,task),ch=this.channels.get(id),route=ch?.receipt;
+  if(!ch||!route||route.origin==='testing')return;
+  const b=ch.binding,{sshme,manager,projectIdentity}=b;
+  const live=async()=>this.channels.get(id)===ch&&ch.receipt===route&&b.generation===generation&&
+   await b.current()&&this.channels.get(id)===ch&&ch.receipt===route;
+  if(!manager||!sshme||!projectIdentity||b.assistanceOnly||route.generation!==generation||!await live())return null;
+  const {origin,revision,relationship}=route;
+  if(origin==='sshme'){
+   if(!relationship||sshme.projectReadRelation(task)!==relationship||
+      !await sshme.hasLiveWorkSession(task)||sshme.projectReadRelation(task)!==relationship||!await live())return null;
+   return {purpose:'sshme' as const,revision,version:relationship};
+  }
+  if(!isSavedKey(origin)||!ch.provider?.savedWindows)return null;
+  for(const {store,project} of sshme.connectionStores(task,projectIdentity,b.projectId)){
+   const row=(await store.snapshot(project)).rows.find(r=>r.target===origin);
+   if(!row)continue;
+   const login=this.temporary.saved(task,manager,store,project,row);
+   if(login.revision!==revision||!login.windows||!await login.valid()||!await live())return null;
+   return {purpose:'saved' as const,revision,version:origin};
+  }
+  return null;
+ }
  // No HTTP surface. The task controller knows the requested document and
  // launch identity independently of model calls or text from the screen.
  desktopWork(scope:string,task:string){
@@ -297,20 +527,40 @@ export class CoffeeTools {
  async settle(scope:string,task:string){
   const ch=this.channels.get(key(scope,task)),round=ch?.turn;
   if(!ch||!round)return;
+  if(round.work&&!round.initializing&&!round.preparationFailure&&!round.settling){
+   const login=ch.binding.sshme?.projectReadRelation?.(task);
+   const personal=round.resources.get('sshme')?.target;
+   const relationship=round.personalRelation??(login&&(personal?.workVersion===login||
+    ch.binding.sshme?.hasAssociation(task,round.requestId))?login:undefined);
+   // Only an authenticated native continuation can inherit the negotiated
+   // set of routes. It still gets a new turn, handles and execution checks.
+   ch.continuation={requestId:round.requestId,routeGroup:round.routeGroup??round.id,generation:ch.binding.generation,policy:{...this.permissions(round)},
+    projectEpoch:round.projectEpoch,projectReadRelation:round.projectReadRelation,
+    personalRequest:round.personalRequest==='assist'?'assist':undefined,
+    personalRelation:(!round.personalStopped||round.narrowing)&&!round.personalFailure&&round.personalRequest!=='test'?relationship:undefined,
+    narrowing:round.narrowing,recheckAttachment:round.recheckAttachment,
+    connectionEpoch:round.connectionEpoch,targetVersion:round.targetVersion,permissionVersion:round.permissionVersion,
+    queuedTarget:round.queuedTarget,needsChoice:round.needsChoice,desktopStopped:round.desktopStopped};
+  }
   const turn=round.resources.get('testing');
-  if(!turn?.desktop){this.end(scope,task);return;}
+  if(!turn?.desktop){this.releaseRound(ch);return;}
   return round.settling??=(async()=>{
    try{
     const result=await this.finish(scope,task);
     if(ch.turn===round&&result&&'reminder' in result&&result.reminder&&
        (!(turn.lease?.provider??ch.provider)?.deliversReminders||'notificationFailed' in result&&result.notificationFailed))
      ch.notice={target:targetId(turn.target),text:result.reminder};
-   }finally{if(ch.turn===round)this.end(scope,task);}
+   }finally{if(ch.turn===round)this.releaseRound(ch);}
   })();
  }
  end(scope:string,task:string){
   const ch=this.channels.get(key(scope,task));
   if(!ch)return;
+  delete ch.continuation;
+  this.releaseRound(ch);
+ }
+ private releaseRound(ch:Channel){
+  const {scope,task}=ch.binding;
   this.state(scope,task).revision++;
   ch.version++;const previous=ch.turn;ch.turn=undefined;
   if(previous){
@@ -324,15 +574,23 @@ export class CoffeeTools {
   round.resources.delete(item.origin);
   item.cancel.abort();
   item.target?.endPersonalTurn?.();
-  if(item.desktop)void this.stopDesktop(ch.binding.scope,ch.binding.task,item.desktop,item.lease);
-  else item.lease?.release();
+  void this.detachDesktop(ch,item);
+ }
+ // A stopped display must invalidate both the binding and any pending
+ // observation before close can yield. Independent SSH work keeps its signal.
+ private detachDesktop(ch:Channel,item:Resource){
+  const {desktop,lease}=item;
+  delete item.prepareDesktop;delete item.frame;delete item.observation;delete item.desktop;delete item.lease;delete item.installDesktop;
+  item.desktopCancel?.abort();
+  if(desktop)return this.stopDesktop(ch.binding.scope,ch.binding.task,desktop,lease);
+  lease?.release();
  }
  private readonly closingDesktops=new WeakMap<DesktopTurn,Promise<void>>();
  private async invokeDesktop(ch:Channel,id:string,...args:Parameters<DesktopTurn['invoke']>){
   const round=ch.turn,turn=resource(round,id),{scope,task}=ch.binding;
   const [name,input,signal]=args;
   if(!round||!turn?.desktop||round.settling||signal.aborted)return refused('desktop_permission_required');
-  if(!this.permissions(round).desktop||ch.provider?.accepts?.(desktopScope(scope),task)===false)
+  if(!this.desktopAllowed(ch,round))
    return refused('provider_unavailable');
   if(turn.switching)return refused('desktop_busy');
   if(ch.provider instanceof DesktopReleases&&turn.lease?.identity!==ch.provider.current()){
@@ -354,6 +612,9 @@ export class CoffeeTools {
     turn.desktop=next;
    }finally{turn.switching=false;}
   }
+  if(name!=='desktop.status'&&round.work&&turn.target)
+   ch.receipt={origin:turn.origin,generation:ch.binding.generation,revision:turn.target.revision,
+    relationship:turn.origin==='sshme'?turn.target.workVersion:undefined};
   return turn.desktop.invoke(...args);
  }
  private stopDesktop(scope:string,task:string,desktop:DesktopTurn,lease?:DesktopLease,replacing=false){
@@ -381,7 +642,9 @@ export class CoffeeTools {
  withdraw(scope:string,task:string){
   const id=key(scope,task),ch=this.channels.get(id);
   if(!ch)return;
+  ch.inputs=new Map();
   this.end(scope,task);this.sessions.delete(ch.token);this.channels.delete(id);
+  if(ch.statusToken)this.statusReaders.delete(ch.statusToken);
   void ch.registry.close();
  }
  async revalidate(scope:string,assistanceTask?:string){
@@ -390,31 +653,41 @@ export class CoffeeTools {
    if(ch.binding.scope!==scope||!round||assistanceTask!==undefined&&ch.binding.task!==assistanceTask)continue;
    for(const t of round.resources.values()){
     if(!t.target||assistanceTask!==undefined&&t.origin!=='sshme')continue;
-    if(!await t.target.valid()){
+    if(!await (t.target.validLogin??t.target.valid)()){
      if(ch.turn!==round)continue;
-     if(round.mixed)this.retire(ch,round,t);
+     if(round.work)this.retire(ch,round,t);
      else this.end(scope,ch.binding.task);
     }else if(t.desktop&&!await t.desktop.current()&&ch.turn===round&&round.resources.get(t.origin)===t){
-     const old=t.desktop,lease=t.lease;t.desktop=undefined;t.lease=undefined;delete t.frame;
-     await this.stopDesktop(scope,ch.binding.task,old,lease);
+     await this.detachDesktop(ch,t);
     }
    }
   }
  }
  async close(){
+  this.temporary.revoke();
   for(const {binding:b} of this.channels.values())this.withdraw(b.scope,b.task);
   try{await Promise.all(this.stopping.values());await this.provider?.shutdown?.();}
   finally{await this.releases?.close();}
  }
  async begin(scope:string,task:string,text:string,requestId:string,images?:ImageInput[],steer=false,queuedTarget?:string){
+  const admitted=this.forgetInput(scope,task,requestId);
   if(this.handoffs.has(key(scope,task)))throw Error('Task handoff in progress');
   const ch=this.channels.get(key(scope,task));
-  const continuation=requestId.startsWith('web-sshme-continue-');
-  const personal=requestId.startsWith('web-sshme-')&&!continuation;
+  const {associated:continuation,personal,temporary,borrowed,personalOnly}=remoteInput(requestId);
+  if(temporary&&(text.trimStart().startsWith('/')||!ch||steer||ch.binding.assistanceOnly||!ch.binding.manager))throw Error('temporary_target_expired');
   if(!ch){if(personal||continuation)throw Error('SSH assistance is unavailable');return;}
+  const pending=ch.inputs,input=admitted?.generation===ch.binding.generation?admitted:undefined;
+  const currentInput=()=>pending===ch.inputs&&input?.generation===ch.binding.generation;
+  const hint=!personal&&!continuation&&!temporary&&!images?.length&&!ch.binding.assistanceOnly?input?.relation:undefined;
+  // Direct integrations start at begin(). The Web path must use the
+  // admission-time value even if no relationship existed at that point.
+  const projectReadRelation=!personal&&!continuation&&!input?.relation?
+   input?.projectReadRelation??(!admitted&&!ch.binding.requireInputSnapshot?ch.binding.sshme?.projectReadRelation(task):undefined):undefined;
+  const targetVersion=input?.targetVersion??ch.binding.manager?.targetVersion;
+  const permissionVersion=input?.permissionVersion??ch.binding.manager?.permissionVersion;
   const priorRound=ch.turn,prior=priorRound?.resources.get('sshme');
   let optional=false;
-  if(steer&&priorRound?.requestId.startsWith('web-sshme-work-test-'))throw Error('loan_in_progress');
+  if(steer&&(priorRound?.temporary||priorRound?.personalRequest==='test'))throw Error('loan_in_progress');
   if(continuation){
    if(!ch.binding.sshme||ch.binding.assistanceOnly)throw Error('SSH assistance is unavailable');
    optional=await ch.binding.sshme.claimAssociation(task,text,requestId,images,!steer&&queuedTarget!==undefined);
@@ -424,40 +697,66 @@ export class CoffeeTools {
   // validating the input, and never convert an ordinary steer into assistance.
   if(steer){
    if(!priorRound&&ch.binding.assistanceOnly&&!personal)return;
-   if(!priorRound||priorRound.initializing||priorRound.settling||!await ch.binding.current()||ch.turn!==priorRound)
+   if(priorRound?.ready)await priorRound.ready;
+   if(!priorRound||priorRound.initializing||priorRound.preparationFailure||priorRound.settling||!await ch.binding.current()||ch.turn!==priorRound)
     throw Error('target_changed');
+   if(queuedTarget!==undefined)await priorRound.prepareTesting?.();
    const testing=priorRound.resources.get('testing');
-   if(!personal&&testing){
-    const revision=await ch.binding.manager?.boundTarget(task).then(target=>target?.revision??'none',()=> 'invalid-testing-config')??'none';
-    const pinned=testing.invalidTestingConfig?'invalid-testing-config':testing.target?.revision??'none';
-    if(revision!==pinned||queuedTarget!==undefined&&queuedTarget!==pinned||ch.turn!==priorRound||
-       priorRound.resources.get('testing')!==testing||priorRound.settling)throw Error('target_changed');
-   }else if(queuedTarget!==undefined)throw Error('target_changed');
-   if(!personal&&continuation&&/^(停止|停下|别动了|暂停|stop|pause)[。！! ]*$/i.test(text.trim())){
+   if(!personal&&priorRound.work&&priorRound.targetVersion!==ch.binding.manager?.targetVersion)throw Error('target_changed');
+   if(queuedTarget!==undefined){
+    const pinned=testing?.invalidTestingConfig?'invalid-testing-config':testing?.target?.revision??'none';
+    if(!testing||queuedTarget!==pinned||ch.turn!==priorRound||priorRound.settling)throw Error('target_changed');
+   }
+   const plain=!personal&&!continuation&&!!input&&priorRound.work;
+   const stopPersonal=()=>{
     // A stop may race a deferred grant being claimed by tool search.
     priorRound.personalStopped=true;
+    delete priorRound.narrowing;
+    delete priorRound.projectReadRelation;
     delete priorRound.preparePersonal;
     ch.binding.sshme?.discardAssociation(task,priorRound.requestId);
     ch.binding.sshme?.discardAssociation(task,requestId);
     const active=priorRound.resources.get('sshme');
     if(active)this.retire(ch,priorRound,active);
-    return false;
+   };
+   if(!personal&&priorRound.work&&/^(停止|停下|别动了|暂停|stop|pause)[。！! ]*$/i.test(text.trim())){
+    priorRound.desktopStopped=true;
+    for(const item of priorRound.resources.values())
+     if(item.origin!=='sshme')void this.detachDesktop(ch,item);
+    stopPersonal();return false;
    }
-   if(!personal&&!prior){
+   if(plain&&(prior||priorRound.preparePersonal||priorRound.preparing)){
+    // Steering cannot add a grant or wait for a personal record read.
+    // A restriction may only narrow the original relationship. Enqueue it
+    // before future accesses even when this turn's proof is still pending.
+    const mode=desktopLimit(text);
+    const pinned=priorRound.personalRelation??prior?.target?.workVersion??
+     (ch.binding.sshme?.hasAssociation(task,priorRound.requestId)?ch.binding.sshme.projectReadRelation(task):undefined);
+    const same=hint!==undefined&&currentInput()&&hint===pinned;
+    if(!same||mode!=='control'||!prior&&priorRound.preparing)stopPersonal();
+    if(same&&mode!=='control'&&ch.binding.sshme){
+     // Revoke the live grant now. Only a successfully persisted restriction
+     // can authorize a fresh login on a subsequent native goal turn.
+     priorRound.personalRelation=hint;
+     priorRound.narrowing=ch.binding.sshme.restrictInput(task,priorRound.requestId,pinned,hint,mode).then(Boolean,()=>false);
+    }
+   }
+   if(!personal&&(!prior||plain)){
     // A steer cannot add personal access to an existing native request.
     // An associated Work already owns an exact, optionally unused proof.
     if(continuation){
-     if(!priorRound.mixed||!priorRound.preparePersonal)throw Error('sshme_confirmation_required');
-     ch.binding.sshme!.mergeAssociation(task,priorRound.requestId,requestId,desktopLimit(text));
-    }else if(priorRound.preparePersonal||priorRound.preparing)throw Error('sshme_confirmation_required');
-    if(testing&&ch.binding.manager){
-     const mode=await ch.binding.manager.desktopLimit(key(scope,task),desktopLimit(text),false);
-     if(ch.turn!==priorRound||priorRound.settling||testing.cancel.signal.aborted)throw Error('target_changed');
-     if(testing.desktop&&mode!==testing.desktopMode){
-      const old=testing.desktop,lease=testing.lease;
-      testing.desktop=undefined;testing.lease=undefined;delete testing.frame;
-      void this.stopDesktop(scope,task,old,lease);
-     }
+     if(!priorRound.work||!priorRound.preparePersonal)throw Error('sshme_confirmation_required');
+     priorRound.recheckAttachment=await ch.binding.sshme!.mergeAssociation(task,priorRound.requestId,requestId,desktopLimit(text));
+    }else if(!plain&&(priorRound.preparePersonal||priorRound.preparing))throw Error('sshme_confirmation_required');
+    const limit=desktopLimit(text);
+    for(const item of priorRound.resources.values())if(item.origin!=='sshme'&&item.desktop)item.checkLimit=true;
+    if(priorRound.work&&ch.binding.manager&&limit!=='control'){
+     priorRound.desktopRestricted=true;
+     for(const item of priorRound.resources.values())
+      if(item.origin!=='sshme')void this.detachDesktop(ch,item);
+     if(!await ch.binding.manager.desktopLimit(key(scope,task),limit,false).catch(unavailableDesktopLimit))
+      priorRound.desktopStopped=true;
+     if(ch.turn!==priorRound||priorRound.settling)throw Error('target_changed');
     }
     return false;
    }
@@ -466,57 +765,121 @@ export class CoffeeTools {
     !priorRound?.settling&&!prior?.cancel.signal.aborted;
    if(!personal&&!continuation)throw Error('sshme_confirmation_required');
    if(!prior||target?.purpose!=='sshme'||!valid()||!await ch.binding.current()||!await target.valid())throw Error('target_changed');
-   const checked=await ch.binding.sshme?.assistance(task,text,requestId,images,true);
-   if(!checked?.restrictAssistance||targetId(checked)!==targetId(target)||!valid()||
+   const checked=await ch.binding.sshme?.assistance(task,text,requestId,images,true,desktopLimit(text));
+   if(!checked?.assistanceMode||targetId(checked)!==targetId(target)||!valid()||
       !await checked.valid()||!await target.valid()||!valid())throw Error('target_changed');
-   const mode=checked.restrictAssistance(desktopLimit(text));
+   priorRound.recheckAttachment=mergeUploadChecks(priorRound.recheckAttachment,checked.recheckAttachment);
+   const mode=checked.assistanceMode;
    if(/^(停止|停下|别动了|暂停|stop|pause)[。！! ]*$/i.test(text.trim()))this.retire(ch,priorRound,prior);
    else if(prior.desktop&&mode!==prior.desktopMode){
     // A stricter instruction must retire the broader desktop immediately.
     // A later turn will acquire its own provider in the narrower mode.
-    const old=prior.desktop,lease=prior.lease;
-    prior.desktop=undefined;prior.lease=undefined;delete prior.frame;
-    void this.stopDesktop(scope,task,old,lease);
+    void this.detachDesktop(ch,prior);
    }
    return personal;
   }
   this.end(scope,task);
   const version=ch.version,b=ch.binding;
   await this.stopping.get(key(scope,task));
-  const safety=await this.toolActivity(scope,task);
-  if(safety.revoked||safety.unknown){
-   if(personal||continuation)throw Error('Tool access revoked or unknown');
+  // An unconfirmed display stop blocks the GUI and maintenance, not an
+  // independent command. A failed safety read or revocation blocks both.
+  const {row,unknown}=await this.readSafety(scope,task);
+  if(row.revoked||unknown){
+   if(temporary||personal||continuation)throw Error('Tool access revoked or unknown');
    return;
   }
   if(ch.version!==version||this.channels.get(key(scope,task))!==ch)throw Error('turn_changed');
   if(b.assistanceOnly&&!personal&&!continuation)return;
-  if(!requestId||!await b.current()){if(personal||continuation)throw Error('SSH assistance request expired');return;}
+  if(!requestId||!await b.current()){
+   if(temporary)throw Error('temporary_target_expired');
+   if(personal||continuation)throw Error('SSH assistance request expired');
+   return;
+  }
   if(ch.version!==version||this.channels.get(key(scope,task))!==ch)throw Error('turn_changed');
-  if(requestId.startsWith('web-sshme-work-test-')&&(b.assistanceOnly||!b.manager))throw Error('SSH assistance is unavailable');
-  const mixed=!b.assistanceOnly&&(continuation||requestId.startsWith('web-sshme-work-'));
-  const round:Turn={id:randomUUID(),requestId,primary:personal||b.assistanceOnly?'sshme':'testing',mixed,
-   resources:new Map(),initializing:true};
+  if(borrowed&&(b.assistanceOnly||!b.manager))throw Error('SSH assistance is unavailable');
+  const relation=currentInput()?hint:undefined;
+  const association=optional?b.sshme?.associationPin(task,requestId):undefined;
+  if(optional&&!association)throw Error('target_changed');
+  // A Work can name a saved machine after its first dedicated operation.
+  // Record the round from the start so discovery order never changes receipts.
+  const round:Turn={id:randomUUID(),requestId,work:!b.assistanceOnly&&!personalOnly,
+   personalRequest:borrowed?'test':personal?'assist':undefined,personalRelation:relation,
+   recheckAttachment:association?.recheck,
+   projectReadRelation:currentInput()||!admitted?projectReadRelation:undefined,
+   resources:new Map(),initializing:true,targetVersion,permissionVersion};
   ch.turn=round;
-  this.turnPolicy.set(round,this.policy.snapshot());
+  // A legacy queued association may authenticate the text alone after
+  // logout. Allow that delivery without recreating any managed authority.
+  if(round.work&&!personal&&!temporary&&b.requireInputSnapshot&&!currentInput()){
+   round.preparationFailure='binding_changed';
+   round.initializing=false;
+   return false;
+  }
+  const policy=this.policy.snapshot();
+  if(row.unknown)policy.desktop=false;
+  this.turnPolicy.set(round,policy);
   const prepare=async()=>{
    if(ch.turn!==round||round.settling||!await b.current()||ch.turn!==round)throw Error('turn_changed');
-   const selected=await b.sshme?.assistance(task,text,requestId,images);
+   if(relation){
+    const verified=await b.sshme?.relationVersion(task);
+    if(verified!==relation||!currentInput()||ch.turn!==round||round.settling||round.personalStopped)return;
+   }
+   const confirmed=relation?undefined:await b.sshme?.assistance(task,text,requestId,images,false,desktopLimit(text));
+   const selected=relation?await b.sshme?.workInput(task,requestId,relation,desktopLimit(text)):confirmed;
+   if(relation&&!selected)return;
    if(!selected||selected.purpose!=='sshme')throw Error('SSH assistance request expired');
-   try{await this.bindResource(ch,round,'sshme',selected,text,steer);}
+   if(personal)round.recheckAttachment=confirmed?.recheckAttachment;
+   try{await this.bindResource(ch,round,'sshme',selected,text);}
    catch(error){selected.endPersonalTurn?.();throw error;}
   };
   try{
    if(personal)await prepare();
-   else if(optional)round.preparePersonal=prepare;
-   if(!b.assistanceOnly&&(!personal||mixed)){
-    let invalid=false;
-    const selected=await b.manager?.boundTarget(task).catch(()=>{invalid=true;return undefined;});
-    if(selected&&selected.purpose!=='testing')throw Error('target_changed');
-    if(queuedTarget!==undefined&&queuedTarget!==(invalid?'invalid-testing-config':selected?.revision??'none'))throw Error('target_changed');
-    if(ch.notice?.target!==targetId(selected))delete ch.notice;
-    // An explicit personal request cannot grant desktop control over the
-    // test runner, change its restrictions or supply a trusted document.
-    await this.bindResource(ch,round,'testing',selected,personal?'':text,steer,invalid);
+   else if(optional||relation)round.preparePersonal=prepare;
+   if(round.work){
+    const stores=b.projectIdentity?b.sshme?.connectionStores(task,b.projectIdentity,b.projectId):undefined;
+    const store=stores?.[0].store;
+    // Embedded callers can deliver directly. Host input must carry the
+    // version pinned before acceptance, including delayed queue delivery.
+    round.connectionEpoch=currentInput()?input?.connections:!b.requireInputSnapshot&&!admitted&&stores?connectionEpoch(stores):undefined;
+    round.projectEpoch=personal&&!borrowed?b.sshme?.projectVersion(task):input?input.projectEpoch:b.sshme?.projectVersion?.(task);
+    round.queuedTarget=queuedTarget;
+    const prompt=personal?'':text;
+    const mode=desktopLimit(prompt);
+    const release=!automatedConversationRequest(requestId)&&/^(解除(?:只读|后台|桌面操作)限制|恢复前台控制|allow foreground control)[。！! ]*$/i.test(prompt.trim());
+    // Explicit restrictions are durable even if no GUI is ever requested.
+    const restrict=relation??association?.relation;
+    if(restrict&&mode!=='control'){
+     const applied=await b.sshme?.restrictInput(task,requestId,relation,restrict,mode).catch(()=>undefined);
+     if(!applied||relation&&!currentInput())round.personalStopped=true;
+    }
+    if(b.manager&&(mode!=='control'||release))
+     await b.manager.desktopLimit(key(scope,task),mode,release).catch(()=>{round.desktopStopped=true;});
+    await this.prepareWork(ch,round,prompt);
+    if(temporary){
+     const generation=b.temporaryGeneration?await b.temporaryGeneration():b.generation;
+     if(!generation||ch.turn!==round)throw Error('temporary_target_expired');
+     const current=()=>ch.turn===round&&!round.settling&&ch.inputs===pending;
+     const targets=await this.temporary.claim(scope,task,generation,text,requestId,b.manager!,images,
+      store&&b.projectIdentity?{connections:store,project:b.projectIdentity,current}:undefined);
+     if(!current()){
+      for(const {target} of targets)target.endPersonalTurn();
+      throw Error('temporary_target_expired');
+     }
+     // An older queued addition may only publish its own verified rows. It
+     // cannot upgrade the input to a different connection set mid-flight.
+     const saved=targets.find(row=>row.saved)?.saved;
+     if(saved&&round.connectionEpoch?.conversation===saved.previous)
+      round.connectionEpoch={...round.connectionEpoch,conversation:saved.epoch};
+     round.temporary=targets.map(({key})=>key);
+     for(const row of targets){
+      let origin:Origin=row.key;
+      if(row.saved){
+       origin=row.saved.key;
+       (round.aliases??=new Map()).set(row.key,origin);
+      }
+      await this.bindResource(ch,round,origin,row.target);
+     }
+    }
    }
    if(ch.turn!==round||personal&&!round.resources.has('sshme'))throw Error('turn_changed');
    round.initializing=false;
@@ -526,54 +889,120 @@ export class CoffeeTools {
    throw error;
   }
  }
- private async bindResource(ch:Channel,round:Turn,origin:Origin,selected:Target|undefined,text:string,steer:boolean,invalidTestingConfig=false){
+ private async prepareWork(ch:Channel,round:Turn,prompt?:string){
+  const b=ch.binding,{task}=b,{requestId,targetVersion,queuedTarget,projectEpoch}=round;
+  round.prepareProject=deferred(async()=>{
+   try{round.project=await b.sshme?.projectSource?.(task,requestId,b.workspace);}
+   catch{round.projectUnknown=true;}
+   if(projectEpoch===null||projectEpoch!==b.sshme?.projectVersion?.(task))round.projectUnknown=true;
+  });
+  round.prepareTesting=deferred(async()=>{
+   let invalid=false;
+   if(targetVersion!==b.manager?.targetVersion)throw Error('target_changed');
+   const selected=await b.manager?.boundTarget(task).catch(()=>{invalid=true;return undefined;});
+   if(targetVersion!==b.manager?.targetVersion||selected&&selected.purpose!=='testing')throw Error('target_changed');
+   if(queuedTarget!==undefined&&queuedTarget!==(invalid?'invalid-testing-config':selected?.revision??'none'))throw Error('target_changed');
+   if(ch.turn!==round||round.settling)throw Error('turn_changed');
+   if(ch.notice?.target!==targetId(selected))delete ch.notice;
+   await this.bindResource(ch,round,'testing',selected,prompt,invalid);
+  });
+  // Durable queue promotions retain their pre-delivery pin. Legacy
+  // embedded controllers without a version must bind synchronously.
+  if(queuedTarget!==undefined||targetVersion===undefined)await round.prepareTesting();
+ }
+ continueGoal(scope:string,task:string,requestId:string){
+  const id=key(scope,task),ch=this.channels.get(id),saved=ch?.continuation;
+  if(!ch||!saved||saved.requestId!==requestId||saved.generation!==ch.binding.generation||
+     this.handoffs.has(id)||ch.binding.assistanceOnly)return;
+  this.end(scope,task);
+  const {policy,generation,...pins}=saved;
+  const round:Turn={...pins,id:randomUUID(),work:true,initializing:true,resources:new Map()};
+  ch.turn=round;
+  this.turnPolicy.set(round,policy);
+  const current=()=>ch.turn===round&&!round.preparationFailure&&!round.settling&&ch.binding.generation===generation;
+  round.ready=(async()=>{
+   await this.stopping.get(id);
+   const {row,unknown}=await this.readSafety(scope,task);
+   if(unknown||row.revoked||!current()||!await ch.binding.current()||!current()){
+    round.preparationFailure='binding_changed';
+    return;
+   }
+   if(row.unknown)policy.desktop=false;
+   const relation=round.personalRelation,manager=ch.binding.sshme;
+   if(manager&&relation)round.preparePersonal=async()=>{
+    if(round.narrowing&&!await round.narrowing)return;
+    if(await manager.relationVersion(task)!==relation||!current()||round.personalStopped)return;
+    if(round.recheckAttachment){
+     await round.recheckAttachment().catch(()=>{throw Error('协助附件已变更或上传凭据已过期，请重新上传');});
+     if(!current()||round.personalStopped||round.preparationFailure)return;
+    }
+    const selected=await manager.workInput(task,requestId,relation,'control');
+    if(!selected)return;
+    try{await this.bindResource(ch,round,'sshme',selected);}
+    catch(error){selected.endPersonalTurn?.();throw error;}
+   };
+   await this.prepareWork(ch,round);
+  })().catch(()=>{round.preparationFailure='turn_preparation_failed';}).finally(()=>{round.initializing=false;});
+ }
+ private async preparePersonal(round:Turn){
+  const prepare=round.preparePersonal;
+  if(prepare){
+   delete round.preparePersonal;
+   round.preparing=prepare().catch(error=>{
+    round.personalFailure=error instanceof Error&&error.message==='协助附件已变更或上传凭据已过期，请重新上传'
+     ?'sshme_attachment_changed':'sshme_preparation_failed';
+   });
+  }
+  await round.preparing;
+ }
+ private async bindResource(ch:Channel,round:Turn,origin:Origin,selected:Target|undefined,text?:string,invalidTestingConfig=false){
    const b=ch.binding,{scope,task}=b,{requestId}=round;
-   const personal=origin==='sshme',assistance=selected?.assistanceGrant;
-   const active=()=>ch.turn===round&&!round.settling&&!(personal&&round.personalStopped)&&!round.resources.has(origin);
-   if(!active())throw Error('turn_changed');
-   const id=key(scope,task);
-   // A restriction belongs to the Work, even before a device is selected or approved.
-   // No grant can widen it and no personal assistance message can change it.
-   const release=!steer&&!automatedConversationRequest(requestId)&&/^(解除(?:只读|后台|桌面操作)限制|恢复前台控制|allow foreground control)[。！! ]*$/i.test(text.trim());
-   const requested=desktopLimit(text);
-   const mode=personal?(selected?.restrictAssistance?.(requested)??requested):
-    b.manager?await b.manager.desktopLimit(id,requested,release):'view';
-   if(!active())throw Error('turn_changed');
-   // Personal assistance never consults the Work inventory, persistent
-   // permissions, display credentials or document/launch history.
-   const policy=this.permissions(round);
-   const grant=policy.desktop&&ch.provider&&selected?.windows?(personal?assistance:await b.manager?.desktopPermission()):undefined;
-   const runnerRoot=personal?assistance?.runnerRoot:b.manager?.root;
+   const personal=origin==='sshme',saved=isSavedKey(origin),dedicated=origin==='testing';
+   const purpose=saved?'saved':selected?.purpose,assistance=selected?.assistanceGrant;
    if(personal&&(!await selected?.valid()||!await b.current()))throw Error('SSH assistance request expired');
-   if(!active())throw Error('turn_changed');
-   const documentOwner=!personal&&grant&&grant.revision===selected?.revision?JSON.stringify([grant.id,grant.revision]):undefined;
-   if(!personal&&ch.document?.owner!==documentOwner)delete ch.document;
-   const turn:Resource={id:randomUUID(),origin,intent:personal&&!requestId.startsWith('web-sshme-work-test-')?'assist':'test',
-    cancel:new AbortController(),target:selected,invalidTestingConfig,
-    get reports(){return personal?undefined:ch.provider?.reports;}};
+   if(ch.turn!==round||round.preparationFailure||round.settling||personal&&round.personalStopped||round.resources.has(origin))throw Error('turn_changed');
+   const turn:Resource={id:randomUUID(),origin,cancel:new AbortController(),target:selected,invalidTestingConfig,
+    get reports(){return dedicated?ch.provider?.reports:undefined;}};
    round.resources.set(origin,turn);
-   if(grant&&selected&&selected.revision===grant.revision&&ch.provider&&runnerRoot){
-    if(/^(停止|停下|别动了|暂停|stop|pause)[。！! ]*$/i.test(text.trim()))return;
+   turn.prepareDesktop=deferred(async()=>{
+    const active=()=>ch.turn===round&&!round.preparationFailure&&!round.settling&&round.resources.get(origin)===turn&&
+     (personal?!round.personalStopped:!round.desktopStopped&&!round.desktopRestricted&&(!dedicated||round.permissionVersion===b.manager?.permissionVersion));
+    const policy=this.permissions(round);
+    if(!active()||!policy.desktop||!ch.provider||!selected?.windows||!purpose||
+       !dedicated&&!personal&&(!saved||!ch.provider.savedWindows||!selected.validLogin))return;
+    const mode=ch.provider.viewOnly?'view':personal?(selected.assistanceMode??(text?desktopLimit(text):'view')):
+     b.manager?await b.manager.desktopLimit(key(scope,task),'control',false).catch(unavailableDesktopLimit):'view';
+    if(!active()||!mode)return;
+    const grant=personal?assistance:saved?{id:origin,revision:selected.revision,current:selected.valid}:
+     await b.manager?.desktopPermission();
+    if(!active())return;
+    const runnerRoot=personal?assistance?.runnerRoot:saved?selected.runner.stateRoot:b.manager?.root;
+    const documentOwner=dedicated&&grant&&grant.revision===selected.revision?JSON.stringify([grant.id,grant.revision]):undefined;
+    if(dedicated&&ch.document?.owner!==documentOwner)delete ch.document;
+    if(!grant||selected.revision!==grant.revision||!runnerRoot)return;
+    if(text&&/^(停止|停下|别动了|暂停|stop|pause)[。！! ]*$/i.test(text.trim()))return;
     turn.desktopMode=mode;
     turn.documentOwner=documentOwner;
-    if(documentOwner&&selected.windows&&!automatedConversationRequest(requestId)){
+    if(documentOwner&&selected.windows&&text&&!automatedConversationRequest(requestId)){
      const path=documentPath(text);
      if(path&&ch.document?.spec.path!==path)ch.document={owner:documentOwner,spec:{path}};
      else if(!path&&/(?:[a-z]:[\\/]|\\\\)/i.test(text))delete ch.document;
     }
-    const attached=()=>ch.turn===round&&!round.needsChoice&&round.resources.get(origin)===turn&&!turn.cancel.signal.aborted;
-    const valid=async()=>attached()&&await b.current()&&
+    turn.desktopCancel=new AbortController();
+    const signal=AbortSignal.any([turn.cancel.signal,turn.desktopCancel.signal]);
+    const attached=()=>ch.turn===round&&!round.preparationFailure&&!round.needsChoice&&round.resources.get(origin)===turn&&!signal.aborted;
+    const valid=async()=>attached()&&(!saved||active()&&ch.provider?.savedWindows===true)&&await b.current()&&
      await selected.valid()&&(grant.current===selected.valid||await grant.current())&&
-     (!personal||turn.intent!=='test'||!!b.manager&&!await b.manager.testingRestriction(task,'personal'))&&attached()&&
-     this.permissions(round).desktop&&ch.provider?.accepts?.(desktopScope(scope),task)!==false;
+     (!personal||round.personalRequest!=='test'||!!b.manager&&!await b.manager.testingRestriction(task,'personal'))&&attached()&&
+     this.desktopAllowed(ch,round);
     const lease=(leaseId:string)=>{
      let stopped=false;
      const current=async()=>!stopped&&await valid()&&!stopped;
      const binding:DesktopBinding={scope:desktopScope(scope),task,generation:b.generation,engine:b.engine,
-      runtimeId:ch.runtimeId,turn:leaseId,
-      target:{purpose:selected.purpose,alias:selected.alias,revision:selected.revision},
-      signal:turn.cancel.signal,current};
-     authorize(binding,{purpose:selected.purpose,runnerRoot,grantId:grant.id,mode,current,stopped:()=>{stopped=true;},
+      runtimeId:ch.runtimeId,turn:leaseId,images:ch.client?.images===true,
+      target:{purpose,alias:selected.alias,revision:selected.revision},
+      signal,current};
+     authorize(binding,{purpose,runnerRoot,grantId:grant.id,mode,current,stopped:()=>{stopped=true;},
       withConnection:async open=>{
        if(!await current())throw Error('binding_changed');
        // Do not hold the runner's serialization queue across network I/O.
@@ -583,7 +1012,7 @@ export class CoffeeTools {
        if(!await current())throw Error('binding_changed');
        return open(connection.target,connection.knownHosts,connection.password);
       },
-      saveTarget:personal?undefined:async()=>await current()&&ch.document?.owner===documentOwner?ch.document?.spec:undefined});
+      saveTarget:!dedicated?undefined:async()=>await current()&&ch.document?.owner===documentOwner?ch.document?.spec:undefined});
      return binding;
     };
     const provider=ch.provider;
@@ -592,13 +1021,14 @@ export class CoffeeTools {
      // from the next provider's journal record.
      const leaseId=turn.desktop?randomUUID():turn.id;
      if(provider instanceof DesktopReleases){
-      turn.lease=provider.acquire(desktopScope(scope),task);
+      try{turn.lease=provider.acquire(desktopScope(scope),task);}
+      catch{policy.desktop=false;return;}
       if(!turn.lease)return;
      }
      const root=b.manager?.root??b.sshme?.root,generation=b.generation,identity=targetId(selected);
-     const desktopRequest=round.mixed?JSON.stringify([requestId,origin]):requestId;
+     const desktopRequest=round.work?JSON.stringify([requestId,origin]):requestId;
      const desktop=new DesktopTurn(turn.lease?.provider??provider,lease(leaseId),mode,desktopRequest,async()=>{
-      if(!await valid()||round.settling||!personal&&ch.document?.owner!==documentOwner)return;
+      if(!await valid()||round.settling||dedicated&&ch.document?.owner!==documentOwner)return;
       delete turn.frame;
       return lease(leaseId);
      },turn.lease?.refs,{
@@ -618,20 +1048,21 @@ export class CoffeeTools {
      });
      // The Provider generates this private query for previously registered
      // PIDs only. A model's runner.exec output never establishes ownership.
-     if(!personal&&selected.windows&&selected.runner&&!selected.blocked){
+     if(dedicated&&selected.windows&&selected.runner&&!selected.blocked){
       const runner=selected.runner;
       desktop.setCommandProbe(async command=>{
        if(!await valid())return;
-       const signal=AbortSignal.any([turn.cancel.signal,AbortSignal.timeout(8000)]);
-       const result=await runner.run({kind:'exec',environment:'windows',command,signal});
-       if(result.code!==0||signal.aborted||!await valid())return;
+       const deadline=AbortSignal.any([signal,AbortSignal.timeout(8000)]);
+       const result=await runner.run({kind:'exec',environment:'windows',command,signal:deadline});
+       if(result.code!==0||deadline.aborted||!await valid())return;
        return JSON.parse(result.stdout);
       });
      }
      return desktop;
     };
     turn.desktop=turn.installDesktop();
-   }
+   });
+   if(dedicated&&round.targetVersion===undefined)await turn.prepareDesktop();
  }
  // Native profile preparation can yield while credentials or attachments
  // are replaced. Check the exact request again before passing its input on.
@@ -651,11 +1082,204 @@ export class CoffeeTools {
  // exercise the handle again. A new task or account cannot inherit a receipt.
  async operation(scope:string,task:string,operationId:string){
   const ch=this.channels.get(key(scope,task)),turn=ch?.turn;
-  if(!ch||!turn)return;
+  if(!ch||!turn||turn.preparationFailure)return;
   const root=ch.binding.manager?.root??ch.binding.sshme?.root;
   if(!root||!await ch.binding.current())return;
   const receipt=await readOperation(root,scope,task,turn.requestId,operationId);
-  if(this.channels.get(key(scope,task))===ch&&ch.turn===turn)return receipt;
+  if(this.channels.get(key(scope,task))===ch&&ch.turn===turn&&!turn.preparationFailure)return receipt;
+ }
+ private async savedTargets<T>(ch:Channel,round:Turn,read:(rows:(ConnectionStore&{row:SavedConnection})[])=>T):Promise<T>{
+  const {manager,sshme,projectIdentity,task,projectId,assistanceOnly}=ch.binding;
+  if(!manager||!sshme||!projectIdentity||!round.connectionEpoch||assistanceOnly)return read([]);
+  const stores=sshme.connectionStores(task,projectIdentity,projectId);
+  const groups=await Promise.all(stores.map(async entry=>({
+   entry,rows:(await entry.store.snapshot(entry.project)).rows
+  })));
+  const open=()=>ch.turn===round&&!round.settling&&!round.needsChoice;
+  if(!open()||!await ch.binding.current()||!open()||!round.connectionEpoch)return read([]);
+  // No await between this final fence and returning metadata or binding a handle.
+  const pinned=round.connectionEpoch;
+  const own=new Set(round.aliases?.values());
+  return read(groups.flatMap(({entry,rows})=>rows
+   .filter(r=>entry.store.visible(r,pinned[entry.scope])||entry.scope==='conversation'&&own.has(r.target))
+   .map(row=>({...entry,row}))));
+ }
+ private prepareSaved(ch:Channel,round:Turn,origin:SavedKey){
+  return this.savedTargets(ch,round,rows=>{
+   const record=rows.find(({row})=>row.target===origin);
+   if(!record||round.resources.has(origin))return;
+   const target=this.temporary.saved(ch.binding.task,ch.binding.manager!,record.store,record.project,record.row);
+   return this.bindResource(ch,round,origin,target);
+  });
+ }
+ private targetStores(ch:Channel,round:Turn){
+  const {sshme,task,projectIdentity,projectId}=ch.binding;
+  return round.work&&round.connectionEpoch&&sshme&&projectIdentity?
+   sshme.connectionStores(task,projectIdentity,projectId):undefined;
+ }
+ // Normal discovery and recovery must agree on one machine. A lock
+ // supersedes resolved history, never an unresolved operation.
+ private async resolveTestChoice(round:Turn,selected:ReturnType<typeof chosenTest>,work?:WorkReference,platform?:TestPlatform,
+  observed?:Pick<Target,'platform'|'workVersion'>):
+  Promise<{origin:Origin;selection:Active['selectedBy'];expectedBinding?:string}|undefined>{
+  if(selected.locked?.target)return {origin:selected.locked.target,selection:selected.borrowed?'borrow':'conversation',expectedBinding:selected.locked.binding};
+  // A unique job can identify its platform even when a later restore
+  // prevents that job's old destination from overriding the defaults.
+  if(round.projectUnknown||work&&(!selected.after||(work.at??0)>selected.after))return;
+  if(!selected.after){
+   if(round.project)return {origin:'sshme',selection:'sshme'};
+   // A help or log session by itself does not establish a suitable
+   // test environment. Require the requested platform or a bound project.
+   if(platform&&round.personalRelation&&!round.personalStopped){
+    if(!observed)await this.preparePersonal(round);
+    const login=observed??round.resources.get('sshme')?.target;
+    if(login&&login.workVersion===round.personalRelation&&platform===login.platform)
+     return {origin:'sshme',selection:'sshme'};
+   }
+  }
+  const fallback=selected.fallback;
+  return {origin:fallback?.target??'testing',selection:fallback?.scope??'dedicated_default',expectedBinding:fallback?.binding};
+ }
+ // Separate read-only Host channel. No ToolRegistry lookup, provider load,
+ // new operation, bulk inventory or credential export, even on a cold client.
+ async workStatus(req:IncomingMessage,res:ServerResponse){
+  const denied=(reason:string)=>json(res,200,{status:'refused',reason,gui:false,canReplay:false});
+  try{
+   const auth=req.headers.authorization;
+   const ch=auth?.startsWith('Bearer ')?this.statusReaders.get(auth.slice(7)):undefined;
+   const round=ch?.turn;
+   if(req.method!=='POST'||!ch||!round?.work)return denied('expired_session');
+   const input=await readJson(req,512,3000);
+   if(!object(input)||Object.keys(input).some(k=>!['origin','operationId','intent','job','platform'].includes(k)))return denied('invalid_request');
+   const {origin,operationId,platform,job}=input;
+   const intent=input.intent==='test'||origin==='testing'?'test':origin==='sshme'?'assist':'maintain';
+   if(origin!=='testing'&&origin!=='sshme'&&!isSavedKey(origin)||
+      input.intent!==undefined&&input.intent!=='test'||intent!=='test'&&(platform!==undefined||job!==undefined)||
+      platform!==undefined&&platform!=='windows'&&platform!=='linux'||
+      job!==undefined&&(typeof job!=='string'||!/^[a-zA-Z0-9_.-]{1,48}$/.test(job))||
+      operationId!==undefined&&(typeof operationId!=='string'||!/^[a-f0-9-]{36}$/.test(operationId)))return denied('invalid_request');
+   const b=ch.binding,{task,scope,manager,engine,generation,projectIdentity}=b;
+   const open=()=>ch.turn===round&&!round.initializing&&!round.preparationFailure&&!round.settling&&
+    !round.needsChoice&&this.permissions(round).inspect&&!this.handoffs.has(key(scope,task));
+   const current=async()=>open()&&await b.current()&&open();
+   if(round.ready)await round.ready;
+   if(!await current())return denied('binding_changed');
+   const root=manager?.root??b.sshme?.root;
+   if(!root)return denied('target_unavailable');
+   await round.prepareProject?.();
+   if(!open()||round.projectUnknown)return denied('project_source_unverified');
+   const {row,unknown}=await this.readSafety(scope,task,root);
+   if(unknown||row.revoked||row.revoking||row.inFlight||!open())return denied('receipt_unavailable');
+   const revision=row.revision;
+   const ctx={root,scope,task,generation,engine,projectIdentity,projectRevision:round.project?.revision};
+   const pending=row.unresolved?await pendingWork(ctx,row.unresolved).catch(()=>undefined):[];
+   if(!pending)return denied('receipt_unavailable');
+   const original=pending.find(r=>r.origin===origin&&(!operationId||r.pending===operationId));
+   if(operationId&&!original&&pending.some(r=>r.pending===operationId))return denied('receipt_unavailable');
+   const reconcile=(ref:WorkReference)=>json(res,200,{status:'refused',reason:'reconcile_required',origin,operationId:ref.pending,
+    workRef:ref.workRef,dispatch:'unknown',canReplay:false,gui:false,
+    next:'Check only the original operation on the original machine. Never repeat it or switch targets.'});
+   // A fresh native turn intentionally starts without device resources.
+   // Inspect the pinned relationship without claiming this turn's login.
+   let personal:Awaited<ReturnType<RunnerManager['personalReceiptRoute']>>;
+   if((origin==='sshme'||!operationId&&!original)&&!round.resources.has('sshme')&&pending.some(r=>r.origin==='sshme')){
+    if(!round.personalRelation||round.personalStopped||round.personalFailure||
+       round.narrowing&&!await round.narrowing)return denied('receipt_unavailable');
+    personal=await b.sshme?.personalReceiptRoute(task,round.personalRelation).catch(()=>undefined);
+    if(!personal||!await current()||!personal.current()||row.revision!==revision)return denied('receipt_unavailable');
+    if(origin==='sshme'){
+     if(!original)return denied('receipt_unavailable');
+     if(!sameWorkTarget(ctx,targetId(personal),original))return denied('target_changed');
+     return reconcile(original);
+    }
+   }
+   let purpose:TestPlatform|undefined=platform;
+   let expectedBinding:string|undefined,history:WorkReference|undefined;
+   let sameChoice:(()=>Promise<boolean>)|undefined;
+   // A receipt is read against its original machine, even if a later
+   // selection changed. A fresh test must still resolve to that machine.
+   if(intent==='test'&&!original&&!operationId){
+    if(round.temporary||remoteInput(round.requestId).singleUse||round.personalRequest==='test')return denied('target_changed');
+    const stores=this.targetStores(ch,round);
+    if(!manager||!stores)return denied('selection_unavailable');
+    const targets=await readTargets(stores);
+    const known=platform&&chosenTest(targets,platform,job);
+    const choices=await findHistory(ctx,{intent,job,platform,after:known?.after});
+    if(choices.length>1)return denied('ambiguous_work');
+    if(choices[0]?.pending)return denied('reconcile_required');
+    purpose=testPurpose(platform,choices[0]);
+    const selected=known??chosenTest(targets,purpose,job);
+    if(!purpose&&needsTestPlatform(targets,selected,job))return denied('ambiguous_work');
+    if(!job&&targets[0].choices.some(c=>c.job&&c.platform===purpose))return denied('ambiguous_work');
+    const resolved=await this.resolveTestChoice(round,selected,choices[0],purpose,personal);
+    if(!resolved)history=choices[0];
+    const route=selectRoute(round,{intent,origin:resolved?.origin},history);
+    if('reason' in route||route.origin!==origin)return denied('target_changed');
+    expectedBinding=resolved?.expectedBinding;
+    const version=choiceVersion(targets),pins=round.connectionEpoch;
+    sameChoice=async()=>choiceVersion(await readTargets(stores))===version&&!!pins&&pins===round.connectionEpoch;
+   }
+   if(origin==='testing'){
+    await round.prepareTesting?.();
+   }else if(origin==='sshme'){
+    if(round.personalStopped||round.personalRequest==='test')return denied('target_changed');
+    await this.preparePersonal(round);
+    if(round.personalFailure)return denied(round.personalFailure);
+   }else if(!round.resources.has(origin))await this.prepareSaved(ch,round,origin);
+   const item=round.resources.get(origin),t=item?.target;
+   if(!item||!t)return denied(origin==='sshme'?'sshme_input_not_associated':'target_unavailable');
+   if(expectedBinding&&choiceBinding(targetId(t))!==expectedBinding||history&&!sameWorkTarget(ctx,targetId(t),history))
+    return denied('target_changed');
+   if(intent==='test'&&round.project&&(origin!=='sshme'||t.revision!==round.project.revision||t.runner.workdir!==round.project.workdir))
+    return denied('project_connection_unavailable');
+   if(purpose==='windows'&&!t.windows||purpose==='linux'&&t.platform==='macos')return denied('unsupported_environment');
+   const valid=async()=>await current()&&await (intent==='maintain'?t.validLogin?.():t.valid())&&
+    (origin!=='sshme'||intent!=='test'||!!manager&&!await manager.testingRestriction(task,'personal'))&&
+    round.resources.get(origin)===item&&!item.cancel.signal.aborted&&open();
+   const issue=intent==='test'?await manager?.testingRestriction(task,origin==='testing'?'dedicated':'personal',t.revision):undefined;
+   if(issue)return denied(issue);
+   if(!await valid())return denied('target_changed');
+   const unchanged=async()=>await valid()&&row.revision===revision;
+   if(original){
+    if(!sameWorkTarget(ctx,targetId(t),original))return denied('target_changed');
+    if(!await unchanged())return denied('binding_changed');
+    return reconcile(original);
+   }
+   if(operationId){
+    const receipt=await readOperation(root,scope,task,round.requestId,operationId);
+    if(!receipt||!('origin' in receipt)||receipt.origin!==origin||!await unchanged())return denied('receipt_unavailable');
+    return json(res,200,{...receipt,gui:false,next:'Receipt only. Never replay this action.'});
+   }
+   const route=t.nativeRoute?.();
+   if(!route)return denied('binding_changed');
+   const pendingHosts=new Set<string>();
+   // Rebinding or renaming the first login is not a second destination.
+   // Compare only Host-bound routes. Never request personal consent just
+   // to classify an unrelated machine or reload an old credential.
+   for(const other of pending){
+    if(other.origin==='testing')await round.prepareTesting?.();
+    else if(isSavedKey(other.origin)&&!round.resources.has(other.origin))await this.prepareSaved(ch,round,other.origin);
+    const previous=other.origin==='sshme'&&personal?personal:round.resources.get(other.origin)?.target;
+    const priorHost=previous&&('host' in previous?previous.host:previous.nativeRoute?.().host);
+    if(!previous||!priorHost||!sameWorkTarget(ctx,targetId(previous),other))return denied('receipt_unavailable');
+    if(priorHost.toLowerCase()===route.host.toLowerCase())return denied('reconcile_required');
+    pendingHosts.add(priorHost);
+   }
+   const {host,username,port}=route;
+   const pinned=intent==='test'&&!route.managed?await testAddress(route):undefined;
+   const address=pendingHosts.size?await independentAddress(host,pendingHosts,pinned):pinned;
+   if(sameChoice&&!await sameChoice()||!await unchanged()||personal&&!personal.current())return denied('binding_changed');
+   if(route.managed)return json(res,200,{status:'refused',reason:'managed_login_only',origin,intent,gui:false,canReplay:false,
+    next:'Only a managed login is known. Restore the normal entry or use a separately authorized login to this same machine. Never read settings credentials.'});
+   return json(res,200,{status:'observed',origin,intent,alias:t.alias,host,username,port,address,
+    login:'independent_required',gui:false,canReplay:false,
+    next:'Use the normal entry when available. Only with an independent authorized login, use native SSH, SCP or SFTP on this exact target for a new or confirmed unsent operation. Never replay unknown work or use shell GUI input. '+
+     (address?'Pin the checked address and keep the original host key identity. ':'')+
+     (intent==='test'?'':'Maintenance and files only. No project tests.')});
+  }catch(error){
+   const message=error instanceof Error?error.message:'';
+   return denied(['local_target','runner_offline','target_changed','testing_policy_unknown','receipt_unavailable','reconcile_required'].includes(message)?message:'status_unavailable');
+  }
  }
  async handle(req:IncomingMessage,res:ServerResponse){
   try{
@@ -664,7 +1288,10 @@ export class CoffeeTools {
    const round=ch?.turn;
    if(ch&&this.state(ch.binding.scope,ch.binding.task).revoked)
     return json(res,200,{...refused('permission_revoked'),matches:[]});
-   if(req.method!=='POST'||req.url!=='/coffee-tools'||!ch||!round||round.initializing||round.settling)return json(res,403,refused('expired_session'));
+   if(req.method!=='POST'||req.url!=='/coffee-tools'||!ch||!round)return json(res,403,refused('expired_session'));
+   if(round.ready)await round.ready;
+   if(ch.turn!==round||round.initializing||round.settling)return json(res,403,refused('expired_session'));
+   if(round.preparationFailure)return json(res,200,{...refused(round.preparationFailure),matches:[],connections:[]});
    const {tool,args,callId,supportsImages,modelKey,clientInstance}=await readJson(req,65536,5000);
    // Codex metadata comes only from the app-server callback. The Pi
    // extension reads its active model outside model-supplied arguments.
@@ -681,31 +1308,108 @@ export class CoffeeTools {
     !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(clientInstance)))return json(res,400,refused('invalid_request'));
    if(callId!==undefined&&(typeof callId!=='string'||!/^[a-f0-9]{64}$/.test(callId)))return json(res,400,refused('invalid_request'));
    const {scope,task,generation,engine,manager,sshme}=ch.binding;
-   const open=()=>ch.turn===round&&!round.settling;
+   const open=()=>ch.turn===round&&!round.preparationFailure&&!round.settling;
    if(!open()||!await ch.binding.current()||!open())return json(res,200,{...refused('binding_changed'),matches:[]});
+   const personalFailure=async(stale=false)=>{
+    let live;
+    try{live=await sshme?.hasLiveWorkSession?.(task);}
+    catch(error){
+     if(error instanceof UnconfirmedAssistanceRevocation)return {...refused('sshme_revocation_pending'),matches:[],
+      next:'Personal access is blocked. Restore storage writes and confirm revocation before restarting the Host.'};
+     round.personalFailure='sshme_preparation_failed';
+    }
+    if(!open())return {...refused('binding_changed'),matches:[]};
+    if(live===false||!live&&!round.personalFailure)return personalRequired();
+    if(stale)return {...refused('stale_handle'),matches:[],
+     next:'Search again with origin=sshme for this turn. Do not reuse the old handle or replay any action.'};
+    const reason=round.personalFailure??'sshme_input_not_associated';
+    return {...refused(reason),matches:[],next:reason==='sshme_attachment_changed'
+     ?'The attachment changed. Ask for a fresh upload, not a new connection.'
+     :'The connection is active but this input cannot use it. Do not request new credentials, retry this input or substitute a target.'};
+   };
    const root=manager?.root??sshme?.root;
-   const context=root&&!ch.binding.assistanceOnly?{root,scope,task,generation,engine}:undefined;
-   let turn:Resource,work:WorkReference|undefined;
+   const context=root&&!ch.binding.assistanceOnly?{root,scope,task,generation,engine,projectIdentity:ch.binding.projectIdentity,
+    get projectRevision(){return round.project?.revision;}}:undefined;
+   let job:string|undefined,borrowId:string|undefined;
+   let equivalent:Active['equivalent'];
+   let turn:Resource,work:WorkReference|undefined,route:WorkRoute,selectedBy:Active['selectedBy'];
    // Only a later user turn can clarify ambiguous work. A model-supplied
    // selector or an earlier handle cannot replace that clarification.
    if(round.needsChoice)return json(res,200,{...refused('ambiguous_work'),status:'needs_decision',matches:[],
      next:'Ask which work to continue and wait for the next user turn.'});
+   if(tool==='search'&&args?.query==='runner.select'||tool!=='search'&&ch.registry.describe(args?.handle,round.id)?.name==='runner.select'){
+    const entries=this.targetStores(ch,round);
+    if(!entries)return json(res,200,{...refused('selection_unavailable'),matches:[]});
+    const targets=await readTargets(entries).catch(()=>undefined);
+    if(!targets||!open()||!round.connectionEpoch)return json(res,200,{...refused('selection_unavailable'),matches:[]});
+    const active={turn:round.id,target:choiceVersion(targets),mode:'control' as const,callId,
+     current:async()=>open()&&!!round.connectionEpoch&&await ch.binding.current()&&open()&&!!round.connectionEpoch};
+    const invoke=invocation(engine,selectTestTarget.name,selectTestTarget.inputSchema.required);
+    if(tool==='search'){
+     const result=ch.registry.search(args,active);
+     for(const match of result.matches)Object.assign(match,{invoke});
+     return json(res,200,result);
+    }
+    if(tool!==invoke?.tool)return json(res,200,{...refused('wrong_capability'),invoke});
+    return json(res,200,await ch.registry.call(args,active));
+   }
+   let selection:Active['selectedBy'],purpose:TestPlatform|undefined;
    if(tool==='search'){
-    if(!object(args)||Object.keys(args).some(k=>!['query','limit','origin','intent','resume'].includes(k))||
+    if(!object(args)||Object.keys(args).some(k=>!['query','limit','origin','intent','resume','target','job','platform','equivalent'].includes(k))||
        typeof args.query!=='string'||!args.query.trim()||args.query.length>256||
+       args.job!==undefined&&(typeof args.job!=='string'||!/^[a-zA-Z0-9_.-]{1,48}$/.test(args.job))||
+       args.platform!==undefined&&args.platform!=='windows'&&args.platform!=='linux'||
+       args.equivalent!==undefined&&(!isSavedKey(args.equivalent)||args.query!=='runner.exec'||args.intent!=='test'||
+        !args.job||!args.platform||args.origin!==undefined||args.target!==undefined||args.resume!==undefined&&args.resume!=='auto')||
        args.resume!==undefined&&(typeof args.resume!=='string'||args.resume!=='auto'&&!/^[a-f0-9-]{36}$/.test(args.resume))||
        args.origin!==undefined&&args.origin!=='testing'&&args.origin!=='sshme'||
-       args.intent!==undefined&&args.intent!=='test'&&args.intent!=='assist'||
+       args.target!==undefined&&(args.origin!==undefined||args.intent==='assist'||!isSavedKey(args.target)&&
+         (args.resume!==undefined||typeof args.target!=='string'||!/^T[1-8]$/.test(args.target)))||
+       args.intent!==undefined&&args.intent!=='test'&&args.intent!=='assist'&&args.intent!=='maintain'||
        args.limit!==undefined&&(!Number.isInteger(args.limit)||Number(args.limit)<1||Number(args.limit)>5))
      return json(res,200,{...refused('invalid_query'),matches:[]});
-    if(args.resume!==undefined){
-     const choices=context?await findWork(context,args.resume,{origin:args.origin,intent:args.intent}).catch(()=>undefined):[];
+    if(args.query==='connections'&&!args.target&&!args.resume&&!args.origin&&!args.intent)
+     return await this.savedTargets(ch,round,entries=>json(res,200,{matches:[],connections:entries.map(({scope,row})=>{
+      const {target,name,platform,host,port,username}=row;
+      return name?{target,name,platform,scope}:{target,host,port,username,platform};
+     })}));
+    if(args.intent!=='maintain')await round.prepareProject?.();
+    if(!open())return json(res,200,{...refused('binding_changed'),matches:[]});
+    // Only a stable saved version may narrow a continuation. T labels
+    // resolve against this submission for new operations only.
+    const named=args.target as TemporaryKey|SavedKey|undefined;
+    const requested:Partial<WorkRoute>={intent:args.intent,origin:named&&!isSavedKey(named)?round.aliases?.get(named)??named:named??args.origin};
+    job=args.job;
+    // Preparing files for a new test follows that test. Resuming a file
+    // operation instead uses the original file receipt and destination.
+    const file=args.query==='runner.transfer'&&args.resume!==undefined,platform=args.platform,resume=args.resume;
+    const implicit=!requested.origin&&(!resume||resume==='auto')&&!round.temporary&&!file&&
+     round.personalRequest!=='test'&&!(round.ready&&remoteInput(round.requestId).singleUse);
+    // A platform narrows automatic continuation to test history before
+    // checking for ambiguity. Leave bare continuations open to other work.
+    if(implicit&&round.work&&!requested.intent&&(!resume&&!round.personalRequest||resume==='auto'&&platform))
+     requested.intent='test';
+    const entries=implicit&&requested.intent==='test'?this.targetStores(ch,round):undefined;
+    let targets=entries?await readTargets(entries).catch(()=>undefined):undefined;
+    if(entries&&!targets)return json(res,200,{...refused('selection_unavailable'),matches:[]});
+    const known=targets&&platform&&chosenTest(targets,platform,job);
+    const history=resume==='auto'||!resume&&!requested.origin&&requested.intent==='test'&&!!(job||platform)&&!file;
+    if(args.resume!==undefined||history){
+     const select=async()=>{
+      if(!context)return [];
+      if(history&&(file||requested.intent==='test'||job)){
+       return findHistory(context,{...requested,job,platform:file?undefined:platform,file,after:known?.after});
+      }
+      if(resume==='auto'&&!requested.intent&&!requested.origin)return continuationChoices(context,requested);
+      return findWork(context,resume as string,requested);
+     };
+     const choices=await select().catch(()=>undefined);
      if(!open()||!await ch.binding.current()||!open())return json(res,200,{...refused('binding_changed'),matches:[]});
      if(!choices)return json(res,200,{...refused('receipt_unavailable'),matches:[]});
-     if(!choices.length)return json(res,200,{...refused('work_not_found'),matches:[],
-      next:'Ask which work to continue. Do not select another device or start a new operation.'});
      if(choices.length>1){
-      const personal=!!sshme?.hasAssociation(task,round.requestId)||!!await round.resources.get('sshme')?.target?.valid();
+      const personal=choices.some(ref=>ref.origin==='sshme')&&!round.personalStopped&&(
+       !!sshme?.hasAssociation(task,round.requestId)||!!await round.resources.get('sshme')?.target?.valid()||
+       !!round.personalRelation&&round.personalRelation===await sshme?.relationVersion(task).catch(()=>undefined));
       if(!open()||!await ch.binding.current()||!open())return json(res,200,{...refused('binding_changed'),matches:[]});
       round.needsChoice=true;
       return json(res,200,{...refused('ambiguous_work'),status:'needs_decision',matches:[],
@@ -713,77 +1417,198 @@ export class CoffeeTools {
        next:'Ask the user which work to continue. Do not act or choose by recency.'});
      }
      work=choices[0];
+     job=work?.job||job;
+     if(work?.pending)return json(res,200,{...refused('reconcile_required'),matches:[],workRef:work.workRef,operationId:work.pending,
+      next:'Check the original receipt before continuing. Never repeat an uncertain operation.'});
     }
-    const borrowed=round.mixed&&round.requestId.startsWith('web-sshme-work-test-');
-    const origin=work?.origin??args.origin??(args.intent==='test'?(borrowed?'sshme':'testing'):args.intent==='assist'?'sshme':round.primary);
-    if(origin!=='testing'&&origin!=='sshme')return json(res,200,{...refused('invalid_query'),matches:[]});
-    if(work?.origin==='sshme'&&work.intent!==(borrowed?'test':'assist'))
-     return json(res,200,{...refused('intent_not_authorized'),matches:[],
-      next:'The original personal purpose requires a matching user confirmation. Never substitute another target.'});
-    if(args.intent!==undefined&&args.intent!==(origin==='sshme'&&!borrowed?'assist':'test'))
-     return json(res,200,{...refused('intent_not_authorized'),matches:[]});
-    // Only the page-associated input can prepare a continuous grant. Two
-    // concurrent searches share the same one-use proof, never a retry.
-    if(origin==='sshme'){
-     const prepare=round.preparePersonal;
-     if(prepare){
-      delete round.preparePersonal;
-      round.preparing=prepare().catch(()=>{});
-     }
-     await round.preparing;
+    // A bare continuation identifies the activity before its intent is
+    // known. Exact receipts never enter implicit target selection.
+    purpose=testPurpose(platform,work);
+    if(implicit&&!requested.intent&&work?.fact&&work.intent==='test'&&purpose){
+     const stores=this.targetStores(ch,round);
+     targets=stores&&await readTargets(stores).catch(()=>undefined);
+     if(stores&&!targets)return json(res,200,{...refused('selection_unavailable'),matches:[]});
+     if(!open()||!await ch.binding.current()||!open())return json(res,200,{...refused('binding_changed'),matches:[]});
+     requested.intent='test';
     }
+    const selectedTest=known&&args.job===job?known:targets&&chosenTest(targets,purpose,job);
+    if(!work&&resume&&!selectedTest?.locked&&!selectedTest?.after)return json(res,200,{...refused('work_not_found'),matches:[],
+     next:'Ask which work to continue. Do not select another device or start a new operation.'});
+    if(!purpose&&targets&&needsTestPlatform(targets,selectedTest,job))
+     return json(res,200,{...refused('platform_required'),matches:[],
+      next:'Specify the test platform (windows or linux) so the correct saved choice can be used.'});
+    const resolved=selectedTest&&await this.resolveTestChoice(round,selectedTest,work,purpose);
+    if(resolved){
+     work=undefined;requested.origin=resolved.origin;selection=resolved.selection;
+     borrowId=selectedTest?.locked?.borrowId;
+    }
+    const choice=selectRoute(round,requested,work);
+    if('reason' in choice)return json(res,200,{...choice,matches:[]});
+    route=choice;
+    selectedBy=selection??(work?'receipt':named?'named':args.origin||args.intent==='assist'?'explicit':
+     round.personalRequest?'request':round.project?'personal_project':'dedicated_default');
+    const {origin}=route;
+    if(isSavedKey(origin)&&!round.resources.has(origin)){
+     await this.prepareSaved(ch,round,origin);
+     if(!open()||!round.resources.has(origin))return json(res,200,{...refused('target_changed'),matches:[]});
+    }
+    if(origin!=='testing'&&origin!=='sshme'&&!isSavedKey(origin)&&!round.temporary?.includes(origin))
+     return json(res,200,{...refused('temporary_target_expired'),matches:[]});
+    // Preparation validates the actual input and relationship. A page
+    // hint, saved login, or work reference cannot supply that proof.
+    if(origin==='testing'){
+     try{await round.prepareTesting?.();}
+     catch{return json(res,200,{...refused('target_changed'),matches:[]});}
+    }
+    if(origin==='sshme')await this.preparePersonal(round);
     const selected=round.resources.get(origin);
-    if(!selected)return json(res,200,origin==='sshme'?personalRequired():{...refused('target_unavailable'),matches:[]});
-    if(work&&(!context||!sameWorkTarget(context,targetId(selected.target),work)||work.intent!==selected.intent))
+    if(resolved?.expectedBinding&&(!selected?.target||choiceBinding(targetId(selected.target))!==resolved.expectedBinding))
+     return json(res,200,{...refused('target_changed'),matches:[],next:'The selected login changed. Select a current login. Do not substitute.'});
+    if(origin==='sshme'&&route.intent==='test'&&round.personalRequest!=='test'){
+     const project=round.project;
+     if(project&&(!selected?.target||selected.target.revision!==project.revision||selected.target.runner.workdir!==project.workdir))
+      return json(res,200,{...refused('project_connection_unavailable'),matches:[],
+       next:'The personal project is unavailable. Never use another copy.'});
+     if(!manager||!project&&!round.personalRequest&&!round.personalRelation&&!sshme?.resumableTasks?.().includes(task))
+      return json(res,200,{...refused('intent_not_authorized'),matches:[]});
+    }
+    if(!selected)return json(res,200,origin==='sshme'?await personalFailure():{...refused('target_unavailable'),matches:[]});
+    if(work&&(!context||!sameWorkTarget(context,targetId(selected.target),work)))
      return json(res,200,{...refused('target_changed'),matches:[],next:'The original target has changed. Do not redirect this work.'});
     turn=selected;
+    if(isSavedKey(args.equivalent)){
+     const blocked=(reason:string)=>json(res,200,{...refused(reason),matches:[]});
+     const original=selected.target,to=args.equivalent;
+     if(selectedTest?.locked||round.personalRequest==='test')return blocked('target_locked');
+     if(!original||!manager||!targets||!ch.binding.projectIdentity||!platform||!job||round.projectUnknown||
+        origin!=='testing'&&!isSavedKey(origin)||origin===to)return blocked('equivalence_unverified');
+     const issue=await manager.testingRestriction(task,origin==='testing'?'dedicated':'personal',original.revision);
+     if(issue!=='runner_busy')return blocked(issue??'equivalence_unverified');
+     if(!round.resources.has(to))await this.prepareSaved(ch,round,to);
+     const candidate=round.resources.get(to);
+     if(!candidate?.target||!open()||!await candidate.target.validLogin?.())return blocked('target_changed');
+     if(original.platform!==platform||candidate.target.platform!==platform)return blocked('equivalence_unverified');
+     const request={from:origin,to,originalRevision:original.revision,targetRevision:candidate.target.revision,
+      job,platform,projectIdentity:ch.binding.projectIdentity} as const;
+     const proof=await manager.equivalentTest(task,request);
+     if(!proof)return blocked('equivalence_unverified');
+     equivalent={...request,...proof,version:choiceVersion(targets)};
+     work=undefined;selection=selectedBy='equivalent';turn=candidate;route={intent:'test',origin:to};
+    }
    }else{
-    if(tool==='call'&&engine==='codex'&&!ch.binding.assistanceOnly)return json(res,200,refused('wrong_capability'));
     if(tool!=='call'&&(typeof tool!=='string'||!Object.hasOwn(operationNames,tool)))return json(res,400,refused('invalid_request'));
     // A call can only use the binding captured by its own search. Never
     // look up another origin based on call arguments or the last search.
     const choice=ch.registry.selection(args?.handle);
-    const selected=choice&&round.resources.get(choice.origin);
+    // A retired Work handle says nothing about whether the personal login
+    // now needs confirmation. Only a lookup for the current turn can tell.
+    if(choice?.round&&choice.round!==round.id)return json(res,200,refused('stale_handle'));
+    const selected=choice&&round.resources.get(choice.route.origin);
     if(!choice||!selected||selected.id!==choice.id)
-     return json(res,200,choice?.origin==='sshme'?personalRequired():refused('stale_handle'));
+     return json(res,200,choice?.route.origin==='sshme'?await personalFailure(true):refused('stale_handle'));
     turn=selected;
+    route=choice.route;job=choice.job;selectedBy=choice.selectedBy;borrowId=choice.borrowId;equivalent=choice.equivalent;
+    if(equivalent&&context){
+     const facts=await findHistory(context,{job,intent:'test',platform:equivalent.platform}).catch(()=>undefined);
+     if(!facts)return json(res,200,refused('receipt_unavailable'));
+     const unknown=facts.find(fact=>fact.pending);
+     if(unknown)return json(res,200,{...refused('reconcile_required'),workRef:unknown.workRef,operationId:unknown.pending});
+    }
    }
    const personal=turn.origin==='sshme';
-   const attached=()=>open()&&!round.needsChoice&&round.resources.get(turn.origin)===turn&&!turn.cancel.signal.aborted;
-   const live=async()=>attached()&&await ch.binding.current()&&attached();
-   const loan=personal&&turn.intent==='test';
-   const current=async()=>await live()&&(!turn.target||await turn.target.valid())&&
+   const namedSSH=turn.origin!=='testing'&&!personal;
+   const scopedChoice=selectedBy==='conversation'||selectedBy==='project'||selectedBy==='account'||selectedBy==='borrow';
+   const attached=()=>open()&&!round.needsChoice&&(!scopedChoice||!!round.connectionEpoch)&&
+    round.resources.get(turn.origin)===turn&&!turn.cancel.signal.aborted;
+   const loanCurrent=async()=>{
+    if(!borrowId)return true;
+    const local=this.targetStores(ch,round)?.[0];
+    return !!local&&await local.store.testChoices(local.project)
+     .then(view=>view.choices.some(c=>c.job===job&&c.borrowId===borrowId),()=>false);
+   };
+   const equivalentCurrent=async()=>{
+    if(!equivalent)return true;
+    const stores=this.targetStores(ch,round),prior=round.resources.get(equivalent.from)?.target;
+    if(!manager||!stores||!prior||prior.revision!==equivalent.originalRevision||
+       turn.target?.revision!==equivalent.targetRevision)return false;
+    const settings=await readTargets(stores).catch(()=>undefined);
+    if(!settings||choiceVersion(settings)!==equivalent.version)return false;
+    if(equivalent.from==='testing'){
+     if((await manager.boundTarget(task).catch(()=>undefined))?.revision!==prior.revision)return false;
+    }else if(!await prior.validLogin?.())return false;
+    return (await manager.equivalentTest(task,equivalent))?.proof===equivalent.proof;
+   };
+   const live=async()=>attached()&&await ch.binding.current()&&await loanCurrent()&&await equivalentCurrent()&&attached();
+   const maintaining=route.intent==='maintain';
+   const loan=personal&&route.intent==='test';
+   const asProject=loan&&round.personalRequest!=='test'&&!!round.project;
+   const namedDesktop=isSavedKey(turn.origin)&&!maintaining&&turn.target?.windows&&ch.provider?.savedWindows===true;
+   const runnerOnly=namedSSH&&!namedDesktop||loan&&!asProject&&round.personalRequest!=='test';
+   const current=async()=>await live()&&(!turn.target||await (maintaining?turn.target.validLogin?.()??false:turn.target.valid()))&&
     (!loan||!!manager&&!await manager.testingRestriction(task,'personal'))&&attached();
-   const issue=loan?await manager?.testingRestriction(task,'personal'):personal?undefined:(await manager?.testingRestriction(task,'dedicated',turn.target?.revision)??(turn.invalidTestingConfig?'testing_config_invalid':undefined));
-   if(!await (issue?live():current()))return json(res,200,personal?personalRequired():{...refused('binding_changed'),matches:[]});
+   const issue=maintaining?undefined:loan||namedSSH?await manager?.testingRestriction(task,'personal',isSavedKey(turn.origin)?turn.target?.revision:undefined):personal?undefined:(await manager?.testingRestriction(task,'dedicated',turn.target?.revision)??(turn.invalidTestingConfig?'testing_config_invalid':undefined));
+   if(!await (issue?live():current()))return json(res,200,personal?await personalFailure():{...refused('binding_changed'),matches:[]});
+   const wantsDesktop=tool==='search'?ch.registry.requestsDesktop(args.query):
+    ch.registry.describe(args?.handle,turn.id)?.name.startsWith('desktop.');
+   if(!issue&&!runnerOnly&&wantsDesktop){
+    if(tool==='search')await turn.prepareDesktop?.();
+    if(turn.checkLimit&&turn.desktop){
+     const limit=ch.provider?.viewOnly?'view':await manager?.desktopLimit(key(scope,task),'control',false).catch(unavailableDesktopLimit);
+     if(limit!==turn.desktopMode)void this.detachDesktop(ch,turn);
+     else delete turn.checkLimit;
+    }
+   }
    const desktopMode=!issue&&turn.desktop&&await turn.desktop.current()?turn.desktopMode:'disabled' as const;
    if(!attached())return json(res,200,refused('binding_changed'));
-   const route={origin:turn.origin,intent:turn.intent};
-   const owner=root?{root,scope,task,generation,engine,requestId:round.requestId,clientInstance,
-    work:context?route:undefined,selection:round.mixed?{round:round.id,...route}:undefined}:undefined;
+   const change=equivalent?{from:equivalent.from,to:equivalent.to,reason:'runner_busy'}:undefined;
+   const label=namedSSH?{origin:isSavedKey(turn.origin)?'saved':'temporary',intent:route.intent,target:turn.origin,change}:
+     asProject?{...route,project:'personal',workdir:round.project!.workdir}:route;
+   const owner=root?{root,scope,task,generation,engine,job,borrowed:selectedBy==='borrow'||personal&&round.personalRequest==='test',
+    projectIdentity:ch.binding.projectIdentity,projectRevision:maintaining?undefined:context?.projectRevision,requestId:round.requestId,clientInstance,
+    work:context?{...route,round:round.work?round.id:undefined,group:round.routeGroup}:undefined}:undefined;
    const desktopIdentity=ch.provider instanceof DesktopReleases?ch.provider.current():undefined;
-   const active={owner,desktopMode,desktopIdentity,assistance:personal,workRef:work?.workRef,turn:turn.id,target:targetId(turn.target),callId,mode:'control' as const,current};
+   const active={owner,desktopMode,desktopIdentity,route,selectedBy,borrowId,equivalent,
+    testPlatform:route.intent==='test'?purpose:undefined,
+    workRef:work?.fresh?undefined:work?.workRef,turn:turn.id,target:targetId(turn.target),callId,mode:'control' as const,current};
    const policy=this.permissions(round);
-   const allowed=(name:string)=>name==='runner.inspect'?policy?.inspect===true:
+   const allowed=(name:string)=>runnerOnly&&!name.startsWith('runner.')?false:name==='runner.inspect'?policy?.inspect===true:
     !name.startsWith('desktop.')||policy?.desktop===true;
    if(tool==='search'){
-    if(work?.pending)return json(res,200,{...refused('reconcile_required'),matches:[],workRef:work.workRef,
-     next:'Check the original receipt before continuing. Never repeat an uncertain operation.'});
+    if(namedSSH&&runnerOnly&&desktopQuery(args.query)&&!maintaining){
+     const reason=!turn.target?.windows?'unsupported_environment':!isSavedKey(turn.origin)?'reusable_login_required':
+      !ch.provider?'provider_unavailable':'provider_unsupported_target';
+     return json(res,200,{...refused(reason),...label,matches:[],layer:'provider',
+      next:reason==='reusable_login_required'?'This login is single-use. A reusable Windows login on this target is required.':
+       'GUI unavailable for this target. Keep SSH and files on the same machine. Never simulate input in a shell.'});
+    }
+    if(!ch.provider&&!runnerOnly&&desktopQuery(args.query))return json(res,200,{
+     ...refused('provider_unavailable'),...label,layer:'provider',matches:[],next:'Desktop is unavailable. Do not use shell input or change machines.'});
     const result=ch.registry.search({query:args.query,limit:args.limit},active);
     const reader=this.releases?.current('runner.inspect');
     for(const match of result.matches){
-     Object.assign(match,route);
-     if(work)Object.assign(match,{workRef:work.workRef});
+     Object.assign(match,label,{invoke:invocation(engine,match.name,match.inputSchema.required),selectedBy});
+     if(selection)Object.assign(match,{selection,locked:selection==='conversation'||selection==='borrow',job});
+     if(change)Object.assign(match,{requiresInputs:true,next:'Explain the original machine, busy reason and verified replacement to the user. Supply the attested project inputs.'});
+     if(maintaining&&match.name==='runner.exec'){
+      match.description='Read status or logs only. POSIX: hostname, uptime, df -h, tail -n 50 /var/log/app.log, systemctl is-active SERVICE. Windows: hostname, Get-Service -Name SERVICE, Get-Content -LiteralPath C:\\Logs\\app.log -Tail 50. No inputs, tests or shell expressions.';
+     }else if(match.name==='runner.exec'&&round.project&&!personal){
+      Object.assign(match,{project:'personal',requiresInputs:true});
+      match.description+=' The project is on the personal computer. List its relative source inputs to run a verified copy.';
+     }
+     if(work&&!work.fresh)Object.assign(match,{workRef:work.workRef});
+     if(work?.fact)Object.assign(match,{selection:'history',job:work.job||undefined,platform:work.platform||undefined});
      if(reader&&match.name===reader.id)Object.assign(match,{implementation:reader.version});
      if(turn.lease&&match.name.startsWith('desktop.'))Object.assign(match,{implementation:ch.provider?.version});
     }
     return json(res,200,{...result,matches:result.matches.filter(match=>allowed(match.name))});
    }
-   if(tool!=='call'){
-    if(typeof tool!=='string'||!Object.hasOwn(operationNames,tool))return json(res,400,refused('invalid_request'));
-    const capability=ch.registry.describe(args?.handle,turn.id);
-    if(!capability||operationNames[tool as keyof typeof operationNames]!==capability.name)
-     return json(res,200,refused('wrong_capability'));
+   if(tool!=='call'||engine==='codex'&&!ch.binding.assistanceOnly){
+    const capability=ch.registry.describe(args?.handle,turn.id,true);
+    if(!capability||operationNames[tool as keyof typeof operationNames]!==capability.name){
+     const invoke=capability&&invocation(engine,capability.name,capability.required);
+     return json(res,200,{...refused('wrong_capability'),invoke,
+      next:invoke?'Use '+invoke.name+' with this handle and arguments. Nothing was sent.':'Search for the current capability again.'});
+    }
    }
    const cancel=new AbortController();
    res.once('close',()=>cancel.abort());
@@ -792,9 +1617,9 @@ export class CoffeeTools {
    // when a provider omits metadata or supplies a conflicting label.
    const device=turn.target&&name?.startsWith('desktop.')?
     {purpose:turn.target.purpose,alias:turn.target.alias,revision:turn.target.revision.slice(0,12)}:undefined;
-   const decline=(reason:string)=>json(res,200,{...refused(reason),...device,...route});
+   const decline=(reason:string)=>json(res,200,{...refused(reason),...device,...label});
    if(name&&!allowed(name))return decline('provider_unavailable');
-   if(issue&&name&&name!=='work.report')return json(res,200,{...refused(issue),...route,...device,purpose:turn.origin,next:testingGuidance[issue]});
+   if(issue&&name&&name!=='work.report')return json(res,200,{...refused(issue),...label,...device,layer:'policy',purpose:label.origin,next:testingGuidance[issue]});
    const visualSteps=name==='desktop.run'&&Array.isArray(args?.arguments?.steps)?
     args.arguments.steps.filter((step:any)=>step?.frame!==undefined||['click','doubleClick','drag'].includes(step?.op)||
      ch.binding.assistanceOnly&&['x','y','toX','toY'].some(k=>step?.[k]!==undefined)):[];
@@ -805,6 +1630,7 @@ export class CoffeeTools {
    const observation=name==='desktop.inspect'?Symbol():undefined;
    if(observation){turn.observation=observation;delete turn.frame;}
    const signals=[turn.cancel.signal,cancel.signal];
+   if(name?.startsWith('desktop.')&&turn.desktopCancel)signals.push(turn.desktopCancel.signal);
    if(visualSteps.length&&client)signals.push(client.retired.signal);
    const state=this.state(scope,task);
    state.inFlight++;state.revision++;
@@ -847,7 +1673,7 @@ export class CoffeeTools {
    if(observation&&turn.observation===observation&&turn.lease?.identity===desktopIdentity&&
       output.status==='observed'&&typeof output.frame==='string'&&output.image)
     turn.frame=output.frame;
-   json(res,200,{...output,...device,...route,canReplay:false});
+   json(res,200,{...output,...device,...label,...(namedSSH?{purpose:label.origin}:{}),canReplay:false});
   }catch{if(!res.headersSent&&!res.destroyed)json(res,409,refused('request_failed'));}
  }
 }

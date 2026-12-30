@@ -2,6 +2,15 @@ import { describe, expect, it } from "vitest";
 import { decodeClientFrame, decodeServerFrame, encodeFrame, MAX_FRAME_BYTES } from "../src/shared/protocol.js";
 
 describe("PI Coffee wire protocol", () => {
+  it("keeps an optional relationship hint limited to ordinary Web text",()=>{
+    const frame={v:1 as const,type:"prompt" as const,requestId:"web-plain",text:"HI",sshmeRelation:crypto.randomUUID()};
+    expect(decodeClientFrame(encodeFrame(frame))).toEqual(frame);
+    for(const override of [{requestId:'web-sshme-continue-old'},{requestId:'web-temporary-claim'},
+      {text:'/sshme read'},{sshmeRelation:'bad'},{text:'read\n\n[已上传到工作目录的文件]\n- file'},
+      {images:[{type:'image',mimeType:'image/png',data:'YWJj'}]}]){
+      expect(()=>decodeClientFrame(JSON.stringify({...frame,...override}))).toThrow();
+    }
+  });
   it("round-trips a prompt frame through the public codec", () => {
     const frame = {
       v: 1 as const,

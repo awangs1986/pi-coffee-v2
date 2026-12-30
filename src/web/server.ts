@@ -23,6 +23,7 @@ import {GitHubOAuth,type GitHubOAuthOptions} from './github-oauth.js';
 import { USER_HEADER,ACTOR_HEADER } from "../shared/identity.js";
 import {clientAddress} from './client-address.js';
 import type { GiteaAuth } from "./auth.js";
+import {isWorkConnectionAction,readRunnerInput} from '../shared/runner-input.js';
 import { readJson, json, parseRequestTarget } from "../shared/http.js";
 import { Identity, IdentityUnavailableError, type IdentityOptions, type UserRoute } from "./identity.js";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -767,8 +768,13 @@ export class WebServer {
         if(method === "POST" && (this.identity ? !this.identity.originAllowed(request) : this.auth ? !this.auth.originAllowed(request) : request.headers.origin !== `${this.scheme}://${request.headers.host}`)) {json(response,403,{error:"Invalid origin"});return;}
         const write=method!=='GET'||path.endsWith('/retry');
         if(write&&this.rejectMaintenance(response))return;
-        const input=method==='POST'?await readJson(request,path==='/api/sshme'?1024*1024:65536):undefined;
+        const input=method!=='POST'?undefined:path==='/api/runners'?await readRunnerInput(request):
+          await readJson(request,path==='/api/sshme'?1024*1024:65536);
         const expected=request.headers['x-coffee-expected-scope'];
+        if(path==='/api/runners'&&isWorkConnectionAction(input?.action)&&(session||principal)&&
+           expected!==encodeURIComponent(session?'gitea-'+session.id:principal!.user)){
+          json(response,409,{error:'temporary_target_scope_changed'});return;
+        }
         if(path==='/api/workspace'&&typeof input?.action==='string'&&input.action.startsWith('github_')&&
           expected!==undefined&&expected!==encodeURIComponent(session?'gitea-'+session.id:principal?.user??this.defaultUser??'')){
           json(response,409,{error:'账号已改变，请重新打开 GitHub 仓库选择器。'});return;
@@ -779,8 +785,12 @@ export class WebServer {
         if(!decision.forward){json(response,decision.status,{error:decision.error});return;}
         // Reading the body or consulting the handler may outlive a logout,
         // expiry or route change. Never fall back to the default Host on loss.
-        if ((session && !(await this.identity!.authorize(request))) ||
-            (principal && this.auth!.principalOf(request)?.user !== principal.user)) {
+        const current=session ? await this.identity!.authorize(request) : undefined;
+        const live=principal ? this.auth!.principalOf(request) : undefined;
+        if (session && (!current || current.id!==session.id || current.login!==session.login ||
+              current.route.user!==session.route.user || current.route.hostUrl!==session.route.hostUrl ||
+              current.route.hostToken!==session.route.hostToken) ||
+            principal && (!live || live.user!==principal.user || live.session!==principal.session)) {
           json(response,401,{error:"Login required"});return;
         }
         const route=session?.route ?? {hostUrl:this.hostUrl,hostToken:this.hostToken ?? "",user:principal?.user ?? this.defaultUser};

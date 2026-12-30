@@ -37,6 +37,7 @@ import type {GiteaBackupJob} from './gitea-backup.js';
 import type {BackupJobRunner,BackupInventoryConnection} from './backup-job-runner.js';
 import {QueueStore} from './queue-store.js';
 import {isTranscriptEvent} from '../../public/display-events.js';
+import {isWorkConnectionAction,readRunnerInput,remoteInput} from '../shared/runner-input.js';
 import {parseRequestTarget} from '../shared/http.js';
 import {compactEntry,compactEvent} from "./conversation-projection.js";
 import {canLoadLegacyMishu,MishuStateError} from './mishu-state.js';
@@ -58,6 +59,9 @@ import {ConversationIndex,ConversationIndexError} from "./conversation-index.js"
 import {takeoverId,type TakeoverState} from "./takeover.js";
 
 import type { RunnerManager } from "./runners.js";
+import {connectionSettings,PendingConnectionCleanup} from './work-connections.js';
+import {editTarget,readTargets,summarizeTargets} from './test-targets.js';
+import {connectionIdentity,assistanceWorkspace,ExpiredAssistancePage,UnconfirmedAssistanceRevocation} from './sshme-continuity.js';
 import { createHash, randomUUID } from "node:crypto";
 import { SkillManager, type SkillManagerOptions } from "./skills.js";
 import { capabilitiesFor } from "../shared/protocol.js";
@@ -343,12 +347,11 @@ export class HostServer {
     this.pluginPolicy=new PluginPolicy(options.pluginPolicyFile);
     this.coffee=new CoffeeTools(options.desktopProvider,options.toolReleases,this.pluginPolicy);
     this.detachWithdrawal=options.desktopProvider?.subscribe?.((binding,notice)=>{
-      if(binding.target.purpose!=='testing')return;
       const {scope,task,generation}=binding;
       void this.slots.get(hostScope(scope))?.then(async slot=>{
         const current=await this.desktopReceiptBinding(slot,task);
         if(current&&current.binding.scope===scope&&current.binding.generation===generation&&
-           binding.target.revision===current.binding.target.revision)
+           binding.target.purpose===current.binding.target.purpose&&binding.target.revision===current.binding.target.revision)
           slot.registry.get(task)?.desktopStopped(notice);
       }).catch(()=>{ /* The private receipt remains available on reconnect. */ });
     });
@@ -384,6 +387,13 @@ export class HostServer {
     };
     const handleRequest = (request:IncomingMessage, response:import("node:http").ServerResponse) => {
       if(this.closing){json(response,503,{error:"Host is stopping"});return;}
+      if(request.url==='/work-status'&&['127.0.0.1','::1','::ffff:127.0.0.1'].includes(request.socket.remoteAddress??'')){
+        if(this.rejectMaintenance(response))return;
+        const operation=this.coffee.workStatus(request,response);
+        this.apiOperations.add(operation);
+        void operation.finally(()=>this.apiOperations.delete(operation));
+        return;
+      }
       if(request.url?.startsWith("/api/")) {
         const mutating=request.method!=='GET'||request.url.endsWith('/retry');
         if(mutating)this.mutatingRequests++;
@@ -979,7 +989,7 @@ export class HostServer {
         // The provider read can outlive the grant, device or task generation.
         const current=await this.desktopReceiptBinding(slot,id);
         if(current?.key!==access.key){json(res,404,{error:'Desktop receipt unavailable'});return;}
-        json(res,200,{conversationId:id,binding:access.key,receipt:snapshot?publicDesktopReceipt(snapshot):null});
+        json(res,200,{conversationId:id,binding:access.key,receipt:snapshot?{...publicDesktopReceipt(snapshot),purpose:access.binding.target.purpose}:null});
       }catch{json(res,503,{error:'Desktop receipt unavailable'});}
       return;
     }
@@ -1054,12 +1064,18 @@ export class HostServer {
       return;
     }
     if(req.url === "/api/revoke-files" && req.method === "POST") {
-      slot.sshme?.revokeAssistance();
+      // A failed disk revocation must not leave transfers or temporary
+      // credentials live. The gateway will retry an unacknowledged logout.
+      slot.registry.invalidateAdmissions();
+      this.coffee.revokeTemporary(user??'');
+      const failed=await slot.sshme?.revokeAssistance().then(()=>false,()=>true);
       await this.coffee.revalidate(user??'');
       for(const [grant,target] of this.transferTargets)if(await target.slot===slot){
         await this.transfer?.revoke(grant);this.transferTargets.delete(grant);
       }
-      json(res,200,{ok:true});return;
+      if(failed)json(res,503,{error:'sshme_revocation_pending'});
+      else json(res,200,{ok:true});
+      return;
     }
     if (req.url === '/api/release' && req.method === 'GET') {
       const monitorDirectory = this.options.diskBackupStatusDir;
@@ -1126,8 +1142,50 @@ export class HostServer {
       if(req.method!=="POST"){json(res,405,{error:"Use POST for scoped runner requests"});return;}
       try {
         const personal=req.url==='/api/sshme';
-        const input=await readJson(req,personal?1024*1024:65536);
+        const input=personal?await readJson(req,1024*1024):await readRunnerInput(req);
         if(this.rejectMaintenance(res))return;
+        if(!personal&&isWorkConnectionAction(input.action)){
+          const task=typeof input.conversationId==='string'?await slot.workspaces?.lookup(input.conversationId):undefined;
+          if(this.closing||!relayReady(task)||task.id!==input.conversationId||task.workspaceKind!=='project'||slot.lifecycleLocks.has(task.id)||this.rejectMaintenance(res)){
+            if(!res.headersSent)json(res,409,{error:'temporary_target_unavailable'});
+            return;
+          }
+          try{
+            const project=connectionIdentity(task);
+            if(input.action!=='temporary'){
+              if(!slot.sshme)throw Error('invalid_connection');
+              res.setHeader('cache-control','no-store');
+              const stores=slot.sshme.connectionStores(task.id,project,task.projectId),generation=temporaryGeneration(task);
+              const current=stores[0].store.editorFence(()=>
+                !this.closing&&!slot.lifecycleLocks.has(task.id)&&relayReady(task)&&temporaryGeneration(task)===generation);
+              if(input.action==='select_target'){
+                const result=await editTarget(stores,input,generation,current);
+                json(res,result.status==='verified'?200:409,result);return;
+              }
+              const testChoices=input.action==='connection_settings'?
+                await readTargets(stores).then(summarizeTargets,()=>({unavailable:true})):undefined;
+              json(res,200,{...await connectionSettings(stores,input,generation,current),testChoices});
+              return;
+            }
+            const store=slot.sshme?.forConversation(task.id).connections;
+            const modes=Array.isArray(input.retention)?input.retention:[input.retention];
+            if(Array.isArray(input.retention)&&(!Array.isArray(input.targets)||modes.length!==input.targets.length)||
+              input.retention!==undefined&&modes.some((mode:unknown)=>mode!=='once'&&mode!=='conversation'))throw Error('invalid_retention');
+            const persistent=modes.includes('conversation');
+            if(persistent&&!store)throw Error('invalid_retention');
+            // Bind exactly the text and image fields the WS decoder will deliver.
+            const frame=decodeClientFrame(JSON.stringify({v:PROTOCOL_VERSION,type:'prompt',
+              requestId:'web-temporary-'+randomUUID(),text:input.text,images:input.images}));
+            if(frame.type!=='prompt'||frame.text.trimStart().startsWith('/'))throw Error('invalid_temporary_target');
+            json(res,200,this.coffee.temporary.prepare(user??'',task.id,temporaryGeneration(task),frame.text,input.targets,frame.images??[],
+              persistent?await store!.snapshot(project):undefined,Array.isArray(input.retention)?modes:undefined));
+          }
+          catch(error){
+            if(error instanceof PendingConnectionCleanup)json(res,409,{error:'connection_cleanup_pending'});
+            else json(res,400,{error:input.action==='temporary'?'invalid_temporary_target':'invalid_connection'});
+          }
+          return;
+        }
         if(input.action==='desktopReport'){
           if(personal||Object.keys(input).some(key=>key!=='action'&&key!=='eventId')||
             typeof input.eventId!=='string'||input.eventId.length!==36){
@@ -1143,8 +1201,8 @@ export class HostServer {
           return;
         }
         const taskId=input.conversationId,workspace=slot.workspaces,transfer=this.transfer;
-        if(personal&&slot.lifecycleLocks.has(taskId)&&['sshme','associate','resume_testing'].includes(input.action))
-          throw Error('任务正在切换，请稍后重新确认 /sshme');
+        if(personal&&slot.lifecycleLocks.has(taskId)&&input.action!=='list')
+          throw Error('任务正在切换，请稍后重试');
         const bindUploads=personal&&typeof taskId==='string'&&workspace&&transfer
           ? (files:unknown,manifest:string)=>transfer.bindAssistanceUploads(transferScope(user,taskId),workspace,taskId,files,manifest)
           : undefined;
@@ -1160,7 +1218,7 @@ export class HostServer {
           if(!relayReady(task)||task.workspaceKind!=='project'||slot.registry.get(task.id)?.blocksProjectRoute)
             throw Error('请先等待当前 Work 任务空闲后再切回测试机');
         }
-        const result=personal?await manager.forConversation(taskId).handle(input,bindUploads):await manager.handleWeb(input);
+        const result=personal?await manager.forConversation(taskId,assistanceWorkspace(workspace,taskId)).handle(input,bindUploads):await manager.handleWeb(input);
         if(personal&&['save','delete','sshme','end_sshme','resume_testing'].includes(input.action))await this.coffee.revalidate(user??'',taskId);
         if(!personal&&['desktop','delete','save'].includes(input.action)){
           await this.coffee.revalidate(user??'');
@@ -1169,7 +1227,9 @@ export class HostServer {
         }
         json(res,200,!personal&&input.action==='list'?{...result as object,deviceDesktopReady:!!this.options.desktopProvider}:result);
       }
-      catch(error){json(res,409,{error:error instanceof Error ? error.message : "Runner operation failed"});}
+      catch(error){json(res,409,{error:error instanceof Error ? error.message : "Runner operation failed",
+        ...(error instanceof ExpiredAssistancePage?{code:'sshme_page_expired'}:
+          error instanceof UnconfirmedAssistanceRevocation?{code:'sshme_revocation_pending'}:{})});}
       return;
     }
     if(req.url === "/api/skills") {
@@ -1228,7 +1288,9 @@ export class HostServer {
       if(req.method === "GET") {
         const state=await ws.list();
         this.options.timing?.workspaceRead(res);
-        json(res,200,{...state,capabilities:{...state.capabilities,taskRepositories:true}});return;
+        const active=new Set(await slot.sshme?.savedTasks().catch(()=>slot.sshme?.resumableTasks()));
+        json(res,200,{...state,...(slot.sshme?{sshmeActive:state.conversations.filter(c=>active.has(c.id)&&relayReady(c)).map(c=>c.id)}:{}),
+          capabilities:{...state.capabilities,taskRepositories:true,...(slot.sshme?{sshmeResume:true,sshmePlainInput:true,...(slot.runners?{workConnections:true}:{})}:{})}});return;
       }
       if(req.method!=="POST") {json(res,405,{error:"Method not allowed"});return;}
       const input=await readJson(req);
@@ -1265,7 +1327,8 @@ export class HostServer {
         const history=await session.getHistory();
         if(!history.entries.length){json(res,200,task);return;}
         const listing=(await slot.registry.list()).find(row=>row.id===id);
-        slot.sshme?.forConversation(id).revokeAssistance();
+        this.coffee.revokeTemporary(user??'',id);
+        slot.sshme?.retireConversation(id);
         await slot.mishu?.revokeConversation(id);
         await slot.roster?.revokeConversation(id);
         await session.clearContext({id:input.operationId,expectedNativeId:input.expectedNativeId,title:listing?.name||listing?.preview||'Chat'});
@@ -1299,7 +1362,9 @@ export class HostServer {
           const live=slot.registry.get(id)??(await slot.registry.open(id)).session;
           await requireTaskIdle(live,{native:true});
           await slot.registry.stopIdle(id);stopped=true;await slot.factory.resetTaskRuntime?.(id);
-          json(res,200,workspaceResult(await ws.bindTaskGitHubAccount(id,input.accountId)));
+          const bound=await ws.bindTaskGitHubAccount(id,input.accountId);
+          this.coffee.revokeTemporary(user??'',id);
+          json(res,200,workspaceResult(bound));
         }finally{
           release();
           if(stopped)for(const socket of this.sockets)if(socket.user===slot.user&&socket.sessionId===id)socket.close();
@@ -1312,7 +1377,9 @@ export class HostServer {
         try {
           for(const id of ids){const live=slot.registry.get(id)??(await slot.registry.open(id)).session;await requireTaskIdle(live);}
           for(const id of ids){await slot.registry.stopIdle(id);await slot.factory.resetTaskRuntime?.(id);for(const socket of this.sockets)if(socket.user===slot.user&&socket.sessionId===id)socket.close();}
-          json(res,200,await ws.bindGitHubProject(input.projectId,input.accountId));
+          const bound=await ws.bindGitHubProject(input.projectId,input.accountId);
+          for(const id of ids)this.coffee.revokeTemporary(user??'',id);
+          json(res,200,bound);
         }finally{release();}return;
       }
       if(input.action==='takeover'){
@@ -1329,7 +1396,8 @@ export class HostServer {
         const listing=(await slot.registry.list()).find(s=>s.id===id);
         const title=listing?.name||listing?.preview;
         const operation:TakeoverState={...(title?{title}:{}),id:takeoverId(),from:input.expectedEngine,to:input.engine,status:'preparing',at:new Date().toISOString()};
-        slot.sshme?.forConversation(id).revokeAssistance();
+        this.coffee.revokeTemporary(user??'',id);
+        slot.sshme?.retireConversation(id);
         await slot.mishu?.revokeConversation(id);
         await slot.roster?.revokeConversation(id);
         await ws.beginTakeover(id,operation);
@@ -1427,7 +1495,12 @@ export class HostServer {
         case "github_repos": result=await ws.githubRepositories(input.accountId);break;
         case "github_project": result=await ws.registerGitHubProject(input.repository,input.accountId);break;
         case "project": result=await ws.createProject(input.name,input.url);break;
-        case "bind_project": result=await ws.bindProjectRepository(input.projectId,input.repoUrl,input.repoId,input.webUrl);break;
+        case "bind_project": {
+          const ids=(await ws.list()).conversations.filter(c=>c.projectId===input.projectId).map(c=>c.id);
+          result=await ws.bindProjectRepository(input.projectId,input.repoUrl,input.repoId,input.webUrl);
+          for(const id of ids)this.coffee.revokeTemporary(user??'',id);
+          break;
+        }
         case "import": {
           if(!this.transfer || typeof input.scope!=="string" || typeof input.file!=="string")throw new Error("Upload a ZIP to a conversation inbox first");
           const target=this.transferTargets.get(input.scope);
@@ -1439,7 +1512,7 @@ export class HostServer {
           result=input.workspaceKind==='chat' ? await ws.createChatConversation(input.id,parseAgentEngine(input.engine)) : await ws.createConversation(input.projectId,input.branch,input.id,parseAgentEngine(input.engine));break;
         case "continue": result=await ws.continueFrom(input.projectId,input.sourceBranch,input.sourceSha,input.id,parseAgentEngine(input.engine));break;
         case "migration_plan": result=await ws.migrationPlan(input.id);break;
-        case "migrate": result=await ws.migrateConversation(input.id);break;
+        case "migrate": result=await ws.migrateConversation(input.id);this.coffee.revokeTemporary(user??'',input.id);break;
         case "checkpoint": result=await ws.checkpoint(input.id,input.paths,input.message);break;
         case "sync": result=await ws.pushCheckpoint(input.id);break;
         case "pull_request": result=await ws.openPullRequest(input.id,input.title);break;
@@ -1451,6 +1524,10 @@ export class HostServer {
             if(!(await slot.registry.list()).some(s=>s.id===input.id))throw new Error("Unknown conversation");
             result=await ws.archiveLegacy(input.id,input.action==="archive");
           }
+          if(input.action==='archive'){
+            this.coffee.revokeTemporary(user??'',input.id);
+            await slot.sshme?.revokeConversation(input.id);
+          }
           break;
         }
         case "delete": {
@@ -1459,11 +1536,18 @@ export class HostServer {
           // Cleanup fails closed if LSP cannot be loaded: do not delete a tree
           // that might still have a daemon using it. Basic conversations remain available.
           await (await import('pi-coffee-lsp')).stopLspDaemon(taskNamespace(user,input.id));
-          if(await ws.lookup(input.id)) result=await ws.deleteWorkspace(input.id,input.confirmation,()=>slot.registry.delete(input.id),input.includeLocalFiles===true);
+          // Called only after exact confirmation and workspace safety checks.
+          // Keep the archived record until private cleanup and history succeed.
+          const removeHistory=async()=>{
+            await slot.sshme?.deleteConversation(input.id);
+            return slot.registry.delete(input.id);
+          };
+          if(await ws.lookup(input.id)) result=await ws.deleteWorkspace(input.id,input.confirmation,removeHistory,input.includeLocalFiles===true);
           else {
             if(input.id!==input.confirmation || !await ws.isArchived(input.id))throw new Error("Archive and confirm the exact conversation ID first");
-            await slot.registry.delete(input.id);await ws.archiveLegacy(input.id,false);result={ok:true,retained:["legacy workspace","uploads"]};
+            await removeHistory();await ws.archiveLegacy(input.id,false);result={ok:true,retained:["legacy workspace","uploads"]};
           }
+          this.coffee.revokeTemporary(user??'',input.id);
           await slot.index?.remove(input.id);
           break;
         }
@@ -1518,6 +1602,10 @@ export class HostServer {
       }
       checkRepositoryRevision(await ws.lookup(id),input.expectedRevision,true);
       const result=await ws.changeTaskRepository(id,input);
+      for(const owner of owners){
+        this.coffee.revokeTemporary(owner.user??'',id);
+        await owner.sshme?.revokeConversation(id);
+      }
       changed=true;
       return result;
     }finally{
@@ -1614,12 +1702,14 @@ export class HostServer {
             return {...lease,revalidate};
           } catch (error) { lease.release(); throw error; }
         } : undefined,
-        resolveWorkPromptLinks:scope.workspaces?async(id,text)=>await roster?.role(id)?text:scope.workspaces!.resolveWorkPromptLinks(id,text):undefined,
+        resolveWorkPromptLinks:scope.workspaces?async(id,text)=>await roster?.role(id)?[]:scope.workspaces!.resolveWorkPromptLinks(id,text):undefined,
         turnInstructions:speech? id=>speech.prepare(id):undefined,queueStore:scope.workspaces?new QueueStore(join(scope.workspaces.root,'.coffee','input-queues'),scope.workspaces.backupWriterFence,async id=>(await scope.workspaces!.lookup(id))?.recoveryReceipt?.operationId):undefined, factory: sessionFactory, ...this.registryOptions, endDelivery:id=>this.coffee.end(key,id),
+        releaseTemporary:(id,requestId)=>this.coffee.temporary.revoke(key,id,requestId),
+        continueDelivery:(id,requestId)=>this.coffee.continueGoal(key,id,requestId),
         confirmDelivery:(id,requestId,target)=>this.coffee.confirmDelivery(key,id,requestId,target),
         queueTarget:scope.runners?async(id,requestId)=>{
-          const single=requestId?.startsWith('web-sshme-')&&!requestId.startsWith('web-sshme-work-')&&!requestId.startsWith('web-sshme-continue-');
-          if(single||await roster?.role(id)||(await scope.workspaces?.lookup(id))?.workspaceKind!=='project')return;
+          const {temporary,personalOnly}=remoteInput(requestId);
+          if(temporary||personalOnly||await roster?.role(id)||(await scope.workspaces?.lookup(id))?.workspaceKind!=='project')return;
           return scope.runners!.boundTarget(id).then(target=>target?.revision??'none',()=> 'invalid-testing-config');
         }:undefined,
         beforeDelivery:scope.workspaces?async(id,text,requestId,images,steer,queuedTarget)=>{
@@ -1667,12 +1757,19 @@ export class HostServer {
             if(socket.user===user&&socket.sessionId===id)socket.send({v:1,type:'native_prompt_accepted',sessionId:id,requestId,bindingEpoch:receipt.bindingEpoch});
           }
         }));
-      },onCommand:async(id,requestId,state,mode,text,inputDigest)=>{if (state==='cancelled'||state==='uncertain') answerDeliveries?.cancel(id,requestId);
+      },onCommand:async(id,requestId,state,mode,text,inputDigest,sshmeRelation)=>{
+        const remember=state==='accepted'?this.coffee.rememberInput(key,id,requestId,scope.sshme,sshmeRelation):undefined;
+        if(state==='cancelled'||state==='uncertain'||state==='settled')this.coffee.forgetInput(key,id,requestId);
+        if (state==='cancelled'||state==='uncertain') answerDeliveries?.cancel(id,requestId);
+        if(state==='accepted'&&remoteInput(requestId).temporary)this.coffee.temporary.admitted(key,id,requestId);
+        if((state==='cancelled'||state==='uncertain')&&remoteInput(requestId).temporary)
+          this.coffee.temporary.revoke(key,id,requestId);
         if(state==='cancelled')scope.sshme?.discardAssociation(id,requestId);
         if (isRosterDispatch(requestId)) roster?.assignments.command(id, requestId, state);
         if (isInquiry(requestId)) roster?.inquiries.command(id, requestId, state);
         if(state==='cancelled'||state==='uncertain'||state==='settled')roster?.endQuestion(id,requestId,state==='settled');
         await mishu?.command(id,requestId,state,mode,text);await index?.command(id,requestId,state,mode,inputDigest);
+        remember?.();
         if(state==='delivering'&&mode==='prompt'&&text)await roster?.prepareExpression(id,requestId,text);
         if (state==='delivering' && mode==='prompt') await answerDeliveries?.begin(id,requestId).catch(()=>undefined);
       }, ...(scope.workspaces ? {
@@ -1725,12 +1822,20 @@ export class HostServer {
   private async desktopReceiptBinding(slot:UserSlot,id:string){
     const provider=this.options.desktopProvider,scope=desktopScope(slot.user??'');
     if(!provider||!slot.runners||!slot.workspaces||provider.accepts?.(scope,id)===false)return;
+    const task=await slot.workspaces.lookup(id);
+    if(!relayReady(task)||task.workspaceKind!=='project'||!['pi','codex'].includes(task.engine??'pi'))return;
+    const generation=relayGeneration(task);
+    const privateRoute=await this.coffee.privateReceipt(slot.user??'',id,generation);
+    if(privateRoute===null)return;
+    if(privateRoute){
+     const {purpose,revision,version}=privateRoute;
+     const binding:ReceiptScope={scope,task:id,generation,target:{purpose,revision}};
+     return {binding,key:createHash('sha256').update(JSON.stringify([binding,version])).digest('hex')};
+    }
     const target=await slot.runners.boundTarget(id).catch(()=>undefined);
     if(!target?.windows||target.purpose!=='testing')return;
     const grant=await slot.runners.desktopPermission();
     if(!grant||grant.revision!==target.revision||!await target.valid()||!await grant.current())return;
-    const task=await slot.workspaces.lookup(id);
-    if(!relayReady(task)||task.workspaceKind!=='project'||!['pi','codex'].includes(task.engine??'pi'))return;
     const binding:ReceiptScope={scope,task:id,generation:relayGeneration(task),target:{purpose:'testing',revision:target.revision}};
     const key=createHash('sha256').update(JSON.stringify([binding,grant.id])).digest('hex');
     return {binding,key};
@@ -1913,8 +2018,9 @@ export class HostServer {
     return this.toolActivity(user,task);
   }
   revokeTools(user:string|undefined,task:string){
-    const roots=this.slotFor(user).then(slot=>{
-      slot.sshme?.forConversation(task).revokeAssistance();
+    this.coffee.temporary.revoke(user??'',task);
+    const roots=this.slotFor(user).then(async slot=>{
+      await slot.sshme?.revokeConversation(task);
       return [slot.runners?.root,slot.sshme?.root];
     });
     return this.coffee.revokeTools(user??'',task,roots);
@@ -1928,6 +2034,17 @@ export class HostServer {
   }
 
   async coffeeForTask(user:string|undefined,id:string,includeAssistance=false){
+    const channel=await this.taskChannel(user,id,includeAssistance,false);
+    if(channel?.url)return {...channel,url:channel.url};
+  }
+  // Used only if the registry callback returned no channel. The reader
+  // owns the same Work lifecycle, without publishing any action token.
+  async workStatusForTask(user:string|undefined,id:string){
+    const channel=await this.taskChannel(user,id,false,true);
+    if(channel?.workStatus)return {...channel.workStatus,dispose:channel.dispose,codexBound:channel.codexBound,
+      toolsRestored:()=>!this.closing&&!!this.mishuHttp.address()};
+  }
+  private async taskChannel(user:string|undefined,id:string,includeAssistance:boolean,statusOnly:boolean){
     if(this.closing||preparationExecution.getStore())return;
     const slot=await this.slotFor(user),task=await slot.workspaces?.lookup(id);
     if(!relayReady(task))return;
@@ -1935,19 +2052,34 @@ export class HostServer {
     if(assistanceOnly&&(!includeAssistance||!slot.sshme))return;
     const engine=task.engine??'pi';
     if(engine!=='pi'&&engine!=='codex')return;
-    const address=this.mishuHttp.address();
-    if(!address||typeof address==='string')return;
+    const address=statusOnly?undefined:this.mishuHttp.address();
+    const url=address&&typeof address!=='string'?'http://127.0.0.1:'+address.port+'/coffee-tools':undefined;
+    const listener=this.http.address();
+    const statusUrl=!assistanceOnly&&listener&&typeof listener!=='string'&&['127.0.0.1','0.0.0.0','::'].includes(listener.address)?
+      'http://127.0.0.1:'+listener.port+'/work-status':undefined;
+    if(statusOnly?!statusUrl:!url)return;
     const workspace=task.cwd,kind=task.workspaceKind;
+    const projectIdentity=assistanceOnly?undefined:connectionIdentity(task);
+    slot.sshme?.forConversation(id,assistanceWorkspace(slot.workspaces,id));
     let generation=relayGeneration(task),nativeId=task.nativeBinding?.id;
     let retained=[...(task.retainedNativeIds??[])];
-    const {rebindGeneration,...endpoint}=this.coffee.open('http://127.0.0.1:'+address.port+'/coffee-tools',{
-      scope:user??'',task:id,engine,generation,assistanceOnly,workspace,manager:assistanceOnly?undefined:slot.runners,sshme:slot.sshme,
+    const {rebindGeneration,...endpoint}=this.coffee.open(url,{
+      scope:user??'',task:id,engine,generation,assistanceOnly,workspace,manager:assistanceOnly?undefined:slot.runners,sshme:slot.sshme,requireInputSnapshot:true,
+      projectIdentity,projectId:task.projectId,
+      statusUrl,
+      transfer:assistanceOnly?undefined:this.transfer,
+      temporaryGeneration:async()=>{
+        const now=await slot.workspaces?.lookup(id);
+        if(!this.closing&&!slot.lifecycleLocks.has(id)&&relayReady(now)&&now.id===id&&now.cwd===workspace&&
+            now.workspaceKind==='project'&&relayGeneration(now)===generation)return temporaryGeneration(now);
+      },
       current:async()=>{
         const now=await slot.workspaces?.lookup(id);
-        return !this.closing&&relayReady(now)&&relayGeneration(now)===generation;
+        return !this.closing&&relayReady(now)&&relayGeneration(now)===generation&&
+          (!projectIdentity||connectionIdentity(now)===projectIdentity);
       }
     });
-    if(engine!=='codex')return endpoint;
+    if(engine!=='codex')return {...endpoint,codexBound:undefined};
     return {...endpoint,codexBound:async(next:string,previous?:string)=>{
       // An initial binding does not change relayGeneration. An empty Codex
       // replacement appends exactly the old ID. No other transition can renew.
@@ -1960,6 +2092,7 @@ export class HostServer {
         relayGeneration({...now,retainedNativeIds:retained})!==generation)return;
       const updated=relayGeneration(now);
       if(!rebindGeneration(generation,updated))return;
+      this.coffee.revokeTemporary(user??'',id);
       generation=updated;nativeId=next;retained=[...history];
     }};
   }
@@ -2184,7 +2317,7 @@ export class HostServer {
   async prepareRestoreScope(user:string|undefined){await this.slotFor(user);}
   async withRestorePublication<T>(user:string|undefined,taskId:string,run:()=>Promise<T>,operationId?:string,options:{deferMetadata?:boolean}={}):Promise<T>{
     const slot=await this.slotFor(user);if(slot.lifecycleLocks.has(taskId)||slot.registry.get(taskId)?.isBusy)throw new BackupError('target_busy','Task has live execution or lifecycle work');
-    const release=holdTaskLifecycle(slot.lifecycleLocks,[taskId]);try{slot.sshme?.forConversation(taskId).revokeAssistance();await slot.registry.stopIdle(taskId);if(!options.deferMetadata){await slot.mishu?.retireRecoveryAuthority(taskId);await slot.roster?.revokeConversation(taskId);if(operationId)await slot.index?.recover(taskId,operationId);}const result=await run();this.broadcastSessions(slot);return result;}finally{release();}
+    const release=holdTaskLifecycle(slot.lifecycleLocks,[taskId]);try{this.coffee.revokeTemporary(user??'',taskId);await slot.sshme?.revokeConversation(taskId);await slot.registry.stopIdle(taskId);if(!options.deferMetadata){await slot.mishu?.retireRecoveryAuthority(taskId);await slot.roster?.revokeConversation(taskId);if(operationId)await slot.index?.recover(taskId,operationId);}const result=await run();this.broadcastSessions(slot);return result;}finally{release();}
   }
   /** Only the coordinator holding this task's lifecycle lane and the exact
    * physical publication capability may retire live authority/display epochs. */
@@ -2530,6 +2663,7 @@ class HostSocket implements SessionSink {
     if(!frame || ['list_sessions','get_backup_status','get_state','get_queue','close'].includes(frame.type))return false;
     const code=this.maintenance?.error();
     if(!code)return false;
+    if(frame.type==='prompt')this.session?.discardUnacceptedTemporary(frame.requestId);
     this.send({v:1,type:'error',code,message:'Host 暂停接收新请求，请保留草稿。',...rid(frame)});
     return true;
   }
@@ -2748,6 +2882,7 @@ class HostSocket implements SessionSink {
           break;
       }
     } catch (error) {
+      if(frame.type==='prompt')this.session?.discardUnacceptedTemporary(frame.requestId);
       this.send({
         v: 1,
         type: "error",
@@ -2914,6 +3049,7 @@ class HostSocket implements SessionSink {
       frame.mode ?? 'prompt', frame.text, frame.images ?? [], frame.recoveryGeneration ?? null,
       // A timed watch depends on this zone. Preserve the existing digest for ordinary prompts.
       ...(frame.timeZone === undefined ? [] : [frame.timeZone]),
+      ...(frame.sshmeRelation===undefined?[]:[{sshmeRelation:frame.sshmeRelation}]),
     ])).digest('hex');
     await this.assertRecoveryInput(frame);
     if(this.workspaces && this.session && await this.workspaces.isArchived(this.session.id)) throw new Error("Restore the archived conversation first");
@@ -2935,7 +3071,7 @@ class HostSocket implements SessionSink {
         const session=this.session;
         // A one-operation loan cannot be inherited by an insertion.
         // Choose the queued path before writing or acknowledging its mode.
-        const mode=frame.mode==='steer'&&session.currentRequestId?.startsWith('web-sshme-work-test-')
+        const mode=frame.mode==='steer'&&(session.singleUseTurn||remoteInput(frame.requestId).temporary)
           ?'follow_up':frame.mode;
         // The queue may still look empty while checking capabilities or
         // committing the command receipt. Keep ownership across both awaits.
@@ -2943,7 +3079,7 @@ class HostSocket implements SessionSink {
           if (mode === "steer" && !session.isStreaming) throw new SessionBusyError();
           if(mode==='steer'){await this.mishu?.validateSteer(session.id);insertion!();}
           // Durable acceptance precedes ACK; native/queue events still follow it.
-          await session.acceptCommand(frame.requestId,mode,inputDigest);
+          await session.acceptCommand(frame.requestId,mode,inputDigest,frame.sshmeRelation);
           if(mode==='steer'){
             this.send({v:1,type:"ack",operation:mode,requestId:frame.requestId});
             return session.enqueue(mode,frame.text,frame.images,frame.requestId,true,undefined,undefined,insertion);
@@ -2953,7 +3089,11 @@ class HostSocket implements SessionSink {
             await this.factory.capabilities?.(session.id)??capabilitiesFor((await this.workspaces?.lookup(session.id))?.engine??'pi');
           if(!capabilities.followUp)throw new Error('Queueing unavailable for this Agent');
           if(originSession&&originGeneration!==undefined)originSession.assertCommandGeneration(originGeneration);
-          await session.enqueue(mode, frame.text, frame.images,frame.requestId,true,()=>this.send({v:1,type:"ack",operation:"follow_up",requestId:frame.requestId}),queuedQuestion);
+          const {sshme}=await this.slot;
+          await session.enqueue(mode, frame.text, frame.images,frame.requestId,true,()=>{
+            sshme?.holdQueuedAssociation(session.id,frame.requestId);
+            this.send({v:1,type:"ack",operation:"follow_up",requestId:frame.requestId});
+          },queuedQuestion);
         });
       }
     }
@@ -2962,7 +3102,7 @@ class HostSocket implements SessionSink {
     if(originGeneration!==undefined)session.assertCommandGeneration(originGeneration);
     await session.preparePrompt(frame.requestId,false,inputDigest,frame.images?.length??0,epoch=>{
       this.reservedPrompt={id:frame.requestId,epoch};
-    },'web');
+    },'web',frame.sshmeRelation);
     // Acknowledgement means the command crossed the seam and was accepted;
     // lifecycle events continue asynchronously after it.
     this.send({ v: 1, type: "ack", operation: "prompt", requestId: frame.requestId, controlEpoch:session.controlEpoch, businessDigest:session.businessDigest });
@@ -3077,4 +3217,10 @@ function rawDataToBytes(data: RawData): Uint8Array {
   return data;
 }
 
+// Binding the first native thread is part of starting a Work task. Only a
+// replacement, recovery, project change or context reset retires its generation.
+function temporaryGeneration(task:Conversation):string {
+  return createHash('sha256').update(JSON.stringify([task.id,relayGeneration(task),task.workspaceKind,
+    task.projectId,task.cwd,task.repositoryRevision,task.repositoryKey,task.githubAccountId,task.engine??'pi'])).digest('hex');
+}
 function transferScope(user:string|undefined,id:string):string { return user===undefined ? id : createHash("sha256").update(JSON.stringify([user,id])).digest("hex"); }

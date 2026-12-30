@@ -27,7 +27,9 @@ export HOME="$b/candidate-home" npm_config_cache="$cache"
 export PLAYWRIGHT_BROWSERS_PATH="$root/cpu-browser" PI_COFFEE_TEST_CODEX_ROOT="$root/cli159"
 export PI_COFFEE_MODE_TEST_CLI="$root/cli177/node_modules/.bin/codex"
 export PI_COFFEE_TEST_GITEA="$root/cut-tools/gitea-1.27.3-linux-amd64" PI_COFFEE_TEST_RESTIC="$root/cut-tools/restic"
-export PI_COFFEE_REMOTE_P0=1
+export PI_COFFEE_REMOTE_P0=1 PI_COFFEE_TEST_SSH_RECEIVERS=1
+export PI_COFFEE_TEST_SSHPASS=${PI_COFFEE_TEST_SSHPASS:-$root/sshpass/usr/bin/sshpass}
+if [[ ! -x "$PI_COFFEE_TEST_SSHPASS" && -x /usr/bin/sshpass ]]; then export PI_COFFEE_TEST_SSHPASS=/usr/bin/sshpass; fi
 export PI_COFFEE_TEST_WORKERS="$workers" PI_COFFEE_TEST_TIMEOUT_MS=30000
 export PI_COFFEE_MISHU=off PI_COFFEE_XAI_OAUTH=off PI_COFFEE_DESKTOP_SSH=off PI_OFFLINE=1 NO_COLOR=1
 export LANG=C.UTF-8 LC_ALL=C.UTF-8 GIT_TERMINAL_PROMPT=0
@@ -55,6 +57,9 @@ input_digest(){
 input_digest candidate.bundle "$bundle_digest"
 input_digest review.md "$review_digest"
 grep -Fq "$sha" review.md || die 'review.md must name the exact approved commit'
+export PI_COFFEE_R16_TEST_ASSETS="$b/r16" PI_COFFEE_R14_TEST_ASSETS="$b/assets"
+input_digest r16/SHA256SUMS 470434c10ceec9fde57b06d581021823f8fa4400a79d198023371616a3a93a02
+(cd r16 && sha256sum --strict --quiet -c SHA256SUMS)
 input_digest assets/coffee-094.zip 9d999d8c72c02d8a35262553ac15664e9fcb36b4bdfee5dabe914c41a86e1d16
 [[ $(node --version) == v22.23.2 && -f $(dirname "$(command -v node)")/../include/node/node_api.h ]] || die 'Node 22.23.2 headers and runtime required'
 
@@ -99,7 +104,8 @@ check_prepared(){
 require_tools(){
   local cmd tool
   for cmd in cc git tar gzip npm python3 ionice systemd-run; do command -v "$cmd" >/dev/null || die "missing tool $cmd"; done
-  for tool in "$PI_COFFEE_TEST_GITEA" "$PI_COFFEE_TEST_RESTIC" "$root/cli159/coffee-codex" "$root/cli159/node_modules/.bin/codex" "$PI_COFFEE_MODE_TEST_CLI"; do
+  /usr/bin/python3 -I -B -c 'import paramiko' || die 'remote SSH receiver unavailable: Python paramiko required'
+  for tool in /usr/bin/ssh /usr/bin/scp /usr/bin/sftp "$PI_COFFEE_TEST_SSHPASS" "$PI_COFFEE_TEST_GITEA" "$PI_COFFEE_TEST_RESTIC" "$root/cli159/coffee-codex" "$root/cli159/node_modules/.bin/codex" "$PI_COFFEE_MODE_TEST_CLI"; do
     [[ -x $tool ]] || die "missing tool $tool"
   done
   [[ -f "$root/v1/dist/src/host/native/factory.js" && -d "$root/v1/node_modules" ]] || die 'pristine V1 program required for isolated cutover probe'

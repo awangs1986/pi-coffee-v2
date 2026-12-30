@@ -1,4 +1,4 @@
-import {reserveOperation,settleOperation,type OperationOwner} from './operations.js';
+import {reserveOperation,settleOperation,type OperationOwner,type WorkRoute} from './operations.js';
 import {Check} from 'typebox/value';
 import type {TSchema} from 'typebox';
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
@@ -7,8 +7,12 @@ export type Mode='observe'|'control'|'desktop-control';
 export type Active={
  owner?:OperationOwner;
  workRef?:string;
+ borrowId?:string;
+ testPlatform?:import('../work-connections.js').TestPlatform;
+ equivalent?:import('../testing-availability.js').EquivalentTest;
  track?:(work:Promise<unknown>)=>void;
- assistance?:boolean;
+ route?:WorkRoute;
+ selectedBy?:'receipt'|'named'|'explicit'|'request'|'personal_project'|'dedicated_default'|'sshme'|'conversation'|'project'|'account'|'borrow'|'equivalent';
  desktopMode?:'view'|'background'|'control'|'disabled';
  desktopIdentity?:object;
  binding?:{target:{purpose:'testing'|'sshme';alias:string;generation:string};blocked:boolean};
@@ -123,22 +127,17 @@ export class ToolRegistry {
   return true;
  }
  private eligible(name:string,active:Active){
-  if(active.assistance&&name==='work.report')return [];
+  if(name==='runner.select'&&active.route)return [];
+  if(active.route?.origin==='sshme'&&name==='work.report')return [];
   if(name.startsWith('desktop.')&&(active.desktopMode==='disabled'||name==='desktop.run'&&active.desktopMode==='view'))return [];
   return (this.definitions.get(name)??[]).filter(d=>d.scopes.includes(this.scope)&&(
     active.mode==='control'||d.effect!=='write'||active.mode==='desktop-control'&&
     d.name==='desktop.run'&&d.entrypointId==='desktop.run'&&d.providerId==='desktop-runner'));
  }
- search(input:unknown,active:Active):Result{
-  const result:Result={revision:this.revision,matches:[]};
-  if(this.closed||!object(input)||Object.keys(input).some(k=>k!=='query'&&k!=='limit')||
-     typeof input.query!=='string'||!input.query.trim()||input.query.length>256||
-     input.limit!==undefined&&(!Number.isInteger(input.limit)||Number(input.limit)<1||Number(input.limit)>5))
-   return {...result,reason:'invalid_query'};
-  const limit=Number(input.limit??3);
+ private score(text:string){
   const normalize=(s:string)=>s.normalize('NFKC').trim().toLowerCase();
-  const query=normalize(input.query);
-  const rank=(d:Definition)=>{
+  const query=normalize(text);
+  return (d:Definition)=>{
    if(d.name===query)return 10000;
    if(id.test(query)&&query.includes('.'))return 0;
    const words=d.aliases.map(normalize);
@@ -147,12 +146,29 @@ export class ToolRegistry {
    const matched=words.filter(includes).reduce((n,w)=>Math.max(n,w.length),0);
    return (matched?500+matched:0)+[...new Set([...d.tags,...d.name.split('.')].map(normalize))].filter(includes).length;
   };
-  const ranked=[...this.definitions.keys()].flatMap(name=>{
+ }
+ requestsDesktop(text:string){
+  const score=this.score(text);
+  for(const [name,rows] of this.definitions)if(name.startsWith('desktop.')&&rows.some(score))return true;
+  return false;
+ }
+ private rank(text:string,active:Active){
+  const rank=this.score(text);
+  return [...this.definitions.keys()].flatMap(name=>{
    const d=this.eligible(name,active)[0];
    if(!d)return [];
    const score=rank(d);
    return score?[{d,score}]:[];
   }).sort((a,b)=>b.score-a.score||a.d.name.localeCompare(b.d.name));
+ }
+ search(input:unknown,active:Active):Result{
+  const result:Result={revision:this.revision,matches:[]};
+  if(this.closed||!object(input)||Object.keys(input).some(k=>k!=='query'&&k!=='limit')||
+     typeof input.query!=='string'||!input.query.trim()||input.query.length>256||
+     input.limit!==undefined&&(!Number.isInteger(input.limit)||Number(input.limit)<1||Number(input.limit)>5))
+   return {...result,reason:'invalid_query'};
+  const limit=Number(input.limit??3);
+  const ranked=this.rank(input.query,active);
   for(const {d} of ranked){
    const handle=randomBytes(24).toString('base64url');
    const match:Match={name:d.name,description:d.description,inputSchema:structuredClone(d.inputSchema),effect:d.effect,availability:'unverified',requires:[...d.requires??[]],handle};
@@ -171,13 +187,15 @@ export class ToolRegistry {
  // provider or grant access here. call() still validates the target and schema.
  selection(handle:unknown){
   const ticket=typeof handle==='string'?this.handles.get(handle):undefined;
-  if(!this.closed&&ticket)return {id:ticket.active.turn,origin:ticket.active.assistance?'sshme' as const:'testing' as const};
+  if(!this.closed&&ticket?.active.route)return {id:ticket.active.turn,round:ticket.active.owner?.work?.round,
+   route:ticket.active.route,job:ticket.active.owner?.job,selectedBy:ticket.active.selectedBy,borrowId:ticket.active.borrowId,
+   equivalent:ticket.active.equivalent};
  }
- describe(handle:string,turn:string){
+ describe(handle:string,turn:string,includeSchema=false){
   const ticket=this.handles.get(handle);
   if(this.closed||!ticket||ticket.active.turn!==turn||ticket.revision!==this.revisions.get(ticket.name))return;
   const definition=this.eligible(ticket.name,ticket.active)[0];
-  if(definition)return {name:definition.name,effect:definition.effect};
+  if(definition)return {name:definition.name,effect:definition.effect,...(includeSchema?{required:definition.inputSchema.required}:{})};
  }
  async call(input:unknown,active:Active,signal=AbortSignal.timeout(350000)):Promise<Params>{
   if(this.closed||!object(input)||typeof input.handle!=='string'||!object(input.arguments))return refused('invalid_request');
@@ -188,6 +206,11 @@ export class ToolRegistry {
   const d=this.eligible(ticket.name,active)[0];
   if(!d||Object.keys(input).some(k=>k!=='arguments'&&k!=='handle')||
      !Check(d.inputSchema as TSchema,input.arguments))return refused('invalid_arguments');
+  // A Windows SSH endpoint can run both PowerShell and WSL. The handle
+  // carries the test purpose that selected it, independently of its OS.
+  if(d.name==='runner.exec'&&previous.testPlatform&&
+     previous.testPlatform!==(input.arguments.environment==='windows'?'windows':'linux'))
+   return refused('unsupported_environment');
   const valid=async()=>!signal.aborted&&!this.closed&&(!active.current||await active.current())&&
     !this.closed&&ticket.revision===this.revisions.get(ticket.name);
   if(!await valid())return refused('binding_changed');

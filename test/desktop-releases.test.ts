@@ -165,12 +165,18 @@ it('keeps the installed route while a candidate lacks coexistence, external-pack
   const next=f.source('0.13.3','b');
   await expect(f.releases.prepare({...next,id:'other'})).rejects.toThrow('Invalid desktop source');
   await expect(f.releases.prepare({...next,assets:'d'.repeat(64)})).rejects.toThrow('Desktop assets changed');
+  // A Work message alone no longer takes a desktop lease. Discovering a
+  // desktop operation pins the provider without opening a device session.
+  expect(f.releases.observe(f.one)?.turn).toBe(0);
+  const original=await f.search();
+  expect(original).toMatchObject({name:'desktop.inspect',implementation:'0.13.2'});
+  expect(f.releases.observe(f.one)?.turn).toBe(1);
   await expect(f.releases.prepare({...next,coexist:false})).rejects.toThrow('Desktop provider busy');
   expect(f.events).toEqual(['load 0.13.2']);
   await expect(f.releases.prepare({...next,load:async()=>({...await next.load(),capabilities:[]})}))
    .rejects.toThrow('Incompatible desktop provider');
   expect(f.releases.current()).toBe(f.one);
-  expect(await f.call((await f.search()).handle)).toMatchObject({from:'0.13.2'});
+  expect(await f.call(original.handle)).toMatchObject({from:'0.13.2'});
   const staged=await f.releases.prepare(next);
   expect(()=>f.releases.activate(staged,'d'.repeat(64))).toThrow('Desktop release changed');
   f.releases.discard(staged);

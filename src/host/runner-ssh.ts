@@ -1,9 +1,12 @@
 import {readFileSync} from 'node:fs';
-import {spawn} from 'node:child_process';
+import {spawn,type ChildProcess} from 'node:child_process';
+import {networkInterfaces} from 'node:os';
+import {lookup} from 'node:dns/promises';
+import {isIP} from 'node:net';
 import {resolve} from 'node:path';
 import type {Writable} from 'node:stream';
 import type {Runner} from './runners.js';
-export type RunnerOperation=({kind:'test';environment?:'windows'|'wsl'}|{kind:'exec';command:string;requireKnownHost?:true;desktopSetup?:boolean;desktopInput?:Buffer;desktopTimeoutMs?:number;checkDesktop?:boolean;environment?:'windows'|'wsl'}|{kind:'upload';local:string;desktopSetup?:boolean;desktopTimeoutMs?:number;remote:string}|{kind:'download';local:string;remote:string})&{signal?:AbortSignal;singleFile?:boolean};
+export type RunnerOperation=({kind:'test';environment?:'windows'|'wsl'}|{kind:'exec';command:string;requireKnownHost?:true;localSendInput?:Buffer;desktopSetup?:boolean;desktopInput?:Buffer;desktopTimeoutMs?:number;checkDesktop?:boolean;environment?:'windows'|'wsl'}|{kind:'upload';local:string;requireKnownHost?:true;desktopSetup?:boolean;desktopTimeoutMs?:number;remote:string}|{kind:'download';local:string;remote:string})&{signal?:AbortSignal;singleFile?:boolean};
 export interface RunnerResult {code:number;stdout:string;stderr:string;}
 const sh=(s:string)=>"'"+s.replaceAll("'","'\\''")+"'";
 const ps=(s:string)=>"'"+s.replaceAll("'","''")+"'";
@@ -13,9 +16,13 @@ const ps=(s:string)=>"'"+s.replaceAll("'","''")+"'";
 export function windowsLauncher(script:string,desktop=false){
  return String.raw`C:\Windows\System32\cmd.exe /d /s /c "for %P in (powershell.exe pwsh.exe "%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe" "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" "%ProgramFiles%\PowerShell\7\pwsh.exe") do @for %Q in ("%~$PATH:P" "%~P") do @if not "%~Q"=="" if /i "%~Q"=="%~fQ" if exist "%~Q" ("%~Q" -NoLogo -NoProfile -NonInteractive -Command exit 0 >nul 2>&1 & if not errorlevel 1 ("%~Q" -NoLogo -NoProfile -NonInteractive ${desktop?'-ExecutionPolicy RemoteSigned ':''}-EncodedCommand ${Buffer.from(script,'utf16le').toString('base64')} & exit /b)) & exit /b 127"`;
 }
-export function runnerInvocation(runner:Runner,knownHosts:string,operation:RunnerOperation,password:boolean){
- const options=['-F','/dev/null','-o',`UserKnownHostsFile=${knownHosts}`,'-o',operation.kind==='exec'&&operation.requireKnownHost?'StrictHostKeyChecking=yes':'StrictHostKeyChecking=accept-new','-o','ConnectTimeout=10','-o','ConnectionAttempts=1','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=2','-o','ForwardAgent=no','-o','ClearAllForwardings=yes','-o',`BatchMode=${password?'no':'yes'}`,'-o','NumberOfPasswordPrompts=1'];
+function sshOptions(knownHosts:string,password:boolean,requireKnownHost:boolean){
+ const options=['-F','/dev/null','-o',`UserKnownHostsFile=${knownHosts}`,'-o',requireKnownHost?'StrictHostKeyChecking=yes':'StrictHostKeyChecking=accept-new','-o','ConnectTimeout=10','-o','ConnectionAttempts=1','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=2','-o','ForwardAgent=no','-o','ClearAllForwardings=yes','-o',`BatchMode=${password?'no':'yes'}`,'-o','NumberOfPasswordPrompts=1'];
  if(password)options.push('-o','PreferredAuthentications=password,keyboard-interactive');
+ return options;
+}
+export function runnerInvocation(runner:Runner,knownHosts:string,operation:RunnerOperation,password:boolean){
+ const options=sshOptions(knownHosts,password,'requireKnownHost' in operation&&operation.requireKnownHost===true);
  if(operation.kind==='upload'||operation.kind==='download'){
   if(!operation.remote||/[\x00-\x1f\x7f]/.test(operation.remote)||! /^(?:\/|[a-zA-Z]:[\\/])/.test(operation.remote))throw new Error('Use an absolute remote transfer path');
   const remote=`${runner.username}@${runner.host.includes(':')?'['+runner.host+']':runner.host}:${operation.remote}`;
@@ -34,24 +41,108 @@ export function runnerInvocation(runner:Runner,knownHosts:string,operation:Runne
  const remote=runner.platform==='windows'?windowsLauncher(script):script;
  return {program:'ssh',args:[...options,'-p',String(runner.port),'-l',runner.username,'--',runner.host,remote]};
 }
-export function runRunner(runner:Runner,password:string|undefined,knownHosts:string,operation:RunnerOperation):Promise<RunnerResult>{
+// Resolve at dispatch and use the checked number for SSH/SCP, including
+// every staging step. Inventory and tool discovery perform no DNS lookup.
+type SshRoute=Pick<Runner,'host'|'username'|'port'>;
+const addresses=new WeakMap<SshRoute,Promise<string>>();
+export type TestDestination={row:Runner;current:()=>Promise<boolean>};
+// lookup() can return a literal IPv6 input unchanged. Compare canonical
+// addresses, including the interface list, before handing a number to SSH.
+const canonical=(ip:string)=>ip.includes(':')?new URL('http://['+ip.split('%',1)[0]+']/').hostname.slice(1,-1):ip;
+// Public Web and Host routes may resolve to a proxy or a second machine
+// absent from the interface list. Compare every configured address with
+// the actual pinned destination, even when the user selected a DNS alias.
+async function productionAddress(host:string,address:string){
+ const normalize=(name:string)=>name.trim().toLowerCase().replace(/^\[|\]$/g,'').replace(/\.$/,'');
+ try{
+  const names=new Set<string>();
+  for(const value of [process.env.PI_COFFEE_PUBLIC_URL,process.env.PI_COFFEE_HOST_URL]){
+   if(value?.trim())names.add(normalize(new URL(value).hostname));
+  }
+  for(const value of [process.env.PI_COFFEE_WEB_BIND,process.env.PI_COFFEE_HOST_BIND]){
+   if(value?.trim())names.add(normalize(value));
+  }
+  for(const name of names){
+   if(name===normalize(host))return true;
+   if(isIP(name)){
+    if(canonical(name)===address)return true;
+    continue;
+   }
+   if(!name)throw Error();
+   const entries=await lookup(name,{all:true});
+   if(!entries.length)throw Error();
+   if(entries.some(entry=>canonical(entry.address)===address))return true;
+  }
+  return false;
+ }catch{throw Error('testing_policy_unknown');}
+}
+export async function testAddress(row:SshRoute){
+ let selected=addresses.get(row);
+ if(!selected){
+  selected=lookup(row.host).then(r=>r.address,()=>{throw Error('runner_offline');});
+  addresses.set(row,selected);
+ }
+ const address=canonical(await selected);
+ const local=Object.values(networkInterfaces()).flat().some(entry=>entry&&canonical(entry.address)===address);
+ if(local||address==='::'||address==='::1'||address==='0.0.0.0'||address.startsWith('127.')||address.startsWith('::ffff:')||
+    await productionAddress(row.host,address))
+  throw Error('local_target');
+ return address;
+}
+// Only required for recovery alongside an unresolved dispatch. Compare
+// every DNS answer, since a second alias can share a non-primary address.
+// An unresolved name cannot establish a separate destination.
+export async function independentAddress(host:string,pending:Set<string>,pinned?:string){
+ const addressesOf=async(name:string)=>{
+  const values=isIP(name)?[canonical(name)]:
+   (await lookup(name,{all:true})).map(entry=>canonical(entry.address));
+  if(!values.length||values.some(ip=>ip.startsWith('::ffff:')))throw Error('receipt_unavailable');
+  return values;
+ };
+ const addresses=await addressesOf(host);
+ if(pinned&&!addresses.includes(pinned))throw Error('receipt_unavailable');
+ for(const name of pending){
+  if((await addressesOf(name)).some(address=>addresses.includes(address)))throw Error('reconcile_required');
+ }
+ return pinned??addresses[0];
+}
+function pinHostKey(args:string[],runner:SshRoute,address:string){
+ // A configured hostname keeps its original known_hosts key after pinning.
+ if(address!==runner.host)args.unshift('-o','HostKeyAlias='+(runner.port===22?runner.host:'['+runner.host+']:'+runner.port));
+}
+// Provider commands already include their Windows executable and quoting.
+// Pass them verbatim on a non-PTY connection with the runner's host key.
+export async function desktopSshArgs(runner:SshRoute,knownHosts:string,password:boolean,command:string){
+ const address=await testAddress(runner);
+ const args=sshOptions(knownHosts,password,true);
+ pinHostKey(args,runner,address);
+ return [...args,'-T','-p',String(runner.port),'-l',runner.username,'--',address,command];
+}
+export function killRunnerChild(child:ChildProcess){
+ // sshpass starts SSH in a new session. Include descendants before killing the wrapper.
+ const descendants=(pid:number):number[]=>{try{return readFileSync(`/proc/${pid}/task/${pid}/children`,'utf8').trim().split(/\s+/).filter(Boolean).map(Number).flatMap(id=>[...descendants(id),id]);}catch{return [];}};
+ if(child.pid)for(const pid of [...descendants(child.pid),child.pid]){try{process.kill(pid,'SIGKILL');}catch{}}
+ try{if(process.platform!=='win32'&&child.pid)process.kill(-child.pid,'SIGKILL');else child.kill('SIGKILL');}catch{}
+}
+export async function runRunner(runner:Runner,password:string|undefined,knownHosts:string,operation:RunnerOperation,testTarget?:TestDestination):Promise<RunnerResult>{
  operation.signal?.throwIfAborted();
- const invocation=runnerInvocation(runner,knownHosts,operation,Boolean(password));
- const input=operation.kind==='exec'?operation.desktopInput:undefined;
- if(input&&(operation.kind!=='exec'||!operation.desktopSetup||runner.platform!=='windows'||operation.environment!=='windows'||
+ const address=testTarget?await testAddress(testTarget.row):runner.host;
+ if(testTarget&&(testTarget.row.host!==runner.host||!await testTarget.current()))throw Error('target_changed');
+ operation.signal?.throwIfAborted();
+ const invocation=runnerInvocation({...runner,host:address},knownHosts,operation,Boolean(password));
+ pinHostKey(invocation.args,runner,address);
+ const grant=operation.kind==='exec'?operation.localSendInput:undefined;
+ if(grant&&(operation.kind!=='exec'||!operation.requireKnownHost||operation.desktopInput||operation.desktopSetup||
+    operation.environment==='wsl'||grant.length>16384))throw Error('Invalid LocalSend grant');
+ const input=operation.kind==='exec'?grant??operation.desktopInput:undefined;
+ if(input&&!grant&&(operation.kind!=='exec'||!operation.desktopSetup||runner.platform!=='windows'||operation.environment!=='windows'||
     input.length>4*1024*1024))throw Error('Invalid desktop package stream');
  const setupTimeout='desktopSetup' in operation&&operation.desktopSetup
    ? Math.min(45000,Math.max(1,operation.desktopTimeoutMs??45000)):600000;
  return new Promise((resolve,reject)=>{
   const child=spawn(password?'sshpass':invocation.program,password?['-d','3',invocation.program,...invocation.args]:invocation.args,{detached:process.platform!=='win32',stdio:[input?'pipe':'ignore','pipe','pipe',password?'pipe':'ignore']});
   let stdout='',stderr='',size=0,failure:string|undefined;
-  const kill=()=>{
-   // sshpass starts SSH in a new session. Include descendants before killing the wrapper.
-   const descendants=(pid:number):number[]=>{try{return readFileSync(`/proc/${pid}/task/${pid}/children`,'utf8').trim().split(/\s+/).filter(Boolean).map(Number).flatMap(id=>[...descendants(id),id]);}catch{return [];}};
-   if(child.pid)for(const pid of [...descendants(child.pid),child.pid]){try{process.kill(pid,'SIGKILL');}catch{}}
-   try{if(process.platform!=='win32'&&child.pid)process.kill(-child.pid,'SIGKILL');else child.kill('SIGKILL');}catch{}
-  };
-  const fail=(message:string)=>{failure=message;kill();child.stdout?.destroy();child.stderr?.destroy();clearTimeout(timer);reject(new Error(message));};
+  const fail=(message:string)=>{failure=message;killRunnerChild(child);child.stdout?.destroy();child.stderr?.destroy();clearTimeout(timer);reject(new Error(message));};
   const timer=setTimeout(()=>{fail('Remote operation timed out');},operation.kind==='test'||operation.kind==='exec'&&operation.checkDesktop?20000:setupTimeout);
   const cancel=()=>fail('Remote operation interrupted');
   operation.signal?.addEventListener('abort',cancel,{once:true});
@@ -61,8 +152,8 @@ export function runRunner(runner:Runner,password:string|undefined,knownHosts:str
   child.on('error',()=>{clearTimeout(timer);reject(new Error('SSH could not start; install openssh-client and sshpass on the Host for password authentication'));});
   child.on('close',code=>{clearTimeout(timer);if(failure)reject(new Error(failure));else resolve({code:code??1,stdout,stderr});});
   if(input){
-   // Package bytes travel on stdin. sshpass reads only its dedicated fd 3.
-   child.stdin!.on('error',()=>fail('Desktop package stream interrupted'));
+   // Private grant or package bytes on stdin. sshpass uses only its dedicated fd 3.
+   child.stdin!.on('error',()=>fail(grant?'LocalSend interrupted':'Desktop package stream interrupted'));
    child.stdin!.end(input);
   }
   if(password){const pipe=child.stdio[3] as Writable;pipe.on('error',()=>undefined);pipe.end(password+'\n');}

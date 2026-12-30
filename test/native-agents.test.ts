@@ -818,7 +818,7 @@ it('refreshes Codex Skills after installation in an open task without a restart'
 it('keeps a pasted image local and shows one removable preview until Send',async()=>{
  const app=await setup();
  vi.stubGlobal('FileReader',class{result='data:image/png;base64,aGVsbG8=';onload:any;readAsDataURL(){queueMicrotask(()=>this.onload());}});
- vi.stubGlobal('Image',class{width=10;height=10;onload:any;set src(_v:string){queueMicrotask(()=>this.onload());}});
+ vi.stubGlobal('Image',class{width=10;height=10;naturalWidth=10;naturalHeight=10;onload:any;set src(_v:string){queueMicrotask(()=>this.onload());}});
  const prompt=document.querySelector<HTMLTextAreaElement>('#prompt')!,file=new File(['hello'],'paste.png',{type:'image/png'});
  const event=new Event('paste',{bubbles:true,cancelable:true});Object.defineProperty(event,'clipboardData',{value:{items:[{kind:'file',getAsFile:()=>file}]}});prompt.dispatchEvent(event);
  await vi.advanceTimersByTimeAsync(20);

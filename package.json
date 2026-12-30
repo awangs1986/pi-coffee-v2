@@ -1,6 +1,6 @@
 {
   "name": "pi-coffee-server",
-  "version": "2.0.10",
+  "version": "2.1.1",
   "private": true,
   "repository": {"type": "git", "url": "https://github.com/awangs1986/pi-coffee-v2.git"},
   "description": "PI Coffee V2 — Host, Web, Relay and Agent plugins",
@@ -12,6 +12,7 @@
     "build": "npm run build --workspaces && node scripts/clean.mjs && tsc -p tsconfig.json && node scripts/build-linux-kernel.mjs && node scripts/copy-runtime.mjs && node scripts/build-vendor.mjs && node scripts/copy-public.mjs",
     "test": "vitest run",
     "check": "node scripts/check.mjs",
+    "check:remote": "node scripts/check.mjs --remote",
     "start": "node dist/src/main.js all",
     "start:host": "node dist/src/main.js host",
     "probe:owner-access": "npm run build && node scripts/probe-owner-access.mjs",
@@ -38,7 +39,6 @@
     "@earendil-works/pi-ai": "1.6.0",
     "@earendil-works/pi-coding-agent": "1.6.0",
     "@earendil-works/pi-tui": "1.6.0",
-    "@pi-coffee/desktop-provider": "https://raw.githubusercontent.com/awangs1986/pi-coffee-v2/31b81f1ea358f942921bb2a2900168a22bc8fb22/vendor/pi-coffee-desktop-provider-0.13.2.tgz",
     "context-handoff": "0.2.0-experimental.8",
     "pi-antigravity": "0.15.0",
     "pi-coffee-harness": "0.3.5",
@@ -49,6 +49,10 @@
     "typebox": "1.3.36",
     "ws": "8.21.3",
     "yaml": "2.8.3"
+  },
+  "optionalDependencies": {
+    "@computer-use/provider": "https://raw.githubusercontent.com/awangs1986/pi-coffee-v2/4ba46a998586b34c2704e3e05d344789871dd529/vendor/computer-use-provider-0.16.0-rc.1.tgz",
+    "@pi-coffee/desktop-provider": "https://raw.githubusercontent.com/awangs1986/pi-coffee-v2/31b81f1ea358f942921bb2a2900168a22bc8fb22/vendor/pi-coffee-desktop-provider-0.13.2.tgz"
   },
   "devDependencies": {
     "@pierre/diffs": "1.5.1",

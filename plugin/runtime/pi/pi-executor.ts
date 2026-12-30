@@ -21,7 +21,7 @@ export interface PiExecutorOptions {
   agentDir: string;
   cli: PiModule;
   extensions: readonly (PiModule & {commands?: readonly string[]})[];
-  policy?: Pick<RpcPiSessionFactoryOptions,'writerFence'|'instructions'|'env'|'envForSession'|'runtimeIdForSession'|'allowedModels'|'providerOnly'|'coffeeTools'|'skills'>;
+  policy?: Pick<RpcPiSessionFactoryOptions,'writerFence'|'instructions'|'env'|'envForSession'|'runtimeIdForSession'|'allowedModels'|'providerOnly'|'coffeeTools'|'workStatus'|'skills'>;
   nativeCustody: NativeWriterCustody;
   writers: ExecutorReplacement['writers'];
   fallback?: PiExecutorReplacement;
@@ -267,7 +267,7 @@ export class PiExecutorReplacement implements ExecutorReplacement {
     const factory = new RpcPiSessionFactory({
       nativeCustody,agentDir,sessionDir,cwd:ctx.cwd,cliPath:cli.path,
       env,args:['--no-extensions'],extensions:extensions.map(entry=>entry.path),
-      instructions:policy?.instructions,writerFence:policy?.writerFence,coffeeTools:policy?.coffeeTools,
+      instructions:policy?.instructions,writerFence:policy?.writerFence,coffeeTools:policy?.coffeeTools,workStatus:policy?.workStatus,
       allowedModels:policy?.allowedModels,providerOnly:policy?.providerOnly,
       runtimeIdForSession:policy?.runtimeIdForSession,skills:policy?.skills,
     });

@@ -113,6 +113,8 @@ interface IndependentWeb {browser:BrowserRouter;web?:WebBusinessController;close
 export async function run(selectedRole: Role, rolling?: RollingServices, independentWeb?:IndependentWeb): Promise<void> {
   if(independentWeb&&selectedRole!=='web')throw Error('Independent Web owner requires web role');
   const hostOnly=rolling?.role==='host';
+  if(rolling&&process.env.PI_COFFEE_R16_MODE&&process.env.PI_COFFEE_R16_MODE!=='off'&&process.env.PI_COFFEE_DESKTOP_SSH!=='off')
+    throw Error('R16 candidate requires an isolated non-rolling Host');
   if (rolling && selectedRole !== (hostOnly?'host':'all')) throw Error('Rolling services require the all role or a dedicated Host owner');
   if(rolling&&!hostOnly&&(process.env.PI_COFFEE_HOST_URL!==undefined||
     !['127.0.0.1','0.0.0.0'].includes(envString('PI_COFFEE_HOST_BIND','127.0.0.1'))))
@@ -238,6 +240,8 @@ export async function run(selectedRole: Role, rolling?: RollingServices, indepen
     maxFileBytes: envNumber("PI_COFFEE_MAX_FILE_BYTES", DEFAULT_MAX_FILE_BYTES),
     maxBatchBytes: envNumber("PI_COFFEE_MAX_BATCH_BYTES", DEFAULT_MAX_BATCH_BYTES),
     onEvent: (scope, event) => host?.announce(scope, event),
+    onLocalSend: ({operationId,state,bytes,sha256,direction}) =>
+      console.info('[pi-coffee] localsend',{operationId,state,bytes,sha256,direction}),
     ...(transferTls === undefined ? {} : { tls: transferTls }),
   });
   if (transfer && !rolling && !requalify) await transfer.start();
@@ -363,6 +367,7 @@ export async function run(selectedRole: Role, rolling?: RollingServices, indepen
         cwdForSession:async(id,existing)=>{if(await workspaces.lookup(id))return workspaces.file(id,"");if(existing)return cwd;throw new Error("Create a Chat or Work task first");},
         extensionsForSession:async id=>(await host?.mishuRuntime(user,id))?.extensions??[],
         coffeeTools:async id=>host?.coffeeForTask(user,id,true),
+        workStatus:async id=>host?.workStatusForTask(user,id),
         envForSession:async id=>{const task=await workspaces.lookup(id),env=task?await workspaces.runtimeEnvironment(id):deniedGitHub;return {...env,...(task?.workspaceKind==='project'?{PI_COFFEE_ACCOUNT_GUIDANCE:accountGuidance}:{}),...(await host?.mishuRuntime(user,id))?.env,PATH:env.PATH+':'+(piRuntime?.path()??''),COFFEE_MANAGED_PATH:env.PATH+':'+(piRuntime?.path()??'')};},
       }),
       ...(codexCommand ? {codex:{command:codexCommand,...(process.env.PI_COFFEE_CODEX_HOME ? {env:{CODEX_HOME:process.env.PI_COFFEE_CODEX_HOME}} : {})},
@@ -370,6 +375,9 @@ export async function run(selectedRole: Role, rolling?: RollingServices, indepen
           coffeeTools:preparation?undefined:async()=>{
             const task=await workspaces.lookupByCwd(taskCwd);
             return task?host?.coffeeForTask(user,task.id,true):undefined;
+          },workStatus:preparation?undefined:async()=>{
+            const task=await workspaces.lookupByCwd(taskCwd);
+            return task?host?.workStatusForTask(user,task.id):undefined;
           },mishuContext:preparation?undefined:async()=>{const task=await workspaces.lookupByCwd(taskCwd);return task?host?.mishuSourceContext(user,task.id):undefined;},allowEmptyRecovery:async()=>{const task=await workspaces.lookupByCwd(taskCwd);return task?workspaces.canRecoverEmptyCodex(task.id):false;},instructions:async()=>{const task=await workspaces.lookupByCwd(taskCwd);return instructions(task?.id);},mappingFile:join(bookkeeping,"codex",id+".json")}),
         legacyCodex,
       } : {}),

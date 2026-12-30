@@ -40,6 +40,7 @@
               <button id="github-accounts-btn" class="brand-menu-item" type="button" role="menuitem">代码托管账号</button>
               <button id="backup-btn" class="brand-menu-item" type="button" role="menuitem">任务备份</button>
               <button id="storage-btn" class="brand-menu-item" type="button" role="menuitem">存储占用</button>
+              <button id="work-ssh-btn" class="brand-menu-item" type="button" role="menuitem" hidden>Work 的 SSH 连接</button>
               <button id="runners-btn" class="brand-menu-item" type="button" role="menuitem">远程计算机 · 测试服务器</button>
               <button class="brand-menu-item" id="create-sidebar-group" type="button" role="menuitem">新建分组</button>
               <button class="brand-menu-item" id="manage-sidebar-groups" type="button" role="menuitem">管理分组</button>
@@ -187,6 +188,7 @@
         </button>
 
         <div class="composer-wrap">
+          <div id="work-ssh-retention" role="status" hidden></div>
           <div class="goal-status" id="sshme-session" hidden aria-label="连续远程协助">
             <span class="goal-label" id="sshme-session-state" role="status"></span>
             <button id="sshme-end" class="context-action" type="button">结束协助</button>
@@ -548,6 +550,56 @@
 
     <script type="module" src="/app.js"></script>
 
+    <dialog id="work-ssh-dialog" class="runners-dialog" aria-labelledby="work-ssh-title">
+      <div class="runner-heading"><h2 id="work-ssh-title">Work 的 SSH 连接</h2><button type="button" class="icon-btn" id="work-ssh-close" aria-label="关闭 SSH 连接">✕</button></div>
+      <p class="runner-help">在这里填写的密码只用于 SSH 登录。保存登录不会改变测试机。直接发到聊天的内容可能进入模型和历史记录。</p>
+      <div id="work-ssh-list" class="runners-list"></div>
+      <p class="runner-help" id="work-ssh-status" role="status"></p>
+      <details id="work-ssh-tests" hidden>
+        <summary>选择测试机</summary>
+        <div id="work-ssh-test-list" class="runner-help"></div>
+        <form id="work-ssh-test-form">
+          <div class="runner-fields">
+            <label>生效范围<select id="work-ssh-test-scope">
+              <option value="conversation">本对话指定</option>
+              <option value="project">项目默认</option>
+              <option value="account">账号默认</option>
+            </select></label>
+            <label>测试用途<select id="work-ssh-test-platform">
+              <option value="linux">Linux</option><option value="windows">Windows</option>
+              <option value="">全部用途</option>
+            </select></label>
+            <label class="runner-wide">测试机<select id="work-ssh-test-target" required></select></label>
+          </div>
+          <div class="runner-form-foot">
+            <span class="runner-help">只使用该范围内可用的登录。应用选择不会启动测试。</span>
+            <button id="work-ssh-test-save" class="btn small primary" type="submit">应用选择</button>
+          </div>
+        </form>
+      </details>
+      <form id="work-ssh-form" autocomplete="off" hidden>
+        <h3>新增 SSH 连接</h3>
+        <div class="runner-fields">
+          <label>使用范围<select id="work-ssh-scope">
+            <option value="conversation">本对话</option>
+            <option value="once">仅本次</option>
+            <option value="project">本项目</option>
+            <option value="account">本账号所有 Work</option>
+          </select></label>
+          <label>名称<input id="work-ssh-name" required maxlength="80" placeholder="例如 Linux 构建" /></label>
+          <label>SSH 地址<input id="work-ssh-host" required maxlength="253" placeholder="IP 或主机名" /></label>
+          <label>端口<input id="work-ssh-port" type="number" min="1" max="65535" value="22" required /></label>
+          <label>系统<select id="work-ssh-platform"><option value="linux">Linux</option><option value="windows">Windows</option><option value="macos">macOS</option></select></label>
+          <label>用户名<input id="work-ssh-username" required maxlength="64" autocomplete="off" /></label>
+          <label>登录方式<select id="work-ssh-method"><option value="password">密码</option><option value="key">使用已有 SSH 密钥</option></select></label>
+          <label>密码<input id="work-ssh-password" type="password" required maxlength="4096" autocomplete="new-password" /></label>
+        </div>
+        <div class="runner-form-foot">
+          <span id="work-ssh-help" class="runner-help" aria-live="polite"></span>
+          <button id="work-ssh-save" class="btn small primary" type="submit" disabled>保存连接</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="github-accounts-dialog" class="runners-dialog" aria-labelledby="github-accounts-title">
       <div class="runner-heading"><h2 id="github-accounts-title">代码托管账号</h2><button id="github-accounts-close" class="icon-btn" type="button" aria-label="关闭账号管理">✕</button></div>
       <p class="runner-help">使用 Gitea 登录 PI Coffee，在这里连接个人或工作 GitHub 账号，授权仓库与 GitHub Actions 工作流操作。账号只供当前用户使用；已有账号请重新连接一次以补充工作流权限。</p>
@@ -590,10 +642,13 @@
         <div class="runner-fields">
           <label class="runner-wide">协助要求<textarea id="sshme-request" rows="2" required maxlength="65536" placeholder="想让我在这台电脑上做什么？"></textarea></label>
           <label class="runner-wide" id="sshme-duration-field" hidden>协助范围<select id="sshme-duration">
-            <option value="session">连续协助 · 本页当前对话，直到结束协助</option>
+            <option value="session">连续协助 · 仅当前对话，直到结束协助</option>
             <option value="once">仅本次请求</option>
           </select></label>
           <label class="runner-wide" id="sshme-borrow-field" hidden><input type="checkbox" id="sshme-borrow" />仅本次项目测试借用我的电脑，不更改默认测试机</label>
+          <label class="runner-wide" id="sshme-project-field" hidden>个人工程目录（可选）
+            <input id="sshme-project" maxlength="1024" autocomplete="off" placeholder="如 D:\project 或 /home/user/project，仅查看文件时留空" />
+          </label>
           <label class="runner-wide">你的电脑系统<select id="sshme-platform"><option value="linux">Linux</option><option value="macos">macOS</option><option value="windows">Windows</option></select></label>
           <label>SSH 地址<input id="sshme-host" required maxlength="253" placeholder="确认你的电脑 IP" /></label>
           <label>端口<input id="sshme-port" type="number" min="1" max="65535" value="22" required /></label>
@@ -615,7 +670,7 @@
     </dialog>
     <dialog id="runners-dialog" class="runners-dialog" aria-labelledby="runners-title">
       <div class="runner-heading"><h2 id="runners-title">配置测试服务器</h2><button id="runners-close" type="button" class="icon-btn" aria-label="关闭测试服务器配置">✕</button></div>
-      <p class="runner-help">当前账号的 Work 任务共用这台 Windows 电脑，需要 Linux 时可使用其 WSL。Agent 按需调用远程工具，普通问答不会连接，Chat 不使用此配置。</p>
+      <p class="runner-help">这是本账号的专用 Windows 测试机，也可使用 WSL。在「Work 的 SSH 连接」中可单独指定 Windows、Linux 测试机，设置项目或账号默认。普通问答不会连接，Chat 不使用此配置。</p>
       <div id="runners-list" class="runners-list"></div>
       <form id="runner-form" autocomplete="off">
         <h3 id="runner-form-title">Windows 电脑</h3>

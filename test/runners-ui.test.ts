@@ -87,3 +87,133 @@ it('shows provider unavailability without a dedicated desktop permission or pair
  expect(document.getElementById('runners-dialog')!.textContent).not.toMatch(/下一轮消息|收到测试服务器提示/);
  expect(document.getElementById('sshme-dialog')!.textContent).not.toContain('自动配对桌面');
 });
+
+it('adds a scoped login privately and hands a once-only key to the active Work without saving or sending text',async()=>{
+ document.documentElement.innerHTML=readFileSync('public/index.html','utf8');
+ HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};
+ HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');this.dispatchEvent(new Event('close'));};
+ const calls:any[]=[],once=vi.fn(()=>true);
+ vi.stubGlobal('fetch',vi.fn(async(url,options)=>{
+  expect(url).toBe('/api/runners');
+  expect(options.cache).toBe('no-store');
+  expect(options.headers['x-coffee-expected-scope']).toBe('alice');
+  calls.push(JSON.parse(options.body));
+  return {ok:true,json:async()=>({connections:[],editToken:'current',scopes:['conversation','project','account']})};
+ }));
+ const {initWorkConnections}=await import('../public/work-connections.js');
+ initWorkConnections({context:()=>({id:'task-a',owner:'alice'}),onOpen:vi.fn(),onOnce:once});
+ const get=(id:string)=>document.getElementById('work-ssh-'+id) as HTMLInputElement;
+ const set=(id:string,value:string)=>{get(id).value=value;get(id).dispatchEvent(new Event('change'));};
+ const fill=()=>{
+  set('host','build.test');set('username','ops');set('platform','linux');
+ };
+ get('btn').click();await tick();
+ expect(get('scope')?.value).toBe('conversation');
+ fill();set('scope','project');set('name','构建');set('password','private-synthetic');
+ get('save').click();get('save').click();await tick();
+ expect(calls).toEqual([
+  {action:'connection_settings',conversationId:'task-a'},
+  {action:'add_connection',conversationId:'task-a',scope:'project',editToken:'current',
+   connection:{host:'build.test',port:22,platform:'linux',username:'ops',password:'private-synthetic',name:'构建'}},
+  {action:'connection_settings',conversationId:'task-a'},
+ ]);
+ expect(get('password').value).toBe('');
+ expect(get('scope').value).toBe('conversation');
+ expect(JSON.stringify([localStorage,sessionStorage,document.documentElement.outerHTML])).not.toContain('private-synthetic');
+ fill();set('scope','once');set('method','key');
+ get('save').click();await tick();
+ expect(once).toHaveBeenCalledWith({host:'build.test',port:22,platform:'linux',username:'ops',keyOnly:true});
+ expect(calls).toHaveLength(3);
+ expect(get('dialog').hasAttribute('open')).toBe(false);
+});
+
+it('chooses a project test machine without copying a private password, executing or changing other platforms',async()=>{
+ document.documentElement.innerHTML=readFileSync('public/index.html','utf8');
+ HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};
+ HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');this.dispatchEvent(new Event('close'));};
+ const calls:any[]=[],target='S0123456789abcdef',mine='Sabcd456789abcdef';
+ const settings={editToken:'edit',scopes:['conversation','project','account'],
+  connections:[{name:'Mine',scope:'conversation',target:mine},{name:'Builder',scope:'project',target}].map(row=>({
+   ...row,host:'build.test',port:22,platform:'linux',username:'builder',hasPassword:true
+  }))};
+ vi.stubGlobal('fetch',vi.fn(async(_url,options)=>{
+  calls.push(JSON.parse(options.body));
+  return {ok:true,json:async()=>({...settings,testChoices:{version:'current',
+   choices:calls.length===1?[]:[{scope:'project',platform:'linux',target}]}})};
+ }));
+ const {initWorkConnections}=await import('../public/work-connections.js');
+ initWorkConnections({context:()=>({id:'task-a',owner:'alice'}),onOpen:vi.fn()});
+ const get=(id:string)=>document.getElementById('work-ssh-'+id) as HTMLInputElement;
+ const set=(id:string,value:string)=>{get(id).value=value;get(id).dispatchEvent(new Event('change'));};
+ get('btn').click();await tick();
+ expect(get('test-scope')?.value).toBe('conversation');
+ set('test-scope','project');set('test-platform','linux');
+ expect(get('test-target').textContent).not.toContain('Mine');
+ expect(get('test-target').textContent).toContain('Builder');
+ set('password','never-copy-this');set('test-target',target);
+ get('test-save').click();await tick();
+ expect(calls.map(row=>row.action)).toEqual(['connection_settings','select_target','connection_settings']);
+ expect(calls[1]).toEqual({action:'select_target',conversationId:'task-a',version:'current',editToken:'edit',
+  choice:{scope:'project',action:'set',platform:'linux',target}});
+ expect(get('password').value).toBe('');
+ expect(get('test-list').textContent).toMatch(/本项目.*Linux.*Builder/);
+});
+
+it('allows explicit cleanup of a retired login and never replays a write after a lost response',async()=>{
+ document.documentElement.innerHTML=readFileSync('public/index.html','utf8');
+ HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};
+ HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');this.dispatchEvent(new Event('close'));};
+ const calls:any[]=[],target='S0123456789abcdef';
+ vi.stubGlobal('fetch',vi.fn(async(_url,options)=>{
+  const body=JSON.parse(options.body);calls.push(body);
+  if(body.action!=='connection_settings')throw Error('reply lost');
+  return {ok:true,json:async()=>({connections:[],cleanup:calls.length===1?[{scope:'project',target}]:[],
+   scopes:['conversation','project','account'],editToken:'current'})};
+ }));
+ const {initWorkConnections}=await import('../public/work-connections.js');
+ initWorkConnections({context:()=>({id:'task-a',owner:'alice'}),onOpen:vi.fn()});
+ const btn=document.getElementById('work-ssh-btn')!,list=document.getElementById('work-ssh-list')!;
+ btn.click();await tick();
+ expect(list.textContent).toMatch(/本项目.*重试清理/);
+ expect(calls).toHaveLength(1);
+ list.querySelector('button')!.click();await tick();
+ expect(calls[1]).toEqual({action:'forget_connection',conversationId:'task-a',scope:'project',target,editToken:'current'});
+ expect(document.getElementById('work-ssh-status')!.textContent).toContain('未能确认');
+ document.getElementById('work-ssh-close')!.click();btn.click();await tick();
+ expect(list.textContent).toBe('');
+ expect(calls.map(c=>c.action)).toEqual(['connection_settings','forget_connection','connection_settings']);
+});
+
+it('manages only the open Work’s saved SSH connections, invalidates stale selections and clears secrets',async()=>{
+ document.documentElement.innerHTML=readFileSync('public/index.html','utf8');
+ HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};
+ HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');this.dispatchEvent(new Event('close'));};
+ const target='S0123456789abcdef',body:any[]=[];
+ let owner='alice';
+ vi.stubGlobal('fetch',vi.fn(async(url,opts)=>{
+  expect(url).toBe('/api/runners');
+  expect(opts.headers['x-coffee-expected-scope']).toBe('alice');
+  body.push(JSON.parse(opts.body));
+  return {ok:true,json:async()=>({ok:true,editToken:'edit',scopes:['conversation','project','account'],
+   connections:[{target,scope:'project',name:'Linux',username:'ops',host:'first.test',platform:'linux',port:22,hasPassword:true}]})};
+ }));
+ const {initWorkConnections}=await import('../public/work-connections.js');
+ const refresh=initWorkConnections({context:()=>({id:'task-a',owner}),onOpen:vi.fn()});
+ const button=document.getElementById('work-ssh-btn')!;
+ const dialog=document.getElementById('work-ssh-dialog')!;
+ button.click();await tick();
+ expect(body).toEqual([{action:'connection_settings',conversationId:'task-a'}]);
+ expect(dialog.textContent).toContain('ops@first.test');
+ expect(document.getElementById('work-ssh-list')!.textContent).toMatch(/项目.*已保存密码/);
+ const input=dialog.querySelector<HTMLInputElement>('#work-ssh-list input')!;
+ input.value='new-synthetic';
+ dialog.querySelector<HTMLButtonElement>('[data-change]')!.click();await tick();
+ expect(input.value).toBe('');
+ expect(body[1]).toEqual({action:'change_connection',conversationId:'task-a',target,password:'new-synthetic',scope:'project',editToken:'edit'});
+ expect(dialog.textContent).not.toContain('new-synthetic');
+ const old=dialog.querySelector<HTMLButtonElement>('[data-forget]')!;
+ owner='bob';refresh();old.click();await tick();
+ expect(dialog.hasAttribute('open')).toBe(false);
+ expect(dialog.textContent).not.toContain('ops@first.test');
+ expect(body.some(row=>row.action==='forget_connection')).toBe(false);
+});

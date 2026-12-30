@@ -16,9 +16,9 @@ import {throughWorkTools} from './fixtures/work-tool-bridge.js';
 
 const schema=(properties:object)=>({type:'object',properties,additionalProperties:false});
 const row={name:'personal',username:'fixture',platform:'windows',host:'personal.invalid',port:22,workdir:''};
-async function fixture(engine:'pi'|'codex',chat:boolean,allow=true,installed=false){
+async function fixture(engine:'pi'|'codex',chat:boolean,allow=true,installed=false,personalRoot?:string){
  const root=await mkdtemp(join(tmpdir(),'v2-sshme-tools-'));
- const sshme=new RunnerManager(join(root,'personal'),'sshme'),m=sshme.forConversation('task');
+ const sshme=new RunnerManager(personalRoot??join(root,'personal'),'sshme'),m=sshme.forConversation('task');
  const manager=new RunnerManager(join(root,'work'));
  await manager.handleWeb({action:'save',runner:{...row,host:'testing.invalid'}});
  const commands:string[]=[];
@@ -117,6 +117,9 @@ it.each(['pi','codex'] as const)('%s Work forwards the selected GUI grant and pr
    const search=async(origin:'testing'|'sshme')=>{
     const response=await invoke('search',{query:'desktop.inspect',origin,intent:origin==='testing'?'test':'assist'});
     expect(response.report.matches[0]).toMatchObject({name:'desktop.inspect',origin});
+    expect(response.report.matches[0].description).toMatch(/without control.+ID.+requestControl/);
+    if(process.env.PI_COFFEE_REMOTE_METRICS)console.log('coffee-discovery',JSON.stringify({engine,origin,
+     descriptionBytes:Buffer.byteLength(response.report.matches[0].description)}));
     return response.report.matches[0].handle;
    };
    const selected=await search('testing'),home=await search('sshme');
@@ -159,7 +162,7 @@ for(const engine of ['pi','codex'] as const)for(const personalFirst of [true,fal
    const personal:string[]=[];
    f.manager.run=async(_,op)=>{
     if(op.kind!=='exec')throw Error('unexpected operation');
-    f.commands.push(op.command);return {code:1,stdout:'test fixture',stderr:''};
+    f.commands.push(op.command);return {code:1,stdout:'TAP version 13\nnot ok 1 - assertion\n1..1',stderr:''};
    };
    f.m.run=async(_,op)=>{
     if(op.kind!=='exec')throw Error('unexpected operation');
@@ -210,6 +213,20 @@ for(const engine of ['pi','codex'] as const)for(const personalFirst of [true,fal
  });
 }
 
+it.each(['pi','codex'] as const)('%s does not carry one-shot work into a fresh confirmation of the same SSH login',async engine=>{
+ const f=await fixture(engine,false);
+ try{
+  const first=await f.assist();
+  const previous=await f.call('runner.exec',{environment:'windows',command:'read once'});
+  expect(previous).toMatchObject({workRef:expect.any(String),origin:'sshme',status:'verified'});
+  const next=await f.assist();
+  expect(next.runner.id).toBe(first.runner.id);
+  const stale=await f.request('search',{query:'runner.exec',resume:previous.workRef});
+  expect(stale).toMatchObject({reason:'target_changed',matches:[],dispatch:'not_sent'});
+  expect(await f.call('runner.exec',{environment:'windows',command:'read new'})).toMatchObject({status:'verified'});
+  expect(vi.mocked(f.m.run).mock.calls.filter(([,op])=>op.kind==='exec'&&op.command.startsWith('read'))).toHaveLength(2);
+ }finally{await f.dispose();}
+});
 for(const engine of ['pi','codex'] as const)for(const personalFirst of [true,false]){
  it(engine+' uses independently scoped handles over one address, personal first '+personalFirst,async()=>{
   const f=await fixture(engine,false);
@@ -326,8 +343,10 @@ for(const engine of ['pi','codex'] as const){
    const revision=(await f.manager.boundTarget('task'))!.revision;
    await f.m.handle({action:'end_sshme',continuation:first.continuation});
    await expect(f.begin(request,next.requestId)).rejects.toThrow();
-   await expect(f.tools.begin('user','task',request+manifest,media.requestId,images,false,revision)).resolves.toBe(false);
-   expect(verify).toHaveBeenCalledOnce();
+   // Revocation invalidates the destination even when the upload remains
+   // intact. Only the independent text below can still be delivered.
+   await expect(f.tools.begin('user','task',request+manifest,media.requestId,images,false,revision)).rejects.toThrow();
+   expect(verify).not.toHaveBeenCalled();
    expect(await f.request('search',{query:'runner.exec',origin:'sshme'})).toMatchObject({matches:[]});
    await expect(f.tools.begin('user','task',request+manifest,altered.requestId,images,false,revision)).rejects.toThrow();
    await expect(f.tools.begin('user','task','独立项目测试',queued.requestId,undefined,false,revision)).resolves.toBe(false);
@@ -750,6 +769,39 @@ it.each(['pi','codex'] as const)('limits explicit personal testing to the confir
  }finally{await f.dispose();}
 });
 
+it.each(['pi','codex'] as const)('stops the dedicated desktop on plain %s steering but preserves an independent SSH handle',async engine=>{
+ const f=await fixture(engine,false);
+ try{
+  const admit=(text:string,steer=false)=>{
+   const id='web-'+crypto.randomUUID();
+   f.tools.rememberInput('user','task',id,f.sshme)?.();
+   return f.tools.begin('user','task',text,id,undefined,steer);
+  };
+  await admit('查看测试机');
+  const inspect=await f.select('desktop.inspect','testing');
+  const edit=await f.select('desktop.run','testing');
+  const run=await f.select('runner.exec','testing');
+  const view=await f.call('desktop.inspect',{requestControl:true,image:true},inspect);
+  expect(view).toMatchObject({status:'observed',access:'control',frame:expect.any(String)});
+  const binding=f.opens[0];
+  expect(await binding.current()).toBe(true);
+  await admit('停止',true);
+  expect(await binding.current()).toBe(false);
+  expect(binding.signal.aborted).toBe(true);
+  expect(f.tools.desktopWork('user','task')).toBeUndefined();
+  await expect.poll(()=>f.close.mock.calls.length).toBe(1);
+  expect((await f.request('search',{query:'desktop.inspect',origin:'testing'})).matches).toEqual([]);
+  expect(await f.call('desktop.inspect',{},inspect)).toMatchObject({status:'refused',dispatch:'not_sent'});
+  expect(await f.call('desktop.run',{base:view.view,steps:[{op:'click',frame:view.frame}]},edit))
+   .toMatchObject({status:'refused',dispatch:'not_sent'});
+  expect(await f.call('runner.exec',{environment:'windows',command:'separate'},run)).toMatchObject({status:'verified'});
+  expect(f.sent).toEqual(['desktop.inspect']);
+  expect(f.commands).toEqual(['separate']);
+  await admit('再看看');
+  expect(await f.select('desktop.inspect','testing')).toBeTruthy();
+ }finally{await f.dispose();}
+});
+
 it.each(['pi','codex'] as const)('stops an unused personal association on %s without withdrawing dedicated testing',async engine=>{
  const f=await fixture(engine,false);
  try{
@@ -786,5 +838,385 @@ it('rejects a borrowed desktop action when testing pauses during provider open',
   await f.call('desktop.inspect',{window:'fixture'},match.handle);
   expect(f.opens).toHaveLength(1);
   expect(f.sent).toEqual([]);
+ }finally{await f.dispose();}
+});
+
+it.each(['pi','codex'] as const)('%s accepts a named personal self-check on the first confirmed Work request only',async engine=>{
+ const f=await fixture(engine,false);
+ try{
+  const {runner,desktopRevision}=await f.m.handle({action:'save',runner:row}) as any;
+  const first=await f.m.handle({action:'sshme',id:runner.id,multiResource:true,desktopForTurn:true,desktopRevision,
+   request:'在我的电脑上执行一次项目自检'}) as any;
+  await f.begin(first.prompt,first.requestId);
+  const find=(query:string)=>f.request('search',{query,origin:'sshme',intent:'test'});
+  const inspect=(await find('runner.inspect')).matches[0];
+  expect(inspect).toMatchObject({origin:'sshme',intent:'test'});
+  expect(await f.call('runner.inspect',{},inspect.handle)).toMatchObject({purpose:'sshme',intent:'test'});
+  expect(await f.select('desktop.inspect','sshme')).toBeTruthy();
+  expect((await find('desktop.inspect')).matches).toEqual([]);
+  expect((await find('desktop.run')).matches).toEqual([]);
+  const handle=(await find('runner.exec')).matches[0].handle;
+  expect(await f.call('runner.exec',{environment:'windows',command:'self-check'},handle))
+   .toMatchObject({purpose:'sshme',intent:'test',status:'verified'});
+  expect(vi.mocked(f.m.run).mock.calls.filter(([,op])=>op.kind==='exec'&&op.command==='self-check')).toHaveLength(1);
+  expect(f.commands).toEqual([]);
+  expect((await f.request('search',{query:'runner.exec',intent:'test'})).matches[0]).toMatchObject({origin:'testing'});
+  await writeFile(join(f.manager.root,'testing-policy.json'),JSON.stringify({version:1,pause:'all'}));
+  expect(await f.call('runner.exec',{environment:'windows',command:'blocked'},(await find('runner.exec')).matches[0].handle))
+   .toMatchObject({dispatch:'not_sent',reason:'testing_paused'});
+  await f.begin('next','next-request');
+  expect((await find('runner.exec')).matches).toEqual([]);
+  expect(f.commands).toEqual([]);
+ }finally{await f.dispose();}
+});
+
+it.each(['pi','codex'] as const)('%s clarifies plain Work without requesting a second login or dispatching a personal action',async engine=>{
+ const f=await fixture(engine,false);
+ try{
+  const profile=f.sshme.forConversation('task',async()=>({work:true,workspace:'a'.repeat(64),generation:'b'.repeat(64)}));
+  const saved=await profile.handle({action:'save',runner:row,continuous:true}) as any;
+  const first=await profile.handle({action:'sshme',id:saved.runner.id,request:'读文件并测试',multiResource:true,
+    desktopForTurn:true,desktopRevision:saved.desktopRevision,resumable:true,sessionRevision:saved.sessionRevision}) as any;
+  await f.begin(first.prompt,first.requestId);
+  const start=async(origin:'testing'|'sshme')=>f.call('runner.exec',{environment:'windows',command:'check'},await f.select('runner.exec',origin));
+  const home=await start('sshme'),dedicated=await start('testing');
+  const next=(id:string)=>{
+   f.tools.rememberInput('user','task',id,f.sshme,first.relation)?.();
+   return f.begin('继续',id);
+  };
+  await next('web-clarify');
+  const resume=(resume:string)=>f.request('search',{query:'runner.exec',resume});
+  const choices=await resume('auto');
+  expect(choices).toMatchObject({status:'needs_decision',reason:'ambiguous_work',dispatch:'not_sent'});
+  expect(choices.choices).toEqual(expect.arrayContaining([
+   expect.objectContaining({origin:'sshme',workRef:home.workRef}),expect.objectContaining({origin:'testing',workRef:dedicated.workRef})
+  ]));
+  expect(JSON.stringify(choices)).not.toMatch(/confirmationRequired|\/sshme|\.invalid/);
+  expect(f.commands).toEqual(['check']);
+  expect(f.opens).toEqual([]);
+  expect(vi.mocked(f.m.run).mock.calls.filter(([,op])=>op.kind==='exec'&&op.command==='check')).toHaveLength(1);
+  await next('web-selected');
+  const selected=(await resume(home.workRef)).matches[0];
+  expect(await f.call('runner.exec',{environment:'windows',command:'next'},selected.handle))
+   .toMatchObject({origin:'sshme',workRef:home.workRef,status:'verified'});
+ }finally{await f.dispose();}
+});
+
+it.each(['pi','codex'] as const)('%s continues ten Work turns after one SSHME confirmation, including a page renewal and an independent test',async engine=>{
+ const f=await fixture(engine,false);
+ try{
+  const profile=f.sshme.forConversation('task',async()=>({work:true,workspace:'a'.repeat(64),generation:'b'.repeat(64)}));
+  const saved=await profile.handle({action:'save',runner:row,continuous:true}) as any;
+  const id=saved.runner.id;
+  const first=await profile.handle({action:'sshme',id,request:'读取个人工程',multiResource:true,
+    desktopForTurn:true,desktopRevision:saved.desktopRevision,resumable:true,sessionRevision:saved.sessionRevision}) as any;
+  await f.begin(first.prompt,first.requestId);
+  await f.tools.settle('user','task');
+  // The initial Windows confirmation probes Windows and optional WSL.
+  const initial=vi.mocked(f.m.run).mock.calls.map(([,op])=>op);
+  expect(initial).toEqual([{kind:'test'},{kind:'test',environment:'wsl'}]);
+  let page=first;
+  for(let i=0;i<10;i++){
+   if(i===4){
+    page=await profile.handle({action:'resume_sshme',relation:first.relation});
+    expect(page.relation).toBe(first.relation);
+    expect(page.continuation).not.toBe(first.continuation);
+   }
+   const text=i===6?'在专用测试机验证':'继续';
+   const link=await profile.handle({action:'associate',id,continuation:page.continuation,request:text}) as any;
+   await f.begin(text,link.requestId);
+   const origin=i===6?'testing':'sshme';
+   const handle=await f.select('runner.exec',origin);
+   expect(await f.call('runner.exec',{environment:'windows',command:'marker-'+i},handle))
+    .toMatchObject({status:'verified',origin});
+   await f.tools.settle('user','task');
+  }
+  expect(f.commands).toEqual(['marker-6']);
+  const calls=vi.mocked(f.m.run).mock.calls.map(([,operation])=>operation);
+  expect(calls.filter(op=>op.kind==='test')).toEqual(initial);
+  expect(calls.filter(op=>op.kind==='exec')).toHaveLength(9);
+  await profile.handle({action:'end_sshme',continuation:page.continuation});
+  await f.begin('下一项','ordinary-after-end');
+  expect(await f.request('search',{query:'runner.inspect',origin:'sshme'})).toMatchObject({reason:'sshme_reconfirmation_required'});
+  expect(await f.select('runner.inspect','testing')).toBeTruthy();
+ }finally{await f.dispose();}
+});
+
+it.each(['initial','explicit continuation','active steer','deferred steer','original before steer'] as const)(
+ 'keeps every accepted file check on autonomous personal work (%s)',async phase=>{
+ const f=await fixture('codex',false);
+ try{
+  const home=f.sshme.forConversation('task',async()=>({work:true,workspace:'a'.repeat(64),generation:'b'.repeat(64)}));
+  const {runner,desktopRevision,sessionRevision}=await home.handle({action:'save',runner:row,continuous:true}) as any;
+  const id=runner.id,manifest='\n\n[已上传到工作目录的文件]\n- ../attachments/sample (1 B)';
+  let changed='';
+  const bind=(name:string)=>async()=>async()=>{if(changed===name)throw Error('changed');};
+  const begin=async(requestId:string,text:string,steer=false)=>{
+   f.tools.rememberInput('user','task',requestId,f.sshme)?.();
+   const personal=await f.tools.begin('user','task',text,requestId,undefined,steer);
+   if(personal&&!steer)await f.tools.confirmDelivery('user','task',requestId);
+  };
+  const page=await home.handle({action:'sshme',id,request:'仅后台',multiResource:true,resumable:true,
+   desktopForTurn:true,desktopRevision,sessionRevision,manifest,files:[{}]},bind('initial')) as any;
+  await begin(page.requestId,page.prompt+manifest);
+  let requestId=page.requestId;
+  if(phase!=='initial'){
+   const follow=async(action:string,request:string,steer=false)=>{
+    const {requestId}=await home.handle({action,id,request,continuation:page.continuation,manifest,files:[{}]},
+     bind(steer?'added':'original')) as any;
+    await begin(requestId,request+manifest,steer);
+    return requestId;
+   };
+   requestId=await follow(phase==='explicit continuation'?'continue_sshme':'associate','继续');
+   if(phase==='active steer')await f.select('runner.inspect','sshme');
+   if(phase!=='explicit continuation')await follow('associate','只看',true);
+  }
+  const renew=async()=>{
+   await f.tools.settle('user','task');
+   f.tools.continueGoal('user','task',requestId);
+  };
+  await renew();
+  const handle=await f.select('desktop.inspect','sshme');
+  expect(await f.call('desktop.inspect',{window:'fixture'},handle)).toMatchObject({status:'observed'});
+  expect(f.modes).toEqual([phase==='initial'||phase==='explicit continuation'?'background':'view']);
+  changed=phase==='initial'?'initial':phase==='explicit continuation'||phase==='original before steer'?'original':'added';
+  await renew();
+  expect(await f.request('search',{query:'runner.exec',origin:'sshme'})).toMatchObject({
+   matches:[],reason:'sshme_attachment_changed',dispatch:'not_sent'});
+  expect(await f.request('search',{query:'desktop.inspect',origin:'sshme'})).toMatchObject({matches:[]});
+  const test=await f.select('runner.exec','testing');
+  expect(await f.call('runner.exec',{environment:'windows',command:'independent'},test)).toMatchObject({status:'verified'});
+  expect(f.commands).toEqual(['independent']);
+  expect(f.hosts).toHaveLength(1);
+ }finally{await f.dispose();}
+});
+
+for(const engine of ['pi','codex'] as const){
+ it.each([['只看','view'],['仅后台','background'],['只看','changed']] as const)(
+  engine+' preserves the original attachment and personal restriction on deferred goal access (%s, %s)',async(request,expected)=>{
+  const f=await fixture(engine,false);
+  try{
+   const home=f.sshme.forConversation('task',async()=>({work:true,workspace:'a'.repeat(64),generation:'b'.repeat(64)}));
+   const saved=await home.handle({action:'save',runner:row,continuous:true}) as any;
+   const id=saved.runner.id;
+   const first=await home.handle({action:'sshme',id,request:'协助',multiResource:true,resumable:true,
+    desktopForTurn:true,desktopRevision:saved.desktopRevision,sessionRevision:saved.sessionRevision}) as any;
+   await f.begin(first.prompt,first.requestId);
+   const manifest='\n\n[已上传到工作目录的文件]\n- ../attachments/sample (1 B)';
+   let changed=false;
+   const {requestId}=await home.handle({action:'associate',id,request,manifest,files:[{}],continuation:first.continuation},
+    async()=>async()=>{if(changed)throw Error('changed');}) as any;
+   await f.begin(request+manifest,requestId);
+   const test=await f.select('runner.exec','testing');
+   expect(await f.call('runner.exec',{environment:'windows',command:'dedicated'},test)).toMatchObject({status:'verified'});
+   await f.tools.settle('user','task');
+   changed=expected==='changed';
+   f.tools.continueGoal('user','task',requestId);
+   const lookup=await f.request('search',{query:'desktop.inspect',origin:'sshme'});
+   if(changed){
+    expect(lookup).toMatchObject({matches:[],reason:'sshme_attachment_changed'});
+    expect(f.modes).toEqual([]);
+   }else{
+    expect(await f.call('desktop.inspect',{window:'fixture'},lookup.matches[0].handle)).toMatchObject({status:'observed'});
+    expect(f.modes).toEqual([expected]);
+   }
+   expect(await f.select('runner.inspect','testing')).toBeTruthy();
+   expect(f.commands).toEqual(['dedicated']);
+  }finally{await f.dispose();}
+ });
+
+ it.each(['thinking','queue','stale','attachment','cancel'] as const)(engine+' keeps long Work access scoped to the accepted input (%s)',async phase=>{
+  const f=await fixture(engine,false);
+  const profile=f.sshme.forConversation('task',async()=>({work:true,workspace:'a'.repeat(64),generation:'b'.repeat(64)}));
+  const now=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(now);
+  try{
+   const saved=await profile.handle({action:'save',runner:row,continuous:true}) as any;
+   const id=saved.runner.id,request='继续';
+   const first=await profile.handle({action:'sshme',id,request,multiResource:true,resumable:true,
+    desktopForTurn:true,desktopRevision:saved.desktopRevision,sessionRevision:saved.sessionRevision}) as any;
+   await f.begin(request,first.requestId);
+   const stale=await f.select('runner.inspect','sshme');
+   const check=vi.fn(async()=>{});
+   const manifest=phase==='attachment'?'\n\n[已上传到工作目录的文件]\n- ../attachments/example (1 B)':'';
+   const next=await profile.handle({action:'associate',id,continuation:first.continuation,request,manifest,
+    ...(manifest?{files:[{}]}:{})},async()=>check) as any;
+   const revision=(await f.manager.boundTarget('task'))!.revision;
+   if(phase==='queue'||phase==='cancel'){
+    f.sshme.holdQueuedAssociation('task',next.requestId);
+    if(phase==='cancel')f.sshme.discardAssociation('task',next.requestId);
+    clock.mockReturnValue(now+3_600_000);
+    if(phase==='cancel'){
+     await expect(f.tools.begin('user','task',request,next.requestId,undefined,false,revision)).rejects.toThrow();
+     return;
+    }
+    await f.tools.begin('user','task',request,next.requestId,undefined,false,revision);
+   }else await f.begin(request+manifest,next.requestId);
+   if(phase==='stale')expect(await f.call('runner.inspect',{},stale)).toMatchObject({reason:'stale_handle',dispatch:'not_sent'});
+   if(phase==='thinking')clock.mockReturnValue(now+3_600_000);
+   if(phase==='attachment'){
+    check.mockRejectedValue(Error('changed'));
+    expect(await f.request('search',{query:'runner.inspect',origin:'sshme'})).toMatchObject({reason:'sshme_attachment_changed',matches:[]});
+   }else{
+    const handle=await f.select('runner.inspect','sshme');
+    expect(await f.call('runner.inspect',{},handle)).toMatchObject({origin:'sshme'});
+   }
+   expect(await f.select('runner.inspect','testing')).toBeTruthy();
+   await f.tools.settle('user','task');
+   await expect(f.begin(request+manifest,next.requestId)).rejects.toThrow();
+   expect(f.commands).toEqual([]);
+  }finally{clock.mockRestore();await f.dispose();}
+ });
+}
+
+it('bounds long Work access to the original session, never reviving a late draft or a revoked queue entry',async()=>{
+ const f=await fixture('codex',false),clock=vi.spyOn(Date,'now');
+ const now=Date.now(),request='继续';
+ try{
+  const profile=f.sshme.forConversation('task',async()=>({work:true,workspace:'a'.repeat(64),generation:'b'.repeat(64)}));
+  const saved=await profile.handle({action:'save',runner:row,continuous:true}) as any;
+  const id=saved.runner.id;
+  const first=await profile.handle({action:'sshme',id,request,multiResource:true,resumable:true,
+    desktopForTurn:true,desktopRevision:saved.desktopRevision,sessionRevision:saved.sessionRevision}) as any;
+  await f.begin(request,first.requestId);
+  const input={action:'associate',id,request,continuation:first.continuation};
+  const draft=await profile.handle(input) as any,queued=await profile.handle(input) as any;
+  f.sshme.holdQueuedAssociation('task',queued.requestId);
+  clock.mockReturnValue(now+3_600_000);
+  f.sshme.holdQueuedAssociation('task',draft.requestId);
+  await expect(f.begin(request,draft.requestId)).rejects.toThrow();
+  await f.begin('普通输入','unassociated');
+  expect(await f.request('search',{query:'runner.inspect',origin:'sshme'})).toMatchObject({reason:'sshme_input_not_associated'});
+  const page=await profile.handle({action:'resume_sshme',relation:first.relation}) as any;
+  await profile.handle({action:'end_sshme',continuation:page.continuation});
+  const revision=(await f.manager.boundTarget('task'))!.revision;
+  await f.tools.begin('user','task',request,queued.requestId,undefined,false,revision);
+  expect(await f.request('search',{query:'runner.inspect',origin:'sshme'})).toMatchObject({reason:'sshme_reconfirmation_required'});
+  expect(await f.select('runner.inspect','testing')).toBeTruthy();
+  expect(f.commands).toEqual([]);
+ }finally{clock.mockRestore();await f.dispose();}
+});
+
+it.each(['initial','plain','steer','deferred steer'])('keeps the %s personal desktop restriction on a fresh Host and engine',async stage=>{
+ const first=await fixture('pi',false);
+ const context=async()=>({work:true,workspace:'a'.repeat(64),generation:'b'.repeat(64)});
+ try{
+  const personal=first.sshme.forConversation('task',context);
+  const saved=await personal.handle({action:'save',continuous:true,runner:row}) as any;
+  const page=await personal.handle({action:'sshme',id:saved.runner.id,request:stage==='initial'?'只能后台':'协助我',
+   multiResource:true,resumable:true,desktopForTurn:true,desktopRevision:saved.desktopRevision,sessionRevision:saved.sessionRevision}) as any;
+  await first.begin(page.prompt,page.requestId);
+  const associate=(request:string)=>personal.handle({action:'associate',id:saved.runner.id,request,continuation:page.continuation}) as Promise<any>;
+  if(stage==='deferred steer')await first.begin('请稍等',(await associate('请稍等')).requestId);
+  if(stage==='plain'){
+   const id='web-'+crypto.randomUUID();
+   first.tools.rememberInput('user','task',id,first.sshme,page.relation)?.();
+   await first.begin('只看',id);
+   expect(first.hosts).toEqual([]);
+  }else if(stage!=='initial')await first.tools.begin('user','task','只看',(await associate('只看')).requestId,undefined,true);
+  first.tools.withdraw('user','task');
+  const next=await fixture('codex',false,true,false,first.sshme.root);
+  try{
+   const other=next.sshme.forConversation('task',context);
+   const fresh=await other.handle({action:'resume_sshme'}) as any;
+   expect(fresh).toMatchObject({active:true,relation:page.relation});
+   const request=await other.handle({action:'continue_sshme',id:fresh.id,continuation:fresh.continuation,request:'继续'}) as any;
+   await next.begin(request.prompt,request.requestId);
+   const handle=await next.select('desktop.inspect','sshme');
+   expect((await next.call('desktop.inspect',{window:'fixture'},handle)).status).toBe('observed');
+   expect(next.modes).toEqual([stage==='initial'?'background':'view']);
+  }finally{await next.dispose();}
+ }finally{await first.dispose();}
+});
+
+it.each(['active','deferred','failed lookup','held lookup'])('steers ordinary Work without transferring the %s personal capability',async phase=>{
+ const f=await fixture('pi',false);
+ const gate=Promise.withResolvers<string|undefined>();
+ try{
+  const home=f.sshme.forConversation('task',async()=>({work:true,workspace:'a'.repeat(64),generation:'b'.repeat(64)}));
+  const saved=await home.handle({action:'save',continuous:true,runner:row}) as any;
+  const first=await home.handle({action:'sshme',request:'连接',multiResource:true,resumable:true,id:saved.runner.id,
+   desktopForTurn:true,desktopRevision:saved.desktopRevision,sessionRevision:saved.sessionRevision}) as any;
+  await f.begin(first.prompt,first.requestId);
+  const admit=(text:string,steer=false)=>{
+   const id='web-'+crypto.randomUUID();
+   f.tools.rememberInput('user','task',id,f.sshme,first.relation)?.();
+   return f.tools.begin('user','task',text,id,undefined,steer);
+  };
+  await admit('普通消息');
+  const test=await f.select('runner.exec','testing');
+  if(phase!=='deferred')await f.select('desktop.run','sshme');
+  if(phase==='failed lookup')vi.spyOn(f.sshme,'relationVersion').mockRejectedValueOnce(Error('fixture'));
+  if(phase==='held lookup')vi.spyOn(f.sshme,'relationVersion').mockReturnValueOnce(gate.promise);
+  await expect(admit('只看',true)).resolves.toBe(false);
+  expect(await f.call('runner.exec',{environment:'windows',command:'independent'},test)).toMatchObject({stdout:'Test-A'});
+  expect((await f.request('search',{query:'desktop.run',origin:'sshme'})).matches).toEqual([]);
+  if(phase==='failed lookup'){
+   expect((await f.request('search',{query:'runner.inspect',origin:'sshme'})).matches).toEqual([]);
+  }else{
+   gate.resolve(first.relation);
+   await admit('继续');
+   expect((await f.request('search',{query:'desktop.run',origin:'sshme'})).matches).toEqual([]);
+   expect(await f.select('runner.inspect','sshme')).toBeTruthy();
+  }
+  expect(f.hosts).toEqual([]);
+ }finally{gate.resolve(undefined);await f.dispose();}
+});
+
+it('keeps an admitted explicit continuation through queue delay and never downgrades revoked attachment input',async()=>{
+ const f=await fixture('codex',false),clock=vi.spyOn(Date,'now'),now=Date.now();
+ try{
+  const home=f.sshme.forConversation('task',async()=>({work:true,workspace:'a'.repeat(64),generation:'b'.repeat(64)}));
+  const saved=await home.handle({action:'save',continuous:true,runner:row}) as any;
+  const first=await home.handle({action:'sshme',request:'连接',multiResource:true,resumable:true,id:saved.runner.id,
+   desktopForTurn:true,desktopRevision:saved.desktopRevision,sessionRevision:saved.sessionRevision}) as any;
+  await f.begin(first.prompt,first.requestId);
+  const req={id:saved.runner.id,continuation:first.continuation,request:'明确请求'};
+  const admitted=await home.handle({...req,action:'continue_sshme'}) as any;
+  const draft=await home.handle({...req,action:'continue_sshme'}) as any;
+  f.sshme.holdQueuedAssociation('task',admitted.requestId);
+  const revision=(await f.manager.boundTarget('task'))!.revision;
+  clock.mockReturnValue(now+3_600_000);
+  await expect(f.tools.begin('user','task',req.request,admitted.requestId,undefined,false,revision)).resolves.toBe(true);
+  await expect(f.begin(req.request,draft.requestId)).rejects.toThrow();
+  await expect(f.begin(req.request,admitted.requestId)).rejects.toThrow();
+  const page=await home.handle({action:'resume_sshme',relation:first.relation}) as any;
+  const images=[{type:'image' as const,mimeType:'image/png',data:'YWJj'}];
+  const attachment=await home.handle({...req,action:'associate',continuation:page.continuation,images}) as any;
+  f.sshme.holdQueuedAssociation('task',attachment.requestId);
+  await home.handle({action:'end_sshme',continuation:page.continuation});
+  await expect(f.tools.begin('user','task',req.request,attachment.requestId,images,false,revision)).rejects.toThrow();
+  expect(f.hosts).toEqual([]);
+ }finally{clock.mockRestore();await f.dispose();}
+});
+
+it.each(['logout','checkout','in-flight admission','cancel','other task','close'])(
+ 'retires only the matching unclaimed Work input upon %s',async phase=>{
+ const f=await fixture('pi',false);
+ try{
+  const home=f.sshme.forConversation('task',async()=>({work:true,workspace:'a'.repeat(64),generation:'b'.repeat(64)}));
+  const saved=await home.handle({action:'save',continuous:true,runner:row}) as any;
+  const first=await home.handle({action:'sshme',request:'连接',multiResource:true,resumable:true,id:saved.runner.id,
+   desktopForTurn:true,desktopRevision:saved.desktopRevision,sessionRevision:saved.sessionRevision}) as any;
+  await f.begin(first.prompt,first.requestId);
+  const id='web-'+crypto.randomUUID();
+  const accepted=f.tools.rememberInput('user','task',id,f.sshme,first.relation)!;
+  if(phase!=='in-flight admission')accepted();
+  if(phase==='logout'||phase==='in-flight admission')f.tools.revokeTemporary('user');
+  if(phase==='checkout')f.tools.revokeTemporary('user','task');
+  if(phase==='other task')f.tools.revokeTemporary('user','other');
+  if(phase==='cancel')f.tools.forgetInput('user','task',id);
+  if(phase==='in-flight admission')accepted();
+  if(phase==='close'){
+   await f.tools.close();
+   expect(f.tools.forgetInput('user','task',id)).toBeUndefined();
+   return;
+  }
+  await f.begin('普通队列输入',id);
+  expect(await f.select('runner.inspect','testing')).toBeTruthy();
+  const result=await f.request('search',{query:'runner.inspect',origin:'sshme'});
+  if(phase==='other task')expect(result.matches[0]).toMatchObject({origin:'sshme'});
+  else expect(result.matches).toEqual([]);
+  expect(f.commands).toEqual([]);
+  expect(f.hosts).toEqual([]);
  }finally{await f.dispose();}
 });

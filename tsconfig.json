@@ -3,6 +3,14 @@
     "target": "ES2022",
     "module": "NodeNext",
     "paths": {
+      "@computer-use/provider": [
+        "./node_modules/@computer-use/provider/provider/index.d.mts",
+        "./src/host/optional-policy/computer-use.d.mts"
+      ],
+      "@pi-coffee/desktop-provider": [
+        "./node_modules/@pi-coffee/desktop-provider/provider/index.d.mts",
+        "./src/host/optional-policy/desktop-provider.d.mts"
+      ],
       "pi-coffee-mishu/host-policy": [
         "./src/host/optional-policy/host-policy.d.mts"
       ]

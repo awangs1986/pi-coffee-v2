@@ -22,10 +22,10 @@ it.skipIf(!cli)('reads both native templates in disposable threads without touch
   const s=await factory.create({sessionId:'work'});
   try{
    const original=s.getHistoryBinding!();
-   await s.setTurnInstructions!(undefined,true);
-   await s.runCommand!('plan','on');await s.setTurnInstructions!(undefined,true);
-   await s.runCommand!('plan','off');await s.setTurnInstructions!(undefined,true);
-   await s.setTurnInstructions!(undefined,false);
+   await s.setTurnInstructions!('Use the selected speech profile.');
+   await s.runCommand!('plan','on');await s.setTurnInstructions!('Use the selected speech profile.');
+   await s.runCommand!('plan','off');await s.setTurnInstructions!('Use the selected speech profile.');
+   await s.setTurnInstructions!(undefined);
    expect(s.getHistoryBinding!()).toBe(original);
    const calls=spy.mock.calls;
    expect(calls.some(([m])=>m.startsWith('turn/'))).toBe(false);

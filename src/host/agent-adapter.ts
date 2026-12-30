@@ -73,6 +73,14 @@ export interface AgentModels {
 /** Evidence returned by a native prompt RPC. A successful void return carries no native ID. */
 export interface NativePromptAcceptance { nativeRunId: string }
 
+/** Private lifecycle evidence. Only the installed adapter can attest to a
+ * continuation of the same goal. Never project it into Web events or history. */
+export interface NativeRun {
+  id:string;
+  source:'delivery'|'goal'|'resume'|'external';
+  goal?:symbol;
+}
+
 export type GoalCapability = 'single'|'goal'|'conflict'|'unavailable';
 /** Issued only by Host queue admission. Recheck immediately before each mutation. */
 export interface NativeGoal {
@@ -84,6 +92,8 @@ export interface NativeGoal {
 }
 
 export interface AgentSession {
+  /** A status-only Work client can acquire its normal tools on a fresh native connection. */
+  toolsRestored?():boolean;
   /** Pinned implementation chosen by the resident, never supplied by the browser. */
   executorVersion?:string;
   executorDigest?:string;
@@ -102,7 +112,9 @@ export interface AgentSession {
   probeBackgroundState?(): {known:boolean;active:number};
   backgroundState?(): Promise<{known:boolean;active:number}>;
   /** Stable opt-in instruction slot; never appends another historical message. */
-  setTurnInstructions?(instructions:string|undefined,assistance?:boolean):Promise<void>;
+  setTurnInstructions?(instructions:string|undefined):Promise<void>;
+  /** Input facts are out of band and are not a grant or a speech profile. */
+  promptWithContext?(text:string,images:ImageInput[]|undefined,context:import('./input-context.js').InputContext):Promise<void|NativePromptAcceptance>;
   prompt(text: string, images?: ImageInput[], correlation?:{runId:string}): Promise<void | NativePromptAcceptance>;
   /** Interrupt a running turn after its current tool calls. */
   steer(text: string, images?: ImageInput[]): Promise<void>;
@@ -130,7 +142,7 @@ export interface AgentSession {
   compact(): Promise<void>;
   /** Answer a blocking extension dialog (select / confirm / input / editor). */
   respondUi(response: UiResponse): Promise<void>;
-  onEvent(listener: (event: unknown) => void): () => void;
+  onEvent(listener: (event: unknown, run?:NativeRun) => void): () => void;
   stop(): Promise<void>;
 }
 

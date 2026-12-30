@@ -1,3 +1,5 @@
+import {LocalSendTransfers, type LocalSendEvent, type LocalSendTarget} from './localsend.js';
+export type {LocalSendEvent, LocalSendFile, LocalSendReceipt, LocalSendTarget} from './localsend.js';
 import {MaintenanceGate} from '../shared/maintenance.js';
 import {taskRepositoryGate} from './task-repository-gate.js';
 import type { Workspaces } from "./workspaces.js";
@@ -34,6 +36,8 @@ export interface TransferServerOptions {
   alias?: string;
   maxFileBytes?: number;
   maxBatchBytes?: number;
+  /** Confirmed Host staging events, separate from browser announcements. */
+  onLocalSend?: (event: LocalSendEvent) => void;
   /** Transfer lifecycle events for a scope (a Session id), forwarded to its browsers. */
   onEvent?: (scope: string, event: JsonValue) => void;
   /**
@@ -102,7 +106,7 @@ export class TransferServer {
   private readonly roots = new Map<string, string>();         // scope -> per-user root (ADR-0010)
   private readonly inboxScopes = new Map<string, string>();   // opaque grant -> original session inbox
   private readonly activeRequests = new Map<string,Set<IncomingMessage>>();
-  maintenanceWrites(){return this.activeRequests.size>0||[...this.uploads.values()].some(upload=>
+  maintenanceWrites(){return this.files.busy||this.activeRequests.size>0||[...this.uploads.values()].some(upload=>
     [...upload.files.values()].some(file=>file.state==='uploading'));}
   private readonly uploads = new Map<string, UploadSession>(); // upload session id -> session
   // Only completed, workspace-bound uploads can back an SSHME request.
@@ -111,7 +115,9 @@ export class TransferServer {
   private readonly packages = new Map<string, {
     bytes: Buffer; until: number; current: () => boolean; revoke: () => void;
   }>();
+  private readonly files: LocalSendTransfers;
   private readonly fingerprint: string;
+  private readonly pin: string;
   private readonly secure: boolean;
   private started = false;
   private readonly workspaces?: Workspaces;
@@ -129,7 +135,13 @@ export class TransferServer {
     this.onEvent = options.onEvent;
     this.secure = options.tls !== undefined;
     // LocalSend convention: over HTTPS the fingerprint is the certificate's SHA-256.
-    this.fingerprint = options.tls ? new X509Certificate(options.tls.cert).fingerprint256.replace(/:/g, "").toLowerCase() : randomBytes(16).toString("hex");
+    const cert = options.tls && new X509Certificate(options.tls.cert);
+    this.fingerprint = cert ? cert.fingerprint256.replace(/:/g, "").toLowerCase() : randomBytes(16).toString("hex");
+    this.pin = cert ? 'sha256//' + createHash('sha256').update(cert.publicKey.export({type: 'spki', format: 'der'})).digest('base64') : '';
+    this.files = new LocalSendTransfers(() =>
+      this.started && this.secure && !this.maintenance.blocked()
+        ? {url: this.publicUrl() + API + '/file', fingerprint: this.fingerprint, pin: this.pin, limit: this.maxFileBytes}
+        : undefined, isCredentialFileName, options.onLocalSend);
     const handler = (request: IncomingMessage, response: ServerResponse) => void this.handle(request, response).catch((error) => {
       if (!response.headersSent) sendJson(response, 500, { message: error instanceof Error ? error.message : "Unknown error" });
       else response.destroy();
@@ -152,6 +164,7 @@ export class TransferServer {
 
   async close(): Promise<void> {
     if (!this.started) return;
+    this.files.revokeAll();
     this.published.clear();
     for (const offer of this.packages.values()) offer.revoke();
     this.http.closeAllConnections();
@@ -164,6 +177,9 @@ export class TransferServer {
     if (address === null || typeof address === "string") throw new Error("TransferServer is not listening");
     return { host: this.host, port: address.port };
   }
+
+  get directAvailable() { return this.started && this.secure && !this.maintenance.blocked(); }
+  bind(target: LocalSendTarget) { return this.files.bind(target); }
 
   /** A short-lived offer for the pinned assistant, independent of browser file grants. */
   offerDesktopPackage(bytes: Buffer, current: () => boolean) {
@@ -227,7 +243,7 @@ export class TransferServer {
     return token;
   }
 
-  revokeAll(): void { for (const offer of this.packages.values()) offer.revoke(); this.tokens.clear(); this.tokenExpiry.clear(); this.uploads.clear(); this.published.clear(); this.roots.clear();this.inboxScopes.clear();this.workspaceScopes.clear();this.artifactResolvers.clear(); }
+  revokeAll(): void { this.files.revokeAll(); for (const offer of this.packages.values()) offer.revoke(); this.tokens.clear(); this.tokenExpiry.clear(); this.uploads.clear(); this.published.clear(); this.roots.clear();this.inboxScopes.clear();this.workspaceScopes.clear();this.artifactResolvers.clear(); }
 
   private forgetPublished(scope:string){
     for(const [key,row] of this.published)if(row.scope===scope)this.published.delete(key);
@@ -307,6 +323,7 @@ export class TransferServer {
   }
 
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    if (request.url === API + '/file') return this.files.serve(request, response);
     if (request.url?.startsWith(API + '/desktop-package')) {
       this.serveDesktopPackage(request, response);
       return;

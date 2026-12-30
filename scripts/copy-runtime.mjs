@@ -42,6 +42,5 @@ await cp(resolve(root, 'src/host/git-email-privacy.mjs'), resolve(root, 'dist/sr
 
 
 // Authenticate the packed source and installed tree before a release can be staged.
-const {verifyDesktopInstall,verifyDesktopSource}=await import('../dist/src/host/desktop-artifacts.js');
-await verifyDesktopSource(root);
-await verifyDesktopInstall();
+const {verifyDesktopBuild}=await import('../dist/src/host/desktop-artifacts.js');
+await verifyDesktopBuild(root,process.env.PI_COFFEE_BUILD_DESKTOP);

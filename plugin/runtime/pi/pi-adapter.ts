@@ -1,7 +1,9 @@
+import type {InputContext} from '../../../src/host/input-context.js';
 import {launchWitness} from '../../../src/host/executor-rollback.js';
 import { PiSubagents } from "./subagents.js";
-import {goalPlusCapability,startGoalPlus} from './goal.js';
-import type {NativeGoal} from '../../../src/host/agent-adapter.js';
+import {statusEnvironment,type WorkStatus} from '../../../src/host/work-status.js';
+import {goalPlusBusy,goalPlusCapability,goalPlusDispatch,startGoalPlus} from './goal.js';
+import type {NativeGoal,NativeRun} from '../../../src/host/agent-adapter.js';
 import {isDesktopTool,privateSummary,projectDesktopEvent} from '../../../src/host/history-redaction.js';
 import {bounded,preparationExecution,preparationBudget} from '../../../src/host/preparation-execution.js';
 import {spawn,type ChildProcess} from 'node:child_process';
@@ -69,6 +71,7 @@ export interface RpcPiSessionFactoryOptions {
   env?: Record<string, string>;
   extensionsForSession?: (id:string)=>Promise<string[]>;
   coffeeTools?:(id:string)=>Promise<import('../../../src/host/tool-registry/client.js').CoffeeEndpoint|undefined>;
+  workStatus?:(id:string)=>Promise<WorkStatus|undefined>;
   envForSession?: (id:string) => Promise<Record<string,string>>;
   cwdForSession?: (id: string, existing: boolean) => Promise<string>;
 }
@@ -84,6 +87,7 @@ export const HOST_STRIPPED_ENV_KEYS = [
   "PI_COFFEE_RELAY_TOKENS",
   "SERPER_API_KEY",
   "PI_COFFEE_ASSIST_CLI","PI_COFFEE_ASSIST_TOKEN","PI_COFFEE_ASSIST_URL",
+  "PI_COFFEE_WORK_STATUS","PI_COFFEE_WORK_STATUS_URL","PI_COFFEE_WORK_STATUS_TOKEN",
   "COFFEE_TOOLS_URL","COFFEE_TOOLS_TOKEN","COFFEE_DESKTOP_TOKEN","COFFEE_DESKTOP_URL","COFFEE_DESKTOP_ACCESS",
   "PI_COFFEE_GITEA_CLIENT_SECRET",
   // Host-side Gitea forge token (workspace/git helper); never inherit into Agent children.
@@ -254,7 +258,7 @@ export class RpcPiSessionFactory implements PiSessionFactory {
     // Keep the account's provider/model policy and writer custody. Do not
     // inherit the project cwd, instructions, tools, credentials or Pi thread.
     const chat = new RpcPiSessionFactory({...this.options, cwd, sessionDir:join(root,'sessions'),
-      cwdForSession:undefined, coffeeTools:undefined, instructions:undefined,
+      cwdForSession:undefined, coffeeTools:undefined, workStatus:undefined, instructions:undefined,
       extensionsForSession:async () => runtime?.extensions ?? [],
       envForSession:async () => ({...runtime?.env, PI_COFFEE_INITIAL_MODE:'chat',
         PI_COFFEE_WORKSPACE_CWD:cwd, PI_COFFEE_DATA_ROOT:cwd}),
@@ -273,6 +277,8 @@ export class RpcPiSessionFactory implements PiSessionFactory {
     const environment={...this.options.env,...await this.options.envForSession?.(options.workspaceSessionId??options.sessionId)};
     const coffee=!preparationExecution.getStore()
       ?await this.options.coffeeTools?.(options.workspaceSessionId??options.sessionId):undefined;
+    const reader=environment.PI_COFFEE_INITIAL_MODE==='work'&&!preparationExecution.getStore()&&!coffee?.assistanceOnly?
+      coffee?coffee.workStatus:await this.options.workStatus?.(options.workspaceSessionId??options.sessionId):undefined;
     const instructions=environment.PI_COFFEE_INITIAL_MODE==='chat'?undefined:await this.options.instructions?.(options.workspaceSessionId??options.sessionId);
     if(instructions)args.push("--append-system-prompt",instructions);
     const cliPath=this.options.cliPath??resolvePiCliPath();
@@ -303,6 +309,7 @@ export class RpcPiSessionFactory implements PiSessionFactory {
       env: {
         ...(this.options.agentDir === undefined ? {} : { PI_CODING_AGENT_DIR: this.options.agentDir }),
         ...buildHostChildEnv(environment),
+        ...statusEnvironment(reader),
         ...(coffee?.assistanceOnly?{PI_COFFEE_ASSIST_URL:coffee.url,PI_COFFEE_ASSIST_TOKEN:coffee.token,
           PI_COFFEE_ASSIST_CLI:fileURLToPath(new URL('../../../src/host/tool-registry/assist.js',import.meta.url))}:
           coffee&&environment.PI_COFFEE_INITIAL_MODE==='work'?{COFFEE_TOOLS_URL:coffee.url,COFFEE_TOOLS_TOKEN:coffee.token}:{}),
@@ -318,7 +325,8 @@ export class RpcPiSessionFactory implements PiSessionFactory {
       await verifyPiExtensions(session,release.extensions);
       return true;
     };
-    session.releaseCoffee=coffee?.dispose;
+    session.releaseCoffee=coffee?.dispose??reader?.dispose;
+    if(this.options.coffeeTools&&!coffee)session.toolsRestored=reader?.toolsRestored;
     try{
       await bounded(()=>session.start(exactFile ? {file:exactFile,id:options.sessionId} : undefined),preparationBudget(120000),preparationExecution.getStore()?.signal);
       // Pi applies defaults when resuming a branch with no messages. Restore the
@@ -544,6 +552,7 @@ export async function verifyPiExtensions(session:PiSession,extensions:import('./
 }
 
 class RpcPiSession implements PiSession {
+  toolsRestored?:PiSession['toolsRestored'];
   matchesExecutor?:PiSession['matchesExecutor'];
   private readonly children = new PiSubagents((count,subagents) => {
     for (const listener of this.listeners) listener({type:'subagent_count',count,subagents});
@@ -552,7 +561,10 @@ class RpcPiSession implements PiSession {
   releaseCoffee?:()=>void;
   private readonly client: RpcClient;
   private readonly configuredExtensions: readonly string[];
-  private readonly listeners = new Set<(event: unknown) => void>();
+  private readonly listeners = new Set<(event: unknown,run?:NativeRun) => void>();
+  private goal?:{key:string;id:string;identity:symbol;phase:'queued'|'running'|'settled';active:boolean;repeated?:boolean};
+  private goalRun?:NativeRun;
+  private goalRevision=0;
   private unsubscribe?: () => void;
   private healthTimer?: ReturnType<typeof setTimeout>;
   private runGeneration = 0;
@@ -570,15 +582,41 @@ class RpcPiSession implements PiSession {
       if (event.type==='entry_appended' && event.entry.type==='custom' &&
           event.entry.customType==='coffee-workspace-jobs' && isRecord(event.entry.data) &&
           typeof event.entry.data.nonce==='string' && this.jobProbes.delete(event.entry.data.nonce)) return;
+      if(event.type==='entry_appended'&&event.entry.type==='custom'&&event.entry.customType==='pi-goalplus:state'){
+        this.goalRevision++;
+        const dispatch=goalPlusDispatch(this.configuredExtensions,this.nativeSessionId,event.entry.data);
+        const prior=this.goal;
+        if(!dispatch)this.goal=undefined;
+        else if(prior&&prior.key===dispatch.key&&prior.id===dispatch.id){
+          if(dispatch.phase==='running'&&prior.phase==='settled')prior.repeated=true;
+          if(dispatch.phase==='running'&&prior.phase==='queued'&&dispatch.active)prior.phase='running';
+          if(dispatch.phase==='settled')prior.phase='settled';
+          prior.active&&=dispatch.active;
+        }else if(dispatch.phase==='queued'&&dispatch.active&&!this.goalRun){
+          const same=prior?.active&&prior.key===dispatch.key&&prior.phase==='settled'&&prior.id===dispatch.previous;
+          this.goal={...dispatch,identity:same?prior.identity:Symbol()};
+        }
+      }
+      let run:NativeRun|undefined;
       if (event.type === "agent_start") {
+        if(this.goalRun)return;
+        if(this.goal?.repeated&&!this.running){delete this.goal.repeated;return;}
+        if(this.goal?.phase==='running'&&this.goal.active){
+          run=this.goalRun={id:this.goal.id,goal:this.goal.identity,source:this.running?'delivery':'goal'};
+        }
         this.running = true;
         this.watchActiveProcess();
       } else if (event.type === "agent_settled") {
+        run=this.goalRun;
+        // Even an aborted terminal may belong to an older dispatch. Pi Stop
+        // already invalidates the active grant before the interrupt RPC.
+        if(run&&this.goal&&this.goal.phase!=='settled')return;
+        this.goalRun=undefined;
         this.stopWatching();
       }
       this.children.observe(event);
       const projected=projectDesktopEvent(event);
-      for (const listener of this.listeners) listener(projected);
+      for (const listener of this.listeners) listener(projected,run);
     });
   }
 
@@ -652,9 +690,9 @@ class RpcPiSession implements PiSession {
     return (!this.providerOnly||provider===this.providerOnly)&&(!this.allowedModels || (typeof provider==='string' && typeof id==='string' && this.allowedModels.includes(`${provider}/${id}`)));
   }
 
-  async setTurnInstructions(instructions:string|undefined,assistance=false):Promise<void>{
+  async setTurnInstructions(instructions:string|undefined):Promise<void>{
     if(!this.dispatchToken){if(instructions)throw Error('Native speech instruction slot unavailable');return;}
-    const version=assistance?'sshme':instructions===undefined?'off':(await import('../../../packages/completion-speech/profile.js')).speechProfileVersion(instructions);
+    const version=instructions===undefined?'off':(await import('../../../packages/completion-speech/profile.js')).speechProfileVersion(instructions);
     if(!version)throw Error('Unsupported speech instruction profile');
     if(version===this.turnInstructionVersion)return;
     const disposition=await this.client.prompt(`/coffee-speech-control ${this.dispatchToken} ${version}`);
@@ -668,6 +706,18 @@ class RpcPiSession implements PiSession {
 
   startGoal(goal:NativeGoal) {
     return startGoalPlus(this.client,goal,(provider,id)=>this.modelAllowed(provider,id));
+  }
+
+  async promptWithContext(text:string,images:ImageInput[]|undefined,context:InputContext){
+    if(!this.dispatchToken||text.trimStart().startsWith('/'))throw Error('Invalid scoped input');
+    const encoded=Buffer.from(JSON.stringify(context)).toString('base64url');
+    const disposition=await this.client.prompt(`/coffee-dispatch-control ${this.dispatchToken} input ${sourceHash(text)} ${encoded}`);
+    if(disposition!=='handled')throw Error('Input metadata unavailable');
+    try{return await this.prompt(text,images);}
+    catch(error){
+      await this.client.prompt(`/coffee-dispatch-control ${this.dispatchToken} clear`).catch(()=>undefined);
+      throw error;
+    }
   }
 
   async prompt(text: string, images?: ImageInput[],correlation?:{runId:string}): Promise<void> {
@@ -766,14 +816,23 @@ class RpcPiSession implements PiSession {
   }
 
   async backgroundState():Promise<{known:boolean;active:number}> {
+    // GoalPlus can be waiting between dispatches while Pi reports no
+    // streaming turn. Avoid sending even a jobs command to an active goal.
+    if(this.goalRun||this.goal&&(this.goal.active||this.goal.phase!=='settled'))return {known:true,active:1};
+    const revision=this.goalRevision;
     const commands=await this.client.getCommands();
     if(!commands.some(c=>c.name==="coffee-workspace-jobs"))return {known:false,active:0};
     const before=await this.client.getEntries();const since=before.entries.at(-1)?.id;
+    const busy=goalPlusBusy(this.configuredExtensions,before);
+    if(revision!==this.goalRevision||busy===undefined)return {known:false,active:0};
+    if(busy)return {known:true,active:1};
     const nonce=randomUUID();
     this.jobProbes.add(nonce);
     try { await this.client.prompt(`/coffee-workspace-jobs ${nonce}`); }
     finally { this.jobProbes.delete(nonce); }
     const result=await this.client.getEntries(since);
+    if(revision!==this.goalRevision||result.entries.some(e=>e.type==='custom'&&e.customType==='pi-goalplus:state'))
+      return {known:false,active:0};
     const entry=result.entries.find(e=>e.type==="custom" && e.customType==="coffee-workspace-jobs" && (e.data as any)?.nonce===nonce);
     const value=entry?.type==="custom" ? entry.data as any : undefined;
     return {known:value?.known===true && Number.isSafeInteger(value.active),active:value?.active ?? 0};
@@ -959,7 +1018,7 @@ class RpcPiSession implements PiSession {
     stdin.write(`${JSON.stringify(payload)}\n`);
   }
 
-  onEvent(listener: (event: unknown) => void): () => void {
+  onEvent(listener: (event: unknown,run?:NativeRun) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }

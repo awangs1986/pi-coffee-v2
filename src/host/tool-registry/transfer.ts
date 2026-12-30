@@ -3,13 +3,14 @@ import {tmpdir} from 'node:os';
 import {open,link,lstat,realpath,unlink,mkdtemp,rmdir} from 'node:fs/promises';
 import {constants} from 'node:fs';
 import {join,dirname,basename} from 'node:path';
+import {isCredentialFileName} from '../transfer.js';
 import type {Binding} from './service.js';
 import {refused} from './registry.js';
 import {resolveRunner,type Capability} from './runner.js';
 
 const max=256*1024*1024;
 function relative(value:string){
- return value.length<=220&&value.split('/').every(name=>
+ return value.length<=220&&!isCredentialFileName(basename(value))&&value.split('/').every(name=>
   /^[\p{L}\p{N}_-][\p{L}\p{N}_. -]*$/u.test(name)&&!/[. ]$/.test(name)&&
   !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)&&
   !/(?:credential|password|private.key|secret|\.pem$|\.pfx$)/i.test(name));
@@ -54,8 +55,28 @@ export function transferCapability(binding:Binding):Capability{
    const info={operationId,direction:args.direction,alias:target.alias,revision:target.revision.slice(0,12),purpose:target.purpose,canReplay:false};
    let phase='prepare',remoteRoot='',staged=false,started=false;
    let spool:string|undefined;
-   const guard=async()=>{
-    if(signal.aborted||!await active.current?.()||!await target.valid?.())throw Error('cancelled');
+   const current=async()=>!signal.aborted&&!!await active.current?.()&&!!await target.valid?.()&&!signal.aborted;
+   const guard=async()=>{if(!await current())throw Error('cancelled');};
+   const files=binding.transfer?.bind({
+    scope:JSON.stringify(binding.scope),task:binding.task,target:active.target,windows:target.windows,
+    revision:JSON.stringify([binding.generation,binding.projectIdentity,active.owner?.projectRevision]),current,
+    execute:({command,input,signal})=>runner.run({kind:'exec',environment:target.windows?'windows':undefined,
+     requireKnownHost:true,command,localSendInput:input,signal})
+   });
+   const stageBytes=async(local:string,remote:string,expected:{bytes:number;sha256:string})=>{
+    await guard();
+    const file={local,remote,operationId,bytes:expected.bytes,sha256:expected.sha256,signal};
+    let receipt=await files?.[upload?'send':'receive'](file);
+    await guard();
+    if(receipt?.state==='unknown')receipt=await files!.status(operationId);
+    if(receipt&&receipt.state!=='not_sent'){
+     if(receipt.state!=='staged'||receipt.operationId!==operationId||receipt.bytes!==expected.bytes||
+         receipt.sha256!==expected.sha256)throw Error('transfer_unknown');
+     return;
+    }
+    await guard();
+    const copy=await runner.run({kind:upload?'upload':'download',singleFile:true,local,remote,signal});
+    if(copy.code!==0)throw Error('transfer_failed');
    };
    const exec=async(command:string)=>{
     await guard();
@@ -67,16 +88,16 @@ export function transferCapability(binding:Binding):Capability{
     if(!/^\/[\p{L}\p{N} ._/-]+$/u.test(root)||root.includes('..'))throw Error('invalid_remote_root');
     return {root,sha256,bytes:Number(bytes)};
    };
-   const prefix=target.windows?`$base=$env:LOCALAPPDATA
+   const paths=(create=false)=>target.windows?`$base=$env:LOCALAPPDATA
 foreach($part in @('PI-Coffee','transfers','${id}')){
  $base=Join-Path $base $part
- [void][IO.Directory]::CreateDirectory($base)
+ ${create?'[void][IO.Directory]::CreateDirectory($base)':''}
  if((Get-Item -LiteralPath $base -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'unsafe root'}
 }
 $dir=$base
 foreach($part in @(${remote.split('/').slice(0,-1).map(p=>"'"+p+"'").join(',')})){
  $dir=Join-Path $dir $part
- ${upload?'[void][IO.Directory]::CreateDirectory($dir)':''}
+ ${create?'[void][IO.Directory]::CreateDirectory($dir)':''}
  if((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'unsafe folder'}
 }
 $file=Join-Path $dir '${basename(remote)}'
@@ -84,15 +105,16 @@ $tmp=Join-Path $base '${stage}'
 `:`set -eu
 umask 077
 base="$HOME/.pi-coffee-${id}"
-if [ ! -e "$base" ]; then mkdir "$base"; fi
+${create?'if [ ! -e "$base" ]; then mkdir "$base"; fi':''}
 [ -d "$base" ] && [ ! -L "$base" ] || exit 1
 dir="$base"
 ${remote.split('/').slice(0,-1).map(part=>`dir="$dir"/'${part}'
-${upload?'if [ ! -e "$dir" ]; then mkdir "$dir"; fi':''}
+${create?'if [ ! -e "$dir" ]; then mkdir "$dir"; fi':''}
 [ -d "$dir" ] && [ ! -L "$dir" ] || exit 1`).join('\n')}
 file="$dir"/'${basename(remote)}'
 tmp="$base"/'${stage}'
 `;
+   const prefix=paths();
    const posixMeasure=`[ -f "$check" ] && [ ! -L "$check" ] || exit 1
 size=$(wc -c < "$check")
 [ "$size" -le ${max} ] || exit 1
@@ -116,32 +138,49 @@ $sha=(Get-FileHash -LiteralPath $check -Algorithm SHA256).Hash.ToLowerInvariant(
      const snapshot=join(spool,'payload');
      const source=await digest(dest,snapshot);
      await guard();
-     const reply=await exec(prefix+(target.windows?"if(Test-Path -LiteralPath $file){throw 'exists'};@{root=$base}|ConvertTo-Json -Compress":'test ! -e "$file" && test ! -L "$file" && echo "$base"'));
+     const reply=await exec(paths(true)+(target.windows?"if(Test-Path -LiteralPath $file){throw 'exists'};@{root=$base}|ConvertTo-Json -Compress":'test ! -e "$file" && test ! -L "$file" && echo "$base"'));
      remoteRoot=String(reply.root).replaceAll('\\','/');
      if(target.windows&&!/^[a-z]:\/[\p{L}\p{N} _./-]+$/iu.test(remoteRoot)||remoteRoot.includes('..'))return refused('invalid_remote_root');
-     phase='upload';await guard();staged=true;
-     const sent=await runner.run({kind:'upload',singleFile:true,local:snapshot,remote:remoteRoot+'/'+stage,signal});
-     if(sent.code!==0)throw Error('transfer_failed');
+     phase='upload';staged=true;
+     await stageBytes(snapshot,remoteRoot+'/'+stage,source);
      phase='verify';
-     const result=await exec(prefix+(target.windows?'$check=$tmp'+measure+
-      `if($sha -ne '${source.sha256}' -or $item.Length -ne ${source.bytes}){throw 'checksum'};[IO.File]::Move($tmp,$file);`+output:
-      'check="$tmp"\n'+posixMeasure+`[ "$sha" = '${source.sha256}' ] && [ "$size" -eq ${source.bytes} ] || exit 1
+     // Keep this operation's original hard link until the response. A
+     // Windows move consumes the stage, so leave an exclusive receipt there.
+     // A same-named or even byte-identical file alone is insufficient.
+     const proof=randomUUID();
+     const publish=target.windows?'$check=$tmp'+measure+
+      `if($sha -ne '${source.sha256}' -or $item.Length -ne ${source.bytes}){throw 'checksum'}
+[IO.File]::Move($tmp,$file)
+$marker=[IO.File]::Open($tmp,[IO.FileMode]::CreateNew)
+try{$marker.Write([Text.Encoding]::ASCII.GetBytes('${proof}'),0,36)}finally{$marker.Dispose()}
+`+output:'check="$tmp"\n'+posixMeasure+`[ "$sha" = '${source.sha256}' ] && [ "$size" -eq ${source.bytes} ] || exit 1
 [ ! -e "$file" ] && [ ! -L "$file" ] || exit 1
 ln "$tmp" "$file"
-rm "$tmp"
-`+posixOutput));
-     if(result.sha256!==source.sha256||result.bytes!==source.bytes)throw Error('checksum');
-     staged=false;
-     return {...info,...source,status:'verified',dispatch:'sent',stage:'published',remotePath:remoteRoot+'/'+remote};
+[ "$tmp" -ef "$file" ] || exit 1
+`+posixOutput;
+     const check=target.windows?
+      `$marker=Get-Item -LiteralPath $tmp -Force
+if(($marker.Attributes -band 1024) -or $marker.Length -ne 36 -or [IO.File]::ReadAllText($tmp) -cne '${proof}'){throw 'unknown'}
+$check=$file`+measure+output:
+      '[ -f "$tmp" ] && [ ! -L "$tmp" ] && [ "$tmp" -ef "$file" ] || exit 1\ncheck="$file"\n'+posixMeasure+posixOutput;
+     let result,reconciled=false;
+     try{result=await exec(prefix+publish);}
+     catch{
+      result=await exec(prefix+check);
+      reconciled=true;
+     }
+     if(String(result.root).replaceAll('\\','/')!==remoteRoot||result.sha256!==source.sha256||result.bytes!==source.bytes)
+      throw Error('checksum');
+     return {...info,...source,status:'verified',dispatch:'sent',stage:'published',remotePath:remoteRoot+'/'+remote,
+      ...(reconciled?{reconciled:true}:{})};
     }
     const exists=await lstat(dest).then(()=>true,(e:NodeJS.ErrnoException)=>{if(e.code!=='ENOENT')throw e;return false;});
     if(exists)return refused('already_exists');
     const expected=await exec(prefix+(target.windows?'$check=$file'+measure+output:'check="$file"\n'+posixMeasure+posixOutput));
     remoteRoot=String(expected.root).replaceAll('\\','/');
     if(target.windows&&!/^[a-z]:\/[\p{L}\p{N} _./-]+$/iu.test(remoteRoot)||remoteRoot.includes('..'))return refused('invalid_remote_root');
-    phase='download';await guard();staged=true;
-    const got=await runner.run({kind:'download',singleFile:true,local:tmp,remote:remoteRoot+'/'+remote,signal});
-    if(got.code!==0)throw Error('transfer_failed');
+    phase='download';staged=true;
+    await stageBytes(tmp,remoteRoot+'/'+remote,expected);
     phase='verify';
     const actual=await digest(tmp);
     if(expected.sha256!==actual.sha256||expected.bytes!==actual.bytes)throw Error('checksum');
@@ -149,7 +188,9 @@ rm "$tmp"
     if(await realpath(folder)!==folder)throw Error('unsafe_folder');
     await link(tmp,dest);
     return {...info,...actual,status:'verified',dispatch:'sent',stage:'published',remotePath:remoteRoot+'/'+remote};
-   }catch{
+   }catch(error){
+    if(phase==='prepare'&&error instanceof Error&&['local_target','runner_offline','testing_policy_unknown'].includes(error.message))
+     return refused(error.message);
     return {...info,status:'error',dispatch:started?'unknown':'not_sent',stage:phase,reason:'transfer_failed'};
    }finally{
     if(spool){

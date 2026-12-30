@@ -26,7 +26,7 @@ it('uses native subagents to run a matching Pi child and exposes active/settled 
  pi.on('session_start',()=>{const r={version:1,name:'coffee-probe',definition:{description:'isolated fixture',systemPrompt:'Report the installed Pi version with bash.',model:'inherit',tools:['bash'],extensions:[]}};pi.events.emit('pi-subagents:runtime-agent-register:v1',r);if(!r.result?.ok)throw Error('agent registration failed');});
  pi.registerCommand('fixture-rpc',{handler:async(args)=>{const input=JSON.parse(args),requestId=randomUUID();await new Promise((resolve,reject)=>{const timer=setTimeout(()=>{off();reject(Error('RPC timed out'));},15000);const off=pi.events.on('subagents:rpc:v1:reply:'+requestId,r=>{clearTimeout(timer);off();pi.appendEntry('fixture-rpc',r);resolve();});pi.events.emit('subagents:rpc:v1:request',{version:1,requestId,...input});});}});
  }`);
- const c=new RpcClient({cliPath:resolve('node_modules/@earendil-works/pi-coding-agent/dist/cli.js'),cwd,provider:'fixture',model:'fixture',env:{...buildHostChildEnv(),PI_CODING_AGENT_DIR:agent,PI_OFFLINE:'1'},args:['--offline','--session-dir',join(root,'sessions'),...resolveHostPiExtensions({PI_COFFEE_WEB:'off',PI_COFFEE_LSP:'off'}).flatMap(p=>['-e',p]),'-e',fixture,'-e',resolve('src/host/pi-environment-extension.ts')]});
+ const c=new RpcClient({cliPath:resolve('node_modules/@earendil-works/pi-coding-agent/dist/cli.js'),cwd,provider:'fixture',model:'fixture',env:{...buildHostChildEnv({PI_COFFEE_INITIAL_MODE:"work"}),PI_CODING_AGENT_DIR:agent,PI_OFFLINE:'1'},args:['--offline','--session-dir',join(root,'sessions'),...resolveHostPiExtensions({PI_COFFEE_WEB:'off',PI_COFFEE_LSP:'off'}).flatMap(p=>['-e',p]),'-e',fixture,'-e',resolve('src/host/pi-environment-extension.ts')]});
  const events:any[]=[];c.onEvent(e=>events.push(e));
  const rpc=async(method:string,params={})=>{await c.prompt('/fixture-rpc '+JSON.stringify({method,params}));return (await c.getEntries()).entries.filter((e:any)=>e.type==='custom' && e.customType==='fixture-rpc').at(-1) as any;};
  try{
@@ -35,6 +35,12 @@ it('uses native subagents to run a matching Pi child and exposes active/settled 
   expect(launched.data.success,JSON.stringify(launched.data)).toBe(true);
   await expect.poll(async()=>{const r=await rpc('status');return r.data?.data?.asyncSnapshot?.runs?.some((run:any)=>run.state==='complete');},{timeout:30000,interval:500}).toBe(true);
   expect(requests.flatMap(r=>r.messages).filter((m:any)=>m.role==='tool').map((m:any)=>m.content).join('\n')).toContain('ACTUAL_CHILD_PI=1.6.0');
+  const childRequests=requests.filter(r=>r.messages.some((m:any)=>m.role==='user'&&JSON.stringify(m.content).includes('Report the exact installed runtime version.')));
+  expect(childRequests.length).toBeGreaterThan(0);
+  for(const r of childRequests){
+   expect(JSON.stringify(r.messages.filter((m:any)=>['developer','system'].includes(m.role)))).toContain('Never test on this Host.');
+   expect(JSON.stringify(r.messages.filter((m:any)=>m.role==='user'))).not.toContain('Never test on this Host.');
+  }
   await c.prompt('/coffee-workspace-jobs 00000000-0000-4000-8000-000000000003');
   const jobs=(await c.getEntries()).entries.filter((e:any)=>e.type==='custom' && e.customType==='coffee-workspace-jobs').at(-1) as any;
   expect(jobs.data).toMatchObject({known:true,active:0});

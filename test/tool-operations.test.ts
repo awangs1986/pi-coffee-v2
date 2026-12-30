@@ -67,6 +67,8 @@ it('does not issue another write handle for an uncertain command after restart',
   await f.restart();
   expect(await f.resume(result.workRef)).toMatchObject({reason:'reconcile_required',matches:[],canReplay:false});
   expect(await f.resume('auto')).toMatchObject({reason:'reconcile_required',matches:[]});
+  await f.manager.handle({action:'save',runner:{...f.runner,host:'replacement.invalid'}});
+  expect(await f.resume(result.workRef)).toMatchObject({reason:'reconcile_required',workRef:result.workRef,matches:[],dispatch:'not_sent'});
   expect(f.sent).toEqual(['accepted']);
  }finally{await f.close();}
 });

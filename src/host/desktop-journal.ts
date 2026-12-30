@@ -22,10 +22,13 @@ export type DesktopSnapshot=DesktopWithdrawal & {
  displayReturned?:boolean;displayReason?:string;operation?:Operation;document?:DocumentReceipt;
  lastOperation?:Withdrawal['lastOperation'];eventId?:string;reportUnavailable?:boolean;
 };
-type State=DesktopSnapshot & {turn:string};
+type State=DesktopSnapshot & {turn:string;observeFirst?:boolean;candidate?:'active'|'pending_receipt'|'stop_unknown'};
 const hash=(...values:unknown[])=>createHash('sha256').update(JSON.stringify(values)).digest('hex');
 const owner=(b:ReceiptScope)=>hash(b.scope,b.task,b.generation);
 const target=(b:ReceiptScope)=>hash(owner(b),b.target.purpose,b.target.revision);
+// Changing engines invalidates handles but cannot create a new writer for
+// the same task and device while a previous bundle still owns the display.
+const deviceLane=(b:ReceiptScope)=>hash(b.scope,b.task,b.target.purpose,b.target.revision);
 const turn=(b:DesktopBinding)=>hash(b.runtimeId,b.turn);
 const safeId=(v:unknown)=>typeof v==='string'&&/^[a-z0-9_.:-]{1,256}$/i.test(v)?v:undefined;
 const progress=(v:unknown)=>typeof v==='string'&&/^[a-z_]{1,40}$/.test(v)?v:undefined;
@@ -60,7 +63,7 @@ function documentReceipt(op:Operation):DocumentReceipt|undefined{
 const ordered=(_key:string,value:unknown)=>value&&typeof value==='object'&&!Array.isArray(value)?
  Object.fromEntries(Object.entries(value).sort(([a],[b])=>a<b?-1:a>b?1:0)):value;
 const conflict=()=>({status:'refused',reason:'operation_conflict',dispatch:'not_sent',canReplay:false});
-const snapshot=(state:State):DesktopSnapshot=>{const {turn:_,...rest}=state;return rest;};
+const snapshot=(state:State):DesktopSnapshot=>{const {turn:_,candidate:_candidate,observeFirst:_observe,...rest}=state;return rest;};
 
 /** Host-only. One committed intent per observed input, one unresolved write
  * per task generation, even if the device, transport call or process changes. */
@@ -71,6 +74,7 @@ export class DesktopJournal {
   try{
    db.exec(`PRAGMA synchronous=FULL;
     CREATE TABLE IF NOT EXISTS device (target TEXT PRIMARY KEY, state TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS handoff(lane TEXT PRIMARY KEY, device TEXT NOT NULL, candidate INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS withdrawal (target TEXT NOT NULL, turn TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(target,turn));
     CREATE TABLE IF NOT EXISTS input (
      id TEXT PRIMARY KEY, owner TEXT NOT NULL, target TEXT NOT NULL, purpose TEXT NOT NULL, revision TEXT NOT NULL,
@@ -99,13 +103,45 @@ export class DesktopJournal {
  latest(b:ReceiptScope){
   const row=this.state(b);if(row)return snapshot(row);
  }
- opened(b:DesktopBinding){
+ // Refuse switching writers even after a Host restart. Only the same
+ // candidate may reopen a pending receipt for verification, never for replay.
+ retirement(){
+  if(this.db.prepare('SELECT 1 FROM input WHERE unresolved=1 LIMIT 1').get())return {ready:false,reason:'pending_receipt'};
+  const row=this.db.prepare(`SELECT 1 FROM device WHERE json_extract(state,'$.candidate') IS NOT NULL
+    OR json_extract(state,'$.display')='unconfirmed' OR json_extract(state,'$.confirmed')=0
+    OR json_extract(state,'$.document.progress')='waiting_reopen' LIMIT 1`).get();
+  return row?{ready:false,reason:'reconcile_required'}:{ready:true};
+ }
+ opened(b:DesktopBinding,candidate=false){
   this.transaction(()=>{
    const old=this.state(b);
+   const lane=deviceLane(b),device=target(b);
+   const last=this.db.prepare(`SELECT h.device,h.candidate,d.state FROM handoff h
+    JOIN device d ON d.target=h.device WHERE h.lane=?`).get(lane);
+   const previous:State|undefined=last&&JSON.parse(String(last.state));
+   const switching=!!last&&Boolean(last.candidate)!==candidate;
+   if(previous&&(switching||last?.device!==device&&(candidate||last?.candidate))&&
+      (previous.candidate||!previous.confirmed||previous.display==='unconfirmed'||
+       previous.operation?.status==='effect_unknown'||previous.document?.progress==='waiting_reopen'))
+    throw Error('desktop_stop_unconfirmed');
+   if(old?.candidate&&!(candidate&&old.candidate==='pending_receipt'))throw Error('desktop_stop_unconfirmed');
+   if(candidate&&old&&(!old.confirmed||old.display==='unconfirmed'))throw Error('desktop_stop_unconfirmed');
    if(old?.turn===turn(b)&&!old.confirmed)return;
    const next=empty(b);
+   if(candidate)next.candidate='active';
+   if(switching||previous?.observeFirst)next.observeFirst=true;
+   this.db.prepare('INSERT OR REPLACE INTO handoff VALUES (?,?,?)').run(lane,device,Number(candidate));
    if(old){next.operation=old.operation;next.document=old.document;next.revision=old.revision;}
    this.save(b,next);
+  });
+ }
+ requiresObservation(b:DesktopBinding){return this.state(b)?.observeFirst===true;}
+ observed(b:DesktopBinding){
+  this.transaction(()=>{
+   const state=this.state(b);
+   if(!state?.observeFirst||state.turn!==turn(b)||state.confirmed)return;
+   delete state.observeFirst;
+   this.save(b,state);
   });
  }
  display(b:DesktopBinding,display:DesktopSnapshot['display'],reason?:string){
@@ -118,7 +154,7 @@ export class DesktopJournal {
    this.save(b,state);
   });
  }
- stopped(b:DesktopBinding,receipt:Withdrawal){
+ stopped(b:DesktopBinding,receipt:Withdrawal,retirementReason?:string){
   return this.transaction(()=>{
    const state=this.state(b)??empty(b);
    if(state.turn!==turn(b))return;
@@ -129,6 +165,14 @@ export class DesktopJournal {
    if(receipt.displayReturned!==undefined){
     state.displayReturned=receipt.displayReturned;
     state.display=receipt.displayReturned?'returned':'unconfirmed';
+   }
+   if(state.candidate){
+    if(!state.confirmed||state.display==='unconfirmed'||retirementReason&&retirementReason!=='pending_receipt'){
+     // A confirmed stop does not confirm that a managed display returned.
+     state.candidate='stop_unknown';
+    }else if(retirementReason||state.operation?.status==='effect_unknown'||state.document?.progress==='waiting_reopen')
+     state.candidate='pending_receipt';
+    else delete state.candidate;
    }
    state.eventId=safeId(receipt.eventId);state.reportUnavailable=receipt.reportUnavailable===true||undefined;
    const result=this.save(b,state);
@@ -155,6 +199,7 @@ export class DesktopJournal {
    if(!allow||!requestId||typeof args.base!=='string'||!args.base)return {status:'refused',reason:'inspect_first',dispatch:'not_sent',canReplay:false};
    const operation=unknown(operationId);
    const state=this.state(b)??empty(b);
+   if(state.observeFirst)return {status:'refused',reason:'inspect_first',dispatch:'not_sent',canReplay:false};
    if(state.turn!==turn(b))return {status:'refused',reason:'binding_changed',dispatch:'not_sent',canReplay:false};
    this.db.prepare('INSERT INTO input VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(operationId,who,device,b.target.purpose,b.target.revision,
      request,base,call,digest,hash(b.turn),hash(b.runtimeId),1,JSON.stringify(operation));

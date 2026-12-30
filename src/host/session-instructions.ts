@@ -3,6 +3,15 @@ export const HOST_ENVIRONMENT_INSTRUCTION = "You are running on a Linux server a
 
 export const INDEPENDENT_SSH_RULE = "For a new SSH command, file operation or remote test on an explicit host, use the independent SSH login the user provided. No saved connection or /sshme is required.";
 
+// Work policy survives an absent registry. Never attach it to the user message.
+export const PREVIOUS_WORK_TARGET_RULE = "Only inside PI Coffee production Work: Never test on this Host. Run project tests remotely. Honor the user's selected machine and scope across turns.";
+export const PREVIOUS_WORK_TOOLS_HINT = PREVIOUS_WORK_TARGET_RULE+" Use Coffee Tools for remote tests and GUI. Current target status comes from runner.inspect, not historical notices.";
+export const WORK_POLICY = {owner:'pi-coffee',id:'work-environment',revision:2,scope:'production-work',
+  instruction:PREVIOUS_WORK_TARGET_RULE+" "+INDEPENDENT_SSH_RULE} as const;
+export const WORK_TARGET_RULE = WORK_POLICY.instruction;
+export const WORK_TOOLS_HINT = WORK_TARGET_RULE+" Use Coffee Tools for managed remote work and GUI. Check runner.inspect for managed target status.";
+export const WORK_STATUS_HINT = 'Within PI Coffee Work only, if tools fail check the same target with node "$PI_COFFEE_WORK_STATUS" ORIGIN [operationId] or ORIGIN test [linux|windows] [job]. Never replay uncertain actions or use shell GUI input.';
+
 export const FILE_DELIVERY_INSTRUCTION = "Save deliverables in the task workspace or its ../artifacts/ directory and give the user a clickable Markdown download link. Use /tmp only for scratch files.";
 
 export function hostSessionInstructions(extra?: string): string {

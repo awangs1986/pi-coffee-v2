@@ -1,6 +1,6 @@
 import {resolveAuthorizedWindowsTurn} from '../src/host/desktop-authority.js';
-import {it,expect} from 'vitest';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {it,expect,vi} from 'vitest';
+import {mkdtemp,rm,writeFile,readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createServer} from 'node:http';
@@ -21,7 +21,9 @@ async function fixture(provider?:DesktopProvider,engine:'pi'|'codex'='pi'){
  server.listen(0,'127.0.0.1');await once(server,'listening');
  const url='http://127.0.0.1:'+(server.address() as any).port+'/coffee-tools';
  const binding={scope:'a',task:'sample',engine,generation:'1',workspace:root,manager,sshme,current:async()=>true};
- const endpoint=tools.open(url,binding);
+ const close=async()=>{await tools.close();server.closeAllConnections();server.close();await rm(root,{recursive:true,force:true});};
+ let endpoint:ReturnType<CoffeeTools['open']>;
+ try{endpoint=tools.open(url,binding);}catch(error){await close();throw error;}
  let supportsImages:boolean|undefined=true,modelKey='a'.repeat(64);
  const model=(images?:boolean,key='b'.repeat(64))=>{
   modelKey=key;
@@ -34,7 +36,7 @@ async function fixture(provider?:DesktopProvider,engine:'pi'|'codex'='pi'){
  const find=async(query:string)=>(await request('search',{query})).matches[0]?.handle;
  const call=(handle:string,args:object={},id?:string)=>request('call',{handle,arguments:args},id);
  const begin=(text='HI',id=crypto.randomUUID() as string)=>tools.begin('a','sample',text,id);
- return {url,binding,model,endpoint,request,begin,find,call,manager,sshme,sent,runner,tools,close:async()=>{await tools.close();server.closeAllConnections();server.close();await rm(root,{recursive:true,force:true});}};
+ return {url,binding,model,endpoint,request,begin,find,call,manager,sshme,sent,runner,tools,close};
 }
 
 it('discovers without connecting, runs once without a desktop, and rejects stale or changed targets',async()=>{
@@ -179,6 +181,42 @@ it.each(['pi','codex'] as const)('discovers work.report for %s and records a ver
   expect(await reports.list({scope:'other',task:'sample'})).toEqual([]);
   expect(f.sent).toEqual(['exec']);
  }finally{await f.close();await rm(root,{recursive:true,force:true});}
+});
+
+it.each([
+ ['testing','127.0.0.1'],['sshme','localhost'],['testing','0:0:0:0:0:0:0:1'],
+ ['testing','::FFFF:7F00:1'],['testing','0:0:0:0:0:0:0:0']
+] as const)('denies a managed %s test at %s before spawning SSH',async(origin,host)=>{
+ const f=await fixture();
+ try{
+  const log=join(f.manager.root,'ssh-probe');
+  // This executable accepts no commands and has no network implementation.
+  await writeFile(join(f.manager.root,'ssh'),'#!'+process.execPath+'\nrequire("node:fs").appendFileSync('+JSON.stringify(log)+',"probe\\n"); console.log("coffee-runner-ready");',{mode:0o700});
+  vi.stubEnv('PATH',f.manager.root);
+  const loopback={...f.runner,host};
+  if(origin==='testing'){
+   f.manager.run=RunnerManager.prototype.run;
+   await f.manager.handle({action:'save',runner:loopback});
+   await f.begin();
+  }else{
+   const profile=f.sshme.forConversation('sample');
+   const {runner}=await profile.handle({action:'save',runner:{...loopback,id:undefined}}) as any;
+   const first=await profile.handle({action:'sshme',id:runner.id,multiResource:true,request:'my computer'}) as any;
+   await f.begin(first.prompt,first.requestId);
+   const help=(await f.request('search',{query:'runner.exec',origin,intent:'assist'})).matches[0];
+   expect(await f.call(help.handle,{environment:'windows',command:'ordinary'})).toMatchObject({status:'verified'});
+  }
+  const prior=await readFile(log,'utf8').catch(()=>'');
+  const match=(await f.request('search',{query:'runner.exec',origin,intent:'test'})).matches[0];
+  expect(match).toMatchObject({origin,intent:'test'});
+  const run=()=>f.call(match.handle,{environment:'windows',command:'test'});
+  expect(await run()).toMatchObject({reason:'local_target',status:'refused',dispatch:'not_sent',canReplay:false});
+  expect(await run()).toMatchObject({reason:'local_target',dispatch:'not_sent'});
+  const transfer=(await f.request('search',{query:'runner.transfer',origin,intent:'test'})).matches[0];
+  expect(await f.call(transfer.handle,{direction:'download',remote:'fixture.txt',local:'out.txt'}))
+   .toMatchObject({reason:'local_target',status:'refused',dispatch:'not_sent'});
+  expect(await readFile(log,'utf8').catch(()=>'')).toBe(prior);
+ }finally{vi.unstubAllEnvs();await f.close();}
 });
 
 it('refuses stale POSIX assistance independently of Windows testing',async()=>{
@@ -409,5 +447,179 @@ it('distinguishes a reserved runner and known offline runner without rerouting o
    await f.begin();
    expect(await f.call(await f.find('runner.inspect'))).toMatchObject({purpose:'testing',status:'observed'});
   }
+ }finally{await f.close();}
+});
+
+it.each(['pi','codex'] as const)('keeps %s SSH working when the desktop manifest cannot register',async engine=>{
+ const f=await fixture({id:'desktop-runner',version:'0.13.2',capabilities:[
+  {name:'desktop.status',description:'Status',effect:'read',inputSchema:{type:'object',properties:{},additionalProperties:false}},
+  // An invalid schema must not leave just the first capability registered.
+  {name:'desktop.inspect',description:'Inspect',effect:'observe',inputSchema:{type:'object',properties:{}}},
+ ],async open(){throw Error('unexpected device access');}},engine);
+ try{
+  f.model(true);
+  await f.begin('test the project');
+  expect(await f.find('desktop.status')).toBeUndefined();
+  expect(await f.find('desktop.inspect')).toBeUndefined();
+  expect(await f.find('runner.transfer')).toBeTruthy();
+  const handle=await f.find('runner.exec');
+  expect(await f.request(engine==='codex'?'exec':'call',{handle,arguments:{command:'build',environment:'windows'}}))
+   .toMatchObject({status:'verified',purpose:'testing',stdout:'answer'});
+  expect(f.sent).toEqual(['exec']);
+ }finally{await f.close();}
+});
+
+it.each(['pi','codex'] as const)('retains an unknown %s desktop stop without revoking unrelated Runner work',async engine=>{
+ const writes:string[]=[];
+ const f=await fixture({id:'desktop-runner',version:'0.13.2',capabilities:[
+  {name:'desktop.inspect',description:'Inspect',effect:'observe',inputSchema:{type:'object',properties:{requestControl:{type:'boolean'}},additionalProperties:false}},
+  {name:'desktop.run',description:'Edit',effect:'write',inputSchema:{type:'object',properties:{base:{type:'string'}},additionalProperties:false}}
+ ],async open(){return {
+  async invoke(req){
+   if(req.name==='desktop.inspect')return {status:'ok',result:{status:'observed',view:'selected',access:req.arguments.requestControl?'control':'view'}};
+   writes.push(req.operationId);
+   return {status:'effect_unknown',result:{dispatch:'unknown'}};
+  },
+  async close(){throw Error('device offline');}
+ };}},engine);
+ try{
+  f.model(true);
+  await f.begin('edit');
+  const invoke=(tool:string,handle:string,args:object)=>
+   f.request(engine==='codex'?tool:'call',{handle,arguments:args});
+  const read=await f.find('desktop.inspect');
+  await invoke('inspect',read,{});
+  const {view}=await invoke('inspect',read,{requestControl:true});
+  const edit=await f.find('desktop.run');
+  expect(await invoke('run',edit,{base:view})).toMatchObject({status:'effect_unknown',canReplay:false});
+  await f.begin('a new independent test');
+  expect(await f.tools.toolActivity('a','sample')).toMatchObject({unknown:true,revoked:false,unresolved:1});
+  expect(f.tools.maintenanceBlocked()).toBe(true);
+  expect(await f.find('desktop.inspect')).toBeUndefined();
+  const command=await f.find('runner.exec');
+  expect(command).toBeTruthy();
+  expect(await invoke('exec',command,{command:'build',environment:'windows'}))
+   .toMatchObject({status:'verified',purpose:'testing',stdout:'answer'});
+  expect(f.sent).toEqual(['exec']);
+  expect(writes).toHaveLength(1);
+  expect(await f.tools.toolActivity('a','sample')).toMatchObject({unknown:true,unresolved:1});
+ }finally{await f.close();}
+});
+
+it.each(['pi','codex'] as const)('keeps %s Runner access if the registered desktop policy becomes unavailable',async engine=>{
+ let broken=false,opened=false;
+ const provider={
+  id:'desktop-runner' as const,version:'0.13.2',capabilities:[
+   {name:'desktop.inspect',description:'Inspect',effect:'observe',inputSchema:{type:'object',properties:{},additionalProperties:false}}
+  ] as const,
+  accepts(){if(broken)throw Error('offline');return true;},
+  async open(){opened=true;throw Error('unexpected access');}
+ };
+ const f=await fixture(provider,engine);
+ try{
+  f.model(true);
+  await f.begin();
+  const desktop=await f.find('desktop.inspect');
+  expect(desktop).toBeTruthy();
+  broken=true;
+  expect(await f.find('desktop.inspect')).toBeUndefined();
+  const command=await f.find('runner.exec');
+  expect(await f.request(engine==='codex'?'exec':'call',{handle:command,arguments:{environment:'windows',command:'build'}}))
+   .toMatchObject({status:'verified',purpose:'testing',stdout:'answer'});
+  expect(await f.request(engine==='codex'?'inspect':'call',{handle:desktop,arguments:{}}))
+   .toMatchObject({status:'refused',dispatch:'not_sent'});
+  expect(opened).toBe(false);
+  expect(f.sent).toEqual(['exec']);
+ }finally{await f.close();}
+});
+
+it.each([false,true])('keeps remote work available with a damaged task restriction (desktop installed: %s)',async installed=>{
+ const {readdir,readFile,writeFile}=await import('node:fs/promises');
+ const f=await fixture(installed?{id:'desktop-runner',version:'0.13.2',capabilities:[
+  {name:'desktop.status',description:'Status',effect:'read',inputSchema:{type:'object',properties:{},additionalProperties:false}}
+ ],async open(){throw Error('unexpected device access');}}:undefined);
+ try{
+  await f.begin('只看');
+  const old=await f.find('desktop.status');
+  expect(!!old).toBe(installed);
+  const file=join(f.manager.root,(await readdir(f.manager.root)).find(name=>name.startsWith('limit-'))!);
+  await writeFile(file,'broken restriction');
+  await f.tools.begin('a','sample','继续',crypto.randomUUID(),undefined,true);
+  if(old)expect(await f.call(old)).toMatchObject({status:'refused',dispatch:'not_sent'});
+  await f.begin('检查项目');
+  expect(await f.find('desktop.status')).toBeUndefined();
+  expect(await f.call(await f.find('runner.exec'),{environment:'windows',command:'build'}))
+   .toMatchObject({status:'verified',purpose:'testing'});
+  expect(f.sent).toEqual(['exec']);
+  expect(await readFile(file,'utf8')).toBe('broken restriction');
+ }finally{await f.close();}
+});
+
+it('waits for the first matching lookup, shares concurrent preparation and cannot acquire a changed grant',async()=>{
+ const f=await fixture({id:'desktop-runner',version:'0.13.2',capabilities:[
+  {name:'desktop.inspect',description:'View',effect:'observe',inputSchema:{type:'object',properties:{},additionalProperties:false}},
+ ],async open(){throw Error('discovery must not launch a client');}});
+ const gate=Promise.withResolvers<void>();
+ try{
+  const before=f.manager.desktopPermission.bind(f.manager);
+  const config=vi.spyOn(f.manager,'boundTarget'),project=vi.spyOn(f.sshme,'projectSource');
+  const permission=vi.spyOn(f.manager,'desktopPermission').mockImplementation(async()=>{await gate.promise;return before();});
+  await f.begin();
+  expect([config,project,permission].map(s=>s.mock.calls.length)).toEqual([0,0,0]);
+  await Promise.all([f.find('runner.inspect'),f.find('runner.exec')]);
+  expect([config,project,permission].map(s=>s.mock.calls.length)).toEqual([1,1,0]);
+  const pending=Promise.all([f.find('window'),f.find('窗口')]);
+  await expect.poll(()=>permission.mock.calls.length).toBe(1);
+  await f.tools.begin('a','sample','总结','new-message',undefined,true);
+  await f.manager.handle({action:'save',runner:{...f.runner,host:'other.invalid'}});
+  gate.resolve();
+  expect(await pending).toEqual([undefined,undefined]);
+  expect(f.sent).toEqual([]);
+  await f.begin();
+  expect(await f.find('window')).toBeTruthy();
+ }finally{gate.resolve();await f.close();}
+});
+
+it('reports the selection reason at inspection and identifies a missing GUI provider without an SSH attempt',async()=>{
+ const f=await fixture();
+ try{
+  await f.begin();
+  for(const [args,selectedBy] of [[{intent:'test'},'dedicated_default'],[{origin:'testing'},'explicit']] as const){
+   const [match]=(await f.request('search',{query:'runner.inspect',...args})).matches;
+   const inspected=await f.call(match.handle);
+   expect(inspected).toMatchObject({origin:'testing',intent:'test',selectedBy,engine:'pi'});
+   expect(JSON.stringify(inspected)).not.toContain(f.runner.host);
+  }
+  expect(await f.request('search',{query:'window'})).toMatchObject({reason:'provider_unavailable',matches:[],layer:'provider'});
+  expect(f.sent).toEqual([]);
+ }finally{await f.close();}
+});
+
+it.each(['codex','pi'] as const)('advertises a usable %s invocation for each match and corrects the wrong route without touching a device',async engine=>{
+ const f=await fixture(undefined,engine);
+ try{
+  await f.begin();
+  const {throughWorkTools}=await import('./fixtures/work-tool-bridge.js');
+  await throughWorkTools(engine,f.endpoint,async({invoke})=>{
+   for(const [query,entry,required] of [['runner.inspect','target',[]],['runner.exec','exec',['environment','command']],
+    ['runner.transfer','transfer',['direction','local','remote']]] as const){
+    const result=await invoke('search',{query,intent:'test'});
+    const match=result.report.matches[0];
+    const tool=engine==='pi'?'call':entry;
+    expect(match).toMatchObject({name:query,origin:'testing',invoke:{tool,
+     name:engine==='pi'?'coffee_tools_call':'mcp__coffee_tools__'+entry,required}});
+    expect(JSON.stringify(match.invoke)).not.toContain(match.handle);
+    if(query==='runner.inspect'){
+     const args={handle:match.handle,arguments:{}};
+     if(engine==='codex'){
+      const wrong=await invoke('inspect',args);
+      expect(wrong).toMatchObject({isError:true,report:{reason:'wrong_capability',dispatch:'not_sent',invoke:match.invoke}});
+      expect(JSON.stringify(wrong)).not.toMatch(/sshme_reconfirmation_required|\/sshme/);
+     }
+     expect((await invoke(match.invoke.tool,args)).report).toMatchObject({purpose:'testing',status:'observed'});
+    }
+   }
+  });
+  expect(f.sent).toEqual([]);
  }finally{await f.close();}
 });

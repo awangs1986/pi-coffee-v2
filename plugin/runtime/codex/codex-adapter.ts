@@ -1,10 +1,13 @@
+import {inputFacts,type InputContext} from '../../../src/host/input-context.js';
 import {launchWitness} from '../../../src/host/executor-rollback.js';
 import {scanForkTurns} from './fork-history.js';
 import {preparationFailure} from '../../../src/host/native-launch.js';
 import {nativeModeTemplate} from './mode-template.js';
 import { CodexSubagents } from "./subagents.js";
 import {coffeeOperationPolicy,coffeeInventory,coffeeModelImages} from './coffee-policy.js';
-import {type CoffeeEndpoint,workHint,assistanceHint,workAssistanceHint,legacyAssistanceHints} from '../../../src/host/tool-registry/client.js';
+import {WORK_TARGET_RULE,WORK_STATUS_HINT,WORK_TOOLS_HINT as workHint} from '../../../src/host/session-instructions.js';
+import {statusEnvironment,type WorkStatus} from '../../../src/host/work-status.js';
+import {type CoffeeEndpoint,assistanceHint,workAssistanceHint,legacyAssistanceHints} from '../../../src/host/tool-registry/client.js';
 import {nativeGui} from '../../../src/shared/desktop-policy.js';
 import {ownedNativeAuditClose} from '../../../src/host/native-audit-process.js';
 import {BackupError} from '../../../src/host/backup.js';
@@ -48,7 +51,7 @@ import { CodexAppServer, type Json, type Obj, type PendingServerRequest } from "
 import { countMessages, projectTurns, toIso, toolCallOf, toolResultOf, toUserInput } from "./translate.js";
 import { readCodexHistory } from "./history.js";
 import { unknownHistory } from "../../../src/host/native/history-source.js";
-import { DeliveryCancelledError, type AgentHistoryRead, type NativeGoal, type NativePromptAcceptance } from "../../../src/host/agent-adapter.js";
+import { DeliveryCancelledError, type AgentHistoryRead, type NativeGoal, type NativePromptAcceptance, type NativeRun } from "../../../src/host/agent-adapter.js";
 
 export { projectTurns } from "./translate.js";
 
@@ -98,6 +101,7 @@ export const CODEX_QUESTION_INSTRUCTION = 'In this Web client, ask choices with 
   args?: string[];
   env?: Record<string, string>;
   coffeeTools?:()=>Promise<CoffeeEndpoint|undefined>;
+  workStatus?:()=>Promise<WorkStatus|undefined>;
   envForSession?:()=>Promise<Record<string,string>>;
   mishuContext?:()=>Promise<MishuSourceContext|undefined>;
   /** Where PI Coffee session ids that predate their Codex thread are remembered (keep it beside the session store, not in the agent's cwd). */
@@ -124,6 +128,8 @@ export function codexFactoryWriterCustody(factory:unknown){return typeof factory
 export class CodexSessionFactory implements PiSessionFactory {
   private readonly options: CodexSessionFactoryOptions;
   private coffee?:CoffeeEndpoint;
+  private workMode=false;
+  private reader?:WorkStatus;
   private server?: CodexAppServer;
   private connecting?: Promise<CodexAppServer>;
   private listingReads = 0;
@@ -223,11 +229,19 @@ export class CodexSessionFactory implements PiSessionFactory {
     delete env.PI_COFFEE_ASSIST_URL;
     delete env.COFFEE_TOOLS_URL;
     delete env.COFFEE_TOOLS_TOKEN;
+    delete env.PI_COFFEE_WORK_STATUS;
+    delete env.PI_COFFEE_WORK_STATUS_URL;
+    delete env.PI_COFFEE_WORK_STATUS_TOKEN;
     delete env.COFFEE_DESKTOP_URL;
     delete env.COFFEE_DESKTOP_TOKEN;
     delete env.COFFEE_DESKTOP_ACCESS;
-    this.coffee?.dispose?.();
+    (this.coffee??this.reader)?.dispose?.();
     this.coffee=this.options.preparation?undefined:await this.options.coffeeTools?.();
+    this.workMode=!this.options.preparation && (env.PI_COFFEE_INITIAL_MODE==='work'||
+      (!env.PI_COFFEE_INITIAL_MODE && !!this.coffee && !this.coffee.assistanceOnly));
+    this.reader=this.workMode&&!this.coffee?.assistanceOnly?
+      this.coffee?this.coffee.workStatus:await this.options.workStatus?.():undefined;
+    Object.assign(env,statusEnvironment(this.reader));
     if(this.coffee?.assistanceOnly){
       env.PI_COFFEE_ASSIST_URL=this.coffee.url;
       env.PI_COFFEE_ASSIST_TOKEN=this.coffee.token;
@@ -410,7 +424,7 @@ export class CodexSessionFactory implements PiSessionFactory {
     if(handoff?.kind==='project'&&(!this.coffee||this.coffee.assistanceOnly)||handoff?.kind==='chat'&&this.coffee&&!this.coffee.assistanceOnly)
       throw Error('Wrong Codex tool scope');
     // Only this process's endpoint may observe a successful empty-thread swap.
-    const codexBound=this.options.onBound?this.coffee?.codexBound:undefined;
+    const codexBound=this.options.onBound?(this.coffee??this.reader)?.codexBound:undefined;
     const mapping = await this.loadMapping();
     const known = reconnectId ?? (options.requireExisting ? options.sessionId : mapping.get(options.sessionId) ?? options.sessionId);
     const preferences=await this.readPreferences(known),{preset}=preferences;
@@ -419,11 +433,13 @@ export class CodexSessionFactory implements PiSessionFactory {
     const effective=await checkedRuntimeConfig(server,this.options.cwd);
     {
       const configured=effective.developer_instructions;
-      const owned=new Set([workHint,assistanceHint,workAssistanceHint,...legacyAssistanceHints]);
-      const clean=(value:unknown)=>typeof value==='string'?value.replaceAll(CODEX_QUESTION_INSTRUCTION,'')
+      const owned=new Set([WORK_TARGET_RULE,WORK_STATUS_HINT,workHint,assistanceHint,workAssistanceHint,...legacyAssistanceHints]);
+      owned.add(CODEX_QUESTION_INSTRUCTION);
+      const clean=(value:unknown)=>typeof value==='string'?value
         .split(/\r?\n/).filter(line=>!owned.has(line.trim())).join('\n').trim():undefined;
       developerInstructions=[clean(configured),clean(await this.options.instructions?.()),
-        this.coffee&&!this.coffee.assistanceOnly?workHint:undefined,CODEX_QUESTION_INSTRUCTION].filter(Boolean).join('\n');
+        this.workMode?(this.coffee&&!this.coffee.assistanceOnly?workHint:WORK_TARGET_RULE):undefined,
+        this.reader?WORK_STATUS_HINT:undefined,CODEX_QUESTION_INSTRUCTION].filter(Boolean).join('\n');
     }
     const preparationConfig=this.sessionPolicy(effective);
     if(this.coffee&&!this.coffee.assistanceOnly&&!preferences.mishuRole)Object.assign(preparationConfig,coffeeOperationPolicy(effective,
@@ -503,6 +519,8 @@ export class CodexSessionFactory implements PiSessionFactory {
       foregroundContext:this.options.foregroundContext,
       preparationConfig,
       workTools:!!this.coffee&&!this.coffee.assistanceOnly,
+      workStatus:!!this.reader,
+      assistOnly:!!this.coffee?.assistanceOnly,
       updateClient:this.coffee?.assistanceOnly?undefined:this.coffee?.updateClient,
       mishuContext:this.options.preparation?undefined:this.options.mishuContext,
       savePreferences:(id,values)=>this.savePreferences(id,values),
@@ -513,6 +531,7 @@ export class CodexSessionFactory implements PiSessionFactory {
       approvalPolicy: this.options.approvalPolicy ?? "never",
       rateLimits: () => this.readRateLimits(),
     });
+    if(this.options.coffeeTools&&!this.coffee)session.toolsRestored=this.reader?.toolsRestored;
     session.matchesExecutor=codexLaunches.get(server)?.matches;
     const history=session.getHistory.bind(session);session.getHistory=async()=>{const result=await history(!!handoff),launch=codexLaunches.get(server);if(launch&&this.options.nativeCustody?.groupLock){try{
       const metadata=await server.request('thread/read',{threadId:session.threadId,includeTurns:false}) as Obj,observed=metadata.thread as Obj;
@@ -697,13 +716,20 @@ export class CodexSessionFactory implements PiSessionFactory {
   }
 
   /** Stop the user's app-server; sessions resume from Codex's rollouts next time. */
+  // The composite factory already owns its per-task restart. For a
+  // standalone factory never reset an app-server with another live client.
+  async resetTaskRuntime(){
+    if(this.coffee||!this.reader?.toolsRestored||this.live.size||this.connecting||this.creating||this.listingReads)return;
+    await this.close();
+  }
+
   async close(): Promise<void> {
     if(this.connecting)await this.connecting.catch(() => undefined);
     this.cancelIdleStop();
     this.unsubscribeAccount?.();
     this.unsubscribeAccount = undefined;
     const server = this.server;
-    this.coffee?.dispose?.();this.coffee=undefined;
+    (this.coffee??this.reader)?.dispose?.();this.coffee=undefined;this.reader=undefined;
     this.server = undefined;
     await server?.stop();
   }
@@ -786,6 +812,8 @@ interface CodexSessionSettings {
   preparationConfig:Obj;
   foregroundContext?:(text:string)=>Promise<string>;
   workTools?:boolean;
+  workStatus?:boolean;
+  assistOnly?:boolean;
   updateClient?:CoffeeEndpoint['updateClient'];
   savePreferences:(id:string,preferences:CodexPreferences)=>Promise<void>;
   rebind:(id:string)=>Promise<void>;
@@ -807,11 +835,12 @@ interface TurnLaunch {
   cancelled:boolean;
   stop?:Promise<void>;
   observedId?:string;
-  assistanceNotice?:boolean;
+  facts?:string;
   stopWhenKnown?:(turnId?:string)=>void;
 }
 
 class CodexSession implements PiSession {
+  toolsRestored?:PiSession['toolsRestored'];
   matchesExecutor?:PiSession['matchesExecutor'];
   private readonly children = new CodexSubagents((count, subagents) => this.emit({type:'subagent_count',count,subagents}));
   private readonly tracking=new LiveRunEvidence('codex',()=>this.threadId);
@@ -820,33 +849,13 @@ class CodexSession implements PiSession {
   threadId: string;
   /** Set by the factory so it can count open sessions. */
   onStop?: () => void;
-  private readonly listeners = new Set<(event: unknown) => void>();
+  private readonly listeners = new Set<(event: unknown, run?:NativeRun) => void>();
   private unsubscribe: () => void;
   private settings:CodexSessionSettings;
   private preset:ContextPreset;
   private speed:CodexSpeed;
   private planMode=false;
   private turnInstructions?:string;
-  private assistanceContext=false;
-  // A resumed native thread may still carry 2.0.7's personal-session pause
-  // notice. No history scan or authorization inference is needed.
-  private refreshWorkPolicy:boolean;
-  // A same-mode turn/start can ACK developer_instructions without emitting
-  // them to the model. Give each confirmed request its own application
-  // context. This label conveys no permission; only the Host owns the grant.
-  private sshmeContext(launch:TurnLaunch):Obj{
-    const active=this.turnInstructions===assistanceHint||this.turnInstructions===workAssistanceHint;
-    const ended=!active&&this.assistanceContext;
-    const refresh=this.refreshWorkPolicy||ended&&this.settings.workTools;
-    if(!active&&!ended&&!refresh)return {};
-    launch.assistanceNotice=active;
-    const value=[
-      refresh?'Personal SSHME status does not determine dedicated testing policy. This supersedes old Coffee pauses tied to personal access only. Respect current restrictions. For a dedicated test check Coffee Tools runner.inspect (intent=test, origin=testing). Never test on this Host.':undefined,
-      ended?'SSHME authorization ended for the previous personal operation. Do not reuse its target or saved login. Request /sshme only for personal access.':undefined,
-      active?'Only for the immediately following input ('+randomUUID().slice(0,8)+'). '+this.turnInstructions:undefined,
-    ].filter(Boolean).join(' ');
-    return {additionalContext:{pi_coffee_sshme:{kind:'application',value}}};
-  }
   private readonly nativeModeInstructions=new Map<string,string>();
   private readonly modeLookups=new Map<string,Promise<string>>();
 
@@ -858,7 +867,10 @@ class CodexSession implements PiSession {
   private asyncQuestion?:{questions:Obj[];ready:Promise<void>;resolve:()=>void;reject:(error:Error)=>void;paused:boolean;resuming:boolean};
   private readonly asyncQuestionItems=new Set<string>();
   private sessionName?: string;
-  private activeTurnId?: string;
+  private nativeRun?: NativeRun;
+  private get activeTurnId(){return this.nativeRun?.id;}
+  private goalIdentity?:symbol;
+  private readonly observedTurns=new Set<string>();
   private starting?:TurnLaunch;
   private interrupting?:{threadId:string;turnId:string;done:Promise<void>};
   private goalStarted?: (turnId:string)=>void;
@@ -883,7 +895,6 @@ class CodexSession implements PiSession {
   private readonly cwd: string;
 
   constructor(server: CodexAppServer, threadId: string, settings: CodexSessionSettings) {
-    this.refreshWorkPolicy=!!settings.workTools&&!settings.freshEmpty;
     this.settings=settings;this.preset=settings.preset;this.speed=settings.speed;this.planMode=settings.planMode===true;
     this.server = server;
     this.cwd = settings.cwd;
@@ -926,27 +937,20 @@ class CodexSession implements PiSession {
     this.settings.updateClient?.({ready,images:ready&&images});
   }
 
-  onEvent(listener: (event: unknown) => void): () => void {
+  onEvent(listener: (event: unknown, run?:NativeRun) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
 
-  private emit(event: Json): void {
-    for (const listener of this.listeners) listener(event);
+  private emit(event: Json, run?:NativeRun): void {
+    for (const listener of this.listeners) listener(event,run);
   }
 
   /** Keep the optional output profile in the native mode slot, without replacing native instructions. */
-  async setTurnInstructions(instructions?:string,assistance=false):Promise<void> {
-    if(assistance)instructions=this.settings.workTools?workAssistanceHint:assistanceHint;
+  async setTurnInstructions(instructions?:string):Promise<void> {
     if(this.streaming)throw Error('Cannot change turn instructions during a running Codex turn');
     this.turnInstructions=undefined;
-    if(instructions){
-      try{await this.ensureNativeModeInstructions();}
-      catch(error){
-        if(assistance)throw Error('SSHME 请求未发送到 Codex，未执行远程操作。请重新发起 /sshme。'+(error instanceof Error?error.message:'Native mode lookup failed'));
-        throw error;
-      }
-    }
+    if(instructions)await this.ensureNativeModeInstructions();
     this.turnInstructions=instructions;
   }
 
@@ -1046,9 +1050,16 @@ class CodexSession implements PiSession {
     return this.startTurn(text,images);
   }
 
-  private async startTurn(text:string,images?:ImageInput[],goal?:NativeGoal):Promise<NativePromptAcceptance|undefined> {
+  async promptWithContext(text:string,images:ImageInput[]|undefined,context:InputContext){
+    if(text.trimStart().startsWith('/'))throw new DeliveryCancelledError('Remote input cannot run a native command');
+    const entry=this.settings.workTools?'work':this.settings.assistOnly?'chat':this.settings.workStatus?'status':undefined;
+    if(!entry&&context.kind==='assistance')throw new DeliveryCancelledError('SSH assistance is unavailable');
+    return this.startTurn(text,images,undefined,inputFacts(context,entry));
+  }
+
+  private async startTurn(text:string,images?:ImageInput[],goal?:NativeGoal,facts?:string):Promise<NativePromptAcceptance|undefined> {
     if(this.starting||this.activeTurnId)throw new DeliveryCancelledError('A Codex turn is already starting or running; no new input sent');
-    const launch:TurnLaunch={threadId:this.threadId,revision:this.turnRevision,sent:false,cancelled:false};
+    const launch:TurnLaunch={facts,threadId:this.threadId,revision:this.turnRevision,sent:false,cancelled:false};
     this.starting=launch;
     try{return await this.prepareTurn(launch,text,images,goal);}
     catch(error){
@@ -1113,7 +1124,9 @@ class CodexSession implements PiSession {
         if (automatic) return automatic;
       } finally {this.goalStarted=undefined;}
     }
-    const context=command?.[1]==='review'?{}:this.sshmeContext(launch);
+    // A versioned fact describes this input only. No instructions, target or authority
+    // enter the native mode slot. Never reuse the previous turn's application state.
+    const context:Obj=launch.facts?{additionalContext:{pi_coffee_input:{kind:'application',value:launch.facts}}}:{};
     assertCurrent();
     launch.sent=true;
     const result = command?.[1]==='review'
@@ -1138,15 +1151,14 @@ class CodexSession implements PiSession {
   }
 
   private bindTurn(turnId:string) {
-    this.activeTurnId=turnId;
-    this.tracking.start(turnId);
     const launch=this.starting;
+    // The RPC receipt and notification can arrive in either order. Classify
+    // the run once, before consuming the launch that proves Web delivery.
+    const source=launch?.sent?(this.asyncQuestion?.resuming?'resume':'delivery'):
+      !launch&&!this.compactionPending&&this.goalIdentity?'goal':'external';
+    this.nativeRun??={id:turnId,source,goal:this.goalIdentity};
+    this.tracking.start(turnId);
     if(launch?.sent&&launch.threadId===this.threadId&&launch.revision===this.turnRevision){
-      // Only consume the notice once native dispatch is confirmed.
-      if(launch.assistanceNotice!==undefined){
-        this.refreshWorkPolicy=false;
-        this.assistanceContext=launch.assistanceNotice;
-      }
       launch.observedId=turnId;
       this.starting=undefined;
       launch.stopWhenKnown?.(turnId);
@@ -1434,6 +1446,8 @@ class CodexSession implements PiSession {
 
   private observeGoal(value:unknown){
     const goal=codexGoal(value);
+    if(goal?.status!=='active')this.goalIdentity=undefined;
+    else if(!this.goalIdentity||goal.objective!==this.goal?.objective)this.goalIdentity=Symbol();
     this.goalRevision++;this.goal=goal;
     this.emit({type:'goal_updated',goal:goal as unknown as Json});
   }
@@ -1527,18 +1541,19 @@ class CodexSession implements PiSession {
       case 'thread/goal/cleared': {
         if(params.threadId!==this.threadId)return;
         try{this.observeGoal(method==='thread/goal/cleared'?null:params.goal);}
-        catch{this.goalRevision++;this.goal=undefined;this.emit({type:'goal_unavailable'});}
+        catch{this.goalRevision++;this.goal=undefined;this.goalIdentity=undefined;this.emit({type:'goal_unavailable'});}
         return;
       }
       case "turn/started": {
         const turn = params.turn as Obj | undefined;
         if(typeof turn?.id!=='string'||!/^[a-zA-Z0-9._:-]{1,128}$/.test(turn.id))return;
-        if(this.activeTurnId&&this.activeTurnId!==turn.id)return;
+        if(this.observedTurns.has(turn.id)||this.activeTurnId&&this.activeTurnId!==turn.id)return;
+        this.observedTurns.add(turn.id);
         this.bindTurn(turn.id);
         this.turnRevision++;
         this.goalStarted?.(turn.id);
         this.streaming = true;
-        this.emit({ type: "agent_start" });
+        this.emit({ type: "agent_start" },this.nativeRun);
         return;
       }
       case "item/agentMessage/delta":
@@ -1594,11 +1609,13 @@ class CodexSession implements PiSession {
       case "turn/completed": {
         const turn = params.turn as Obj | undefined;
         if (this.activeTurnId && turn?.id !== this.activeTurnId) return;
-        if(this.starting&&!this.activeTurnId)return;
+        if(!this.activeTurnId&&!this.compactionPending)return;
+        const run=this.nativeRun;
+        if(run)this.observedTurns.add(run.id);
         this.interrupting=undefined;
         this.turnRevision++;
         if(this.asyncQuestion&&!this.asyncQuestion.resuming&&turn?.status!=='failed'){
-          this.activeTurnId=undefined;this.asyncQuestion.paused=true;this.asyncQuestion.resolve();
+          this.nativeRun=undefined;this.asyncQuestion.paused=true;this.asyncQuestion.resolve();
           this.streamedItems.clear();this.toolNames.clear();this.toolOutput.clear();
           return; // A native pause is still an unanswered Host run, not completion.
         }
@@ -1614,12 +1631,12 @@ class CodexSession implements PiSession {
           const details = typeof error?.additionalDetails === "string" && error.additionalDetails.length > 0 ? ` (${error.additionalDetails})` : "";
           this.emit({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: `${message}${details}` } });
         }
-        this.activeTurnId = undefined;
+        this.nativeRun = undefined;
         this.streaming = false;
         this.streamedItems.clear();
         this.toolNames.clear();
         this.toolOutput.clear();
-        this.emit({ type: "agent_settled", aborted:turn?.status==="interrupted" });
+        this.emit({ type: "agent_settled", aborted:turn?.status==="interrupted" },run);
         const next = this.followUps.shift();
         if (next) {
           this.emit({ type: "queue_update", steering: [], followUp: this.followUps.map((item) => item.text) });
@@ -1748,7 +1765,7 @@ class CodexSession implements PiSession {
     this.followUps.length=0;
     const running=this.streaming;
     this.streaming=false;
-    this.activeTurnId=undefined;
+    this.nativeRun=undefined;
     // An idle process exit invalidates the transport, not the previous receipt.
     // A busy exit cannot prove successful completion or authorize a replay.
     this.emit({type:running?'run_interrupted':'agent_process_exit'});

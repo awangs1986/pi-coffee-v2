@@ -3,7 +3,7 @@ import {desktopRelease,verifyDesktopPackage,type DesktopPackage,DesktopArtifactE
 import {registeredDisplays} from './desktop-display.js';
 import {DesktopJournal} from './desktop-journal.js';
 import type {DesktopBinding} from './desktop-provider.js';
-import {retireTurn,resolveAuthorizedWindowsTurn,type ManagedProvider,type WithdrawalListener,type DesktopWithdrawal,type DesktopAuthority} from './desktop-authority.js';
+import {isTestingBinding,retireTurn,resolveAuthorizedWindowsTurn,type ManagedProvider,type WithdrawalListener,type DesktopWithdrawal,type DesktopAuthority} from './desktop-authority.js';
 import type {TransferServer} from './transfer.js';
 import type {DesktopOptions,TurnDecision,Withdrawal} from '@pi-coffee/desktop-provider';
 
@@ -21,6 +21,9 @@ interface Options {
 type DesktopModule=typeof import('@pi-coffee/desktop-provider');
 export async function createV2DesktopProvider(options:Options):Promise<ManagedProvider>{
  return managedProvider(options,await import('@pi-coffee/desktop-provider'),desktopRelease.provider.version,process.env.COFFEE_DESKTOP_ASSETS);
+}
+function legacyBinding(b:DesktopBinding):b is DesktopBinding & {target:{purpose:'testing'|'sshme'}}{
+ return b.target.purpose==='testing'||b.target.purpose==='sshme';
 }
 async function managedProvider({root,tasks,initializeTurn,processSnapshot,onReminder}:Options,
  {createDesktopProvider,createReports}:DesktopModule,version:string,assets?:string):Promise<ManagedProvider>{
@@ -65,7 +68,7 @@ async function managedProvider({root,tasks,initializeTurn,processSnapshot,onRemi
     if(!seat.ready)journal.display(b,seat.reason==='display_return_unconfirmed'?'unconfirmed':'failed',seat.reason);
     return seat;
    });
-   return {...grant,documentExecutable,prepareDisplay:prepare,saveTarget:saveTarget??grant.saveTarget,stopped:()=>retireTurn(b)};
+   return {...grant,purpose:'testing' as const,documentExecutable,prepareDisplay:prepare,saveTarget:saveTarget??grant.saveTarget,stopped:()=>retireTurn(b)};
   },
   async onStop(binding,receipt){stopped(binding,receipt);}
  });
@@ -74,7 +77,9 @@ async function managedProvider({root,tasks,initializeTurn,processSnapshot,onRemi
   throw error;
  }
  return {...provider,accepts,journal,reports:createReports(root),deliversReminders:!!onReminder,
+  work:b=>isTestingBinding(b)?provider.work(b):undefined,
   async open(binding){
+   if(!legacyBinding(binding))throw Error('provider_unsupported_target');
    const session=await provider.open(binding);
    try{journal.opened(binding);return session;}
    catch(error){await session.close();throw error;}
@@ -86,7 +91,7 @@ async function managedProvider({root,tasks,initializeTurn,processSnapshot,onRemi
  };
 }
 
-export async function configuredDesktopProvider(root:string,transfer?:TransferServer,initializeTurn?:InitializeTurn,onReminder?:DesktopOptions['onReminder']){
+async function configuredLegacy(root:string,transfer?:TransferServer,initializeTurn?:InitializeTurn,onReminder?:DesktopOptions['onReminder']){
  if(!process.env.COFFEE_DESKTOP_ASSETS||process.env.PI_COFFEE_DESKTOP_SSH==='off')return;
  const tasks=process.env.PI_COFFEE_DESKTOP_TASKS?.split(',').map(s=>s.trim()).filter(Boolean);
  try{
@@ -121,4 +126,45 @@ export async function loadDesktopPackage(approved:DesktopPackage,options:Options
  const provider=await managedProvider({...options,tasks,initializeTurn},module,approved.version,assets);
  provider.delivery={release:desktopRelease.release,windowsPackageVersion:desktopRelease.assets[0].version};
  return provider;
+}
+
+// The opt-in applies to whole tasks on an isolated Host. Pin the selected
+// provider before listing tools. A failed admission never selects a fallback.
+export async function configuredDesktopProvider(root:string,transfer?:TransferServer,initializeTurn?:InitializeTurn,onReminder?:DesktopOptions['onReminder']):Promise<ManagedProvider|undefined>{
+ if(process.env.PI_COFFEE_DESKTOP_SSH==='off')return;
+ const legacy=await configuredLegacy(root,transfer,initializeTurn,onReminder);
+ const mode=process.env.PI_COFFEE_R16_MODE;
+ if(!mode||mode==='off')return legacy;
+ const selected=process.env.PI_COFFEE_R16_TASKS?.split(',').map(s=>s.trim()).filter(Boolean)??[];
+ const ceiling=process.env.PI_COFFEE_DESKTOP_TASKS?.split(',').map(s=>s.trim());
+ const tasks=selected.filter(t=>/^[^/\s,]+\/[^/\s,]+$/.test(t)&&(!ceiling||ceiling.includes(t)));
+ const assets=process.env.PI_COFFEE_R16_ASSETS;
+ let candidate:ManagedProvider|undefined;
+ try{
+  if(!assets||!tasks.length||mode!=='view'&&mode!=='business')throw Error('desktop_not_configured');
+  const {createR16Provider}=await import('./desktop-r16.js');
+  candidate=await createR16Provider({root,mode,tasks,assets,transfer,initializeTurn,onReminder});
+ }catch(error){
+  console.warn('[pi-coffee] R16',error instanceof DesktopArtifactError?error.message:'candidate_unavailable');
+ }
+ if(!legacy)return candidate;
+ const forTask=(scope:string,task:string)=>!scope.includes('/')&&!task.includes('/')&&selected.includes(scope+'/'+task)?candidate:legacy;
+ return {
+  ...legacy,forTask,retire:candidate?.retire,
+  accepts(scope,task){
+   const provider=forTask(scope,task);
+   return !!provider&&provider.accepts?.(scope,task)!==false;
+  },
+  async open(binding){
+   const provider=forTask(binding.scope,binding.task);
+   if(!provider)throw Error('desktop_not_authorized');
+   return provider.open(binding);
+  },
+  async lastStop(b){return forTask(b.scope,b.task)?.lastStop?.(b);},
+  subscribe(listener){
+   const old=legacy.subscribe?.(listener),next=candidate?.subscribe?.(listener);
+   return ()=>{old?.();next?.();};
+  },
+  async shutdown(){await Promise.all([candidate?.shutdown?.(),legacy.shutdown?.()]);}
+ };
 }

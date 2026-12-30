@@ -59,7 +59,7 @@ export async function throughWorkTools(engine:'pi'|'codex',endpoint:Endpoint,run
   await rpc('initialize',{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'fixture',version:'1'}});
   child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
   const {tools}=await rpc('tools/list',{});
-  expect(tools.map((t:any)=>t.name)).toEqual(['search','target','exec','transfer','status','inspect','run','report']);
+  expect(tools.map((t:any)=>t.name)).toEqual(['search','target','exec','transfer','status','inspect','run','report','select']);
   expect(tools[0].inputSchema.properties.origin.enum).toEqual(['testing','sshme']);
   expect(JSON.stringify(tools)).not.toContain(endpoint.token);
   await run({invoke:async(name,args)=>{

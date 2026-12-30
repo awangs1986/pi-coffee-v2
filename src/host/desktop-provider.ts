@@ -19,10 +19,11 @@ export interface DesktopBinding {
   readonly task: string;
   readonly generation: string;
   readonly engine: 'pi'|'codex';
+  readonly images?: boolean;
   readonly runtimeId: string;
   readonly turn: string;
   readonly target: {
-    readonly purpose: 'testing' | 'sshme';
+    readonly purpose: 'testing' | 'sshme' | 'saved';
     readonly alias: string;
     readonly revision: string;
   };
@@ -67,7 +68,7 @@ export interface DesktopProvider {
 export function desktopDirectory(provider?:DesktopProvider) {
   const policy = 'runner-only';
   if (!provider || provider.id!=='desktop-runner' || typeof provider.open!=='function'
-      || !/^\d+\.\d+\.\d+$/.test(provider.version))
+      || !(provider.version==='0.16.0-rc.1'||/^\d+\.\d+\.\d+$/.test(provider.version)))
     return {policy,availability:'unavailable',reason:'desktop_provider_unavailable'};
   return {policy,availability:'registered',version:provider.version};
 }

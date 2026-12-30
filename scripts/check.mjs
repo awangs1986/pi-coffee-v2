@@ -1,5 +1,5 @@
 import {existsSync} from 'node:fs';
-import {remoteResult} from './lib/remote-p0.mjs';
+import {remoteResult,remoteSuites,integrationResult,integrationSuites} from './lib/remote-p0.mjs';
 import {mkdtemp,mkdir,rm,readFile} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
@@ -9,6 +9,13 @@ import {promisify} from 'node:util';
 // Match the Host and verify:fresh. Restore fixtures require private directories.
 // Keep room for the fixture name and endpoint in Linux's 108-byte sun_path.
 process.umask(0o077);
+const focused=process.argv.includes('--remote');
+const remote=focused||process.env.PI_COFFEE_REMOTE_P0==='1';
+if(remote){
+ if(process.platform!=='linux'||!process.env.PI_COFFEE_MODE_TEST_CLI)
+  throw Error('Remote integration requires an isolated Linux runner and PI_COFFEE_MODE_TEST_CLI');
+ process.env.PI_COFFEE_TEST_SSH_RECEIVERS='1';
+}
 const configured=process.env.PI_COFFEE_CHECK_TMP_ROOT;
 const homeBase=join(homedir(),'.cache','pi-coffee','checks');
 const shortRoot=!configured && process.platform==='linux' && Buffer.byteLength(homeBase)>36;
@@ -54,12 +61,19 @@ try {
   }
   const retryTests=process.argv.includes('--retry-transient-tests')?['--retry','2']:[];
   const receipt=join(root,'suite.json');
-  const report=process.env.PI_COFFEE_REMOTE_P0==='1'?
+  const cases=focused?[...remoteSuites,...integrationSuites].map(name=>'test/'+name+'.test.ts'):[];
+  const report=remote?
     ['--reporter=default','--reporter=json','--outputFile.json='+receipt]:[];
-  if(!code)code=await run(['node_modules/vitest/vitest.mjs','run',...excludedTests,...retryTests,...report]);
-  if(!code&&report.length)console.log('COFFEE_REMOTE_P0 '+JSON.stringify(remoteResult(JSON.parse(await readFile(receipt,'utf8')))));
-  if(!code&&isolatedTemp)code=await run([...isolation,process.execPath,'node_modules/vitest/vitest.mjs','run','test/runtime-temp.test.ts','--maxWorkers','1'],'/usr/bin/unshare');
-  if(!code)code=await run(['scripts/check-browser.mjs']);
+  if(!code)code=await run(['node_modules/vitest/vitest.mjs','run',...excludedTests,...retryTests,...report,...cases]);
+  if(!code&&remote){
+   const data=JSON.parse(await readFile(receipt,'utf8'));
+   const base=remoteResult(data),integration=integrationResult(data);
+   console.log('COFFEE_REMOTE_P0 '+JSON.stringify(base));
+   console.log('COFFEE_REMOTE_INTEGRATION '+JSON.stringify(integration));
+  }
+  if(!code&&!focused&&isolatedTemp)code=await run([...isolation,process.execPath,'node_modules/vitest/vitest.mjs','run','test/runtime-temp.test.ts','--maxWorkers','1'],'/usr/bin/unshare');
+  if(!code&&remote)code=await run(['scripts/acceptance/decisions.mjs','--scripted'],process.execPath,{PI_COFFEE_DESKTOP_SSH:'off'});
+  if(!code)code=await run(['scripts/check-browser.mjs',...(focused?['--remote']:[])]);
  }
  process.exitCode=code;
 } finally {stop('SIGKILL');await rm(root,{recursive:true,force:true});}

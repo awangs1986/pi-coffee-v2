@@ -69,12 +69,20 @@ export async function executeAssistance(argv:string[],env:NodeJS.ProcessEnv):Pro
   return {...result,report:JSON.parse(result.content[0].text)};
  };
  const {report:search}=await send('search',{query:name});
+ // This Chat-only CLI has no Work recovery channel. An unavailable
+ // lookup is not proof that the user's SSH login needs renewal.
+ if(search.reason==='coffee_entry_unavailable'||search.reason==='expired_session')
+  throw Error('Assistance unavailable. Do not replay input.');
  const match=search.matches?.find((row:any)=>row.name===name);
  if(!match?.handle)return {ok:false,report:{status:'refused',reason:search.reason??'capability_unavailable',
   dispatch:'not_sent',canReplay:false,next:'This tool is unavailable for the confirmed target. Do not switch machines or use shell GUI input.'}};
  if(help)return {ok:true,report:usage(match)};
  const result=await send('call',{handle:match.handle,arguments:args});
  const report=projectModelReport(result.report,false);
+ if(name==='runner.inspect'&&!result.isError&&report.purpose==='sshme'&&report.status==='observed'){
+  report.commands=['exec windows|posix|wsl "<command>"','upload|download <workspace-relative> <remote-relative>',
+    'desktop.inspect --help','desktop.status --help','desktop.run --help'];
+ }
  if(name==='desktop.inspect'&&args.image===true&&report.status==='observed'){
   const image=result.content.find(c=>c.type==='image');
   const path=image&&await saveStill(env.PI_COFFEE_DATA_ROOT,image).catch(()=>undefined);

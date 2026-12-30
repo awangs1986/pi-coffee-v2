@@ -11,6 +11,7 @@ import { WebServer } from "../src/web/server.js";
 import { resolveHostPiExtensions } from "../src/host/pi-extensions.js";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { RpcPiSessionFactory } from "../src/host/pi-adapter.js";
+import { workHint } from "../src/host/tool-registry/client.js";
 
 it("keeps Web/Host Pi replies and reconnect history working through the installed Pi package", async () => {
   const runtime = await import("pi-coffee-lsp");
@@ -43,6 +44,7 @@ it("keeps Web/Host Pi replies and reconnect history working through the installe
   const toolsFile=join(root,'native-tools.json'), inspector=join(root,'inspect.mjs');
   await writeFile(inspector,`import {writeFileSync} from 'node:fs';export default function(pi){pi.on('session_start',()=>writeFileSync(${JSON.stringify(toolsFile)},JSON.stringify(pi.getAllTools())));}`);
   const host = new HostServer({ host: "127.0.0.1", port: 0, idleTimeoutMs:50, factory: new RpcPiSessionFactory({
+    coffeeTools: async () => ({ url: "http://127.0.0.1:1/coffee-tools", token: "synthetic" }),
     cwd, agentDir, sessionDir: join(root, "sessions"), provider: "fixture", model: "fixture", args: ["--offline", "--no-extensions"],
     extensions: [...resolveHostPiExtensions({}), inspector],
     env: { ...runtime.withCoffeeLspPath(), PI_OFFLINE: "1", PI_COFFEE_PEER_TOKEN:"fixture", PI_COFFEE_PEER_URL:"http://127.0.0.1:1/api/agent/peer-conversation", PI_COFFEE_INITIAL_MODE: "work", PI_COFFEE_SCHEDULER_DIR: join(root, "admission"),PI_COFFEE_ACCOUNT_GUIDANCE:accountGuidance },
@@ -104,6 +106,19 @@ it("keeps Web/Host Pi replies and reconnect history working through the installe
     const entries=SessionManager.open(native[0].path).getEntries();
     expect(entries.filter((e:any)=>e.type==="compaction" && e.details?.plugin==="pi-handoff")).toHaveLength(1);
     expect(entries.find((e:any)=>e.type==="compaction")).toMatchObject({details:{pluginVersion:"0.2.0-experimental.8",trigger:"manual"}});
+    for (const text of ["HI", "Explain this function."]) {
+      const settled = () => first.frames.filter(f => f.event?.type === "agent_settled").length;
+      const previous = settled();
+      const from = requests.length;
+      first.socket.send(JSON.stringify({ v: 1, type: "prompt", requestId: "after-handoff-" + previous, text }));
+      await expect.poll(settled, { timeout: 10000 }).toBe(previous + 1);
+      const request = requests[from];
+      const system = request.messages.filter((m:any) => ["system", "developer"].includes(m.role)).map((m:any) => m.content).join("\n");
+      expect(system.split(workHint)).toHaveLength(2);
+      expect(JSON.stringify(request.messages)).not.toMatch(/runners\.json|SSHME|requestControl|desktop\.inspect/);
+      expect(request.messages.filter((m:any) => m.role === "user").at(-1).content).toEqual([{ type: "text", text }]);
+      expect(request.tools.map((t:any) => t.function.name)).toEqual(expect.arrayContaining(["coffee_tools_search", "coffee_tools_call"]));
+    }
     invalidHandoff=true;
     first.socket.send(JSON.stringify({v:1,type:"compact",requestId:"bad-handoff"}));
     await expect.poll(()=>first.frames.find(f=>f.type==="error" && f.requestId==="bad-handoff"),{timeout:15000}).toBeTruthy();
