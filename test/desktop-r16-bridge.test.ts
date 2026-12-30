@@ -280,12 +280,25 @@ it.skipIf(!assets).each(['paused','unknown'])('blocks native GUI project tests w
  await writeFile(join(manager.root,'testing-policy.json'),state==='paused'?'{"version":1,"pause":"all"}':'{', {mode:0o600});
  const reason=state==='paused'?'testing_paused':'testing_policy_unknown';
  expect(await prepare('test')).toMatchObject({reason,dispatch:'not_sent'});
+ expect(await prepare('assist')).toMatchObject({reason,dispatch:'not_sent'});
+ await throughWorkTools('pi',endpoint,async({invoke})=>{
+  expect((await invoke('search',{query:'desktop.inspect',target:testing.target})).report)
+   .toMatchObject({reason,dispatch:'not_sent',matches:[]});
+ });
+ await tools.settle('scope','task');
+ tools.continueGoal('scope','task','web-test-gui');
+ expect(await prepare('assist')).toMatchObject({reason,dispatch:'not_sent'});
+ await tools.begin('scope','task','Read the current window for assistance','web-gui-only');
  const ordinary=await prepare('assist');
  expect(ordinary).toMatchObject({status:'prepared',dispatch:'not_sent'});
  await throughWorkTools('pi',endpoint,async({invoke})=>{
-  const find=(target:string)=>invoke('search',{query:'desktop.inspect',target});
-  expect((await find(testing.target)).report).toMatchObject({reason,dispatch:'not_sent',matches:[]});
-  expect((await find(ordinary.target)).report.matches[0]).toMatchObject({intent:'assist',target:ordinary.target});
+  const find=()=>invoke('search',{query:'desktop.inspect',target:ordinary.target});
+  const read=(await find()).report.matches[0];
+  expect(read).toMatchObject({intent:'assist',target:ordinary.target});
+  expect((await invoke('search',{query:'desktop.ssh',intent:'test'})).report)
+   .toMatchObject({reason,dispatch:'not_sent',matches:[]});
+  expect((await invoke('inspect',{handle:read.handle,arguments:{window:'Document'}})).report)
+   .toMatchObject({reason,dispatch:'not_sent'});
  });
  expect(sent).toEqual([]);
 });

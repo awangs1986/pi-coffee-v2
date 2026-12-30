@@ -201,7 +201,7 @@ export class DesktopTurn {
    try{
     // Verify an independent SSH login before creating the provider session.
     // A refused read-only login probe must not poison that session.
-    if(b.target.purpose==='saved'&&name==='desktop.inspect'){
+    if(!this.session&&b.target.purpose==='saved'&&name==='desktop.inspect'){
      const grant=await resolveAuthorizedWindowsTurn(b);
      if(grant?.nativeDesktop)await grant.withConnection?.(()=>undefined,signal);
     }

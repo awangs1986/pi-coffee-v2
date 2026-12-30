@@ -129,11 +129,14 @@ export class WorkConnections {
    return {rows:rows.map(summary),cleanup:await pendingCleanup(folder,rows)};
   });
  }
- private async readChoices(folder:string):Promise<TestChoices>{
+ private async readChoices(folder:string):Promise<TestChoices&{legacyChoices:TestChoice[]}>{
   const raw=await privateFile(join(folder,'targets.json'),16384);
-  if(raw===undefined)return {revision:'',choices:[]};
-  const {revision,choices}=JSON.parse(raw);
+  if(raw===undefined)return {revision:'',choices:[],legacyChoices:[]};
+  const {revision,choices,nativeChoices=[]}=JSON.parse(raw);
   if(typeof revision!=='string'||!/^[a-f0-9-]{36}$/.test(revision)||!Array.isArray(choices)||
+     !Array.isArray(nativeChoices)||new Set(nativeChoices.map(c=>c.platform)).size!==nativeChoices.length||
+     nativeChoices.some(c=>!isNativeTarget(c.native)||Object.keys(c).some(k=>k!=='platform'&&k!=='native')||
+      c.platform!==undefined&&c.platform!=='windows'&&c.platform!=='linux')||
      new Set(choices.map(c=>JSON.stringify([c.platform,c.job]))).size!==choices.length||choices.some(c=>
       c.platform!==undefined&&c.platform!=='windows'&&c.platform!=='linux'||
       c.job!==undefined&&(!c.platform||c.target!=='sshme'||typeof c.job!=='string'||!/^[a-zA-Z0-9_.-]{1,48}$/.test(c.job))||
@@ -143,19 +146,30 @@ export class WorkConnections {
       c.after!==undefined&&(c.target!==undefined||!Number.isSafeInteger(c.after)||c.after<1)||
       c.native!==undefined&&(!isNativeTarget(c.native)||c.target!==undefined||c.after!==undefined)||
       Object.keys(c).some(k=>!['platform','native','target','after','binding','job','borrowId'].includes(k))))throw changed();
-  return {revision,choices};
+  // Older readers only inspect choices. Keep the managed choice underneath
+  // an independent override so a rollback restores the previous destination.
+  const overrides=new Set(nativeChoices.map(c=>c.platform));
+  return {revision,choices:[...choices.filter(c=>c.job||!overrides.has(c.platform)),...nativeChoices],
+   legacyChoices:choices.filter(c=>!c.native)};
  }
  testChoices(project:string){
-  return this.serial(async()=>this.readChoices(await this.folder(project)));
+  return this.serial(async()=>{
+   const {revision,choices}=await this.readChoices(await this.folder(project));
+   return {revision,choices};
+  });
  }
  updateTestChoices(project:string,previous:string,choices:TestChoice[],current:()=>boolean){
   return this.serial(async()=>{
    const folder=await this.folder(project);
-   if((await this.readChoices(folder)).revision!==previous)throw Error('selection_changed');
+   const before=await this.readChoices(folder);
+   if(before.revision!==previous)throw Error('selection_changed');
    await mkdir(folder,{recursive:true,mode:0o700});
    if(this.retired||!current())throw Error('binding_changed');
    const revision=randomUUID();
-   const data=JSON.stringify({revision,choices});
+   const nativeChoices=choices.filter(c=>c.native);
+   const legacyChoices=choices.flatMap(c=>c.native?
+    before.legacyChoices.filter(old=>!old.job&&old.platform===c.platform):[c]);
+   const data=JSON.stringify({revision,choices:legacyChoices,...(nativeChoices.length?{nativeChoices}:{})});
    if(Buffer.byteLength(data)>16384)throw changed();
    await this.atomic(join(folder,'targets.json'),data);
    return revision;

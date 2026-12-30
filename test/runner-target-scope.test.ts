@@ -1,7 +1,7 @@
 import {afterEach,expect,it,vi} from 'vitest';
 import {createHash,randomUUID} from 'node:crypto';
 import {once} from 'node:events';
-import {copyFile,mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {copyFile,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createServer} from 'node:http';
@@ -213,6 +213,30 @@ it('keeps native preferences usable when an unrelated saved login inventory cann
  expect(await client.choose({action:'set',scope:'conversation',platform:'linux',native})).toMatchObject({status:'verified'});
  expect(await client.search('linux')).toMatchObject({native,matches:[]});
  expect(a.received).toEqual([]);
+});
+
+it('keeps managed Windows and Linux choices readable by the rollback version',async()=>{
+ const a=await setup(await sandbox()),c=a.work('codex');
+ const windows=await c.add('windows','conversation','windows');
+ const linux=await c.add('linux');
+ await c.begin();
+ for(const [platform,target] of [['windows',windows],['linux',linux]]){
+  expect(await c.choose({action:'set',scope:'conversation',platform,target})).toMatchObject({status:'verified'});
+ }
+ const native={host:'independent.test'};
+ expect(await c.choose({action:'set',scope:'conversation',platform:'windows',native})).toMatchObject({status:'verified'});
+ expect(await c.search('windows')).toMatchObject({native});
+ expect((await c.search('linux')).matches[0]).toMatchObject({target:linux});
+ const path=join(a.sshme.forConversation('work').root,'connections',c.projectIdentity,'targets.json');
+ const {choices,nativeChoices}=JSON.parse(await readFile(path,'utf8'));
+ expect(choices).toEqual(expect.arrayContaining([{platform:'windows',target:windows},{platform:'linux',target:linux}]));
+ expect(choices).toHaveLength(2);
+ expect(nativeChoices).toEqual([{platform:'windows',native}]);
+ await c.choose({action:'clear',scope:'conversation',platform:'linux'});
+ expect(await c.search('windows')).toMatchObject({native});
+ const after=JSON.parse(await readFile(path,'utf8'));
+ expect(after.choices).toEqual([{platform:'windows',target:windows}]);
+ expect(after.nativeChoices).toEqual([{platform:'windows',native}]);
 });
 
 it('does not report a saved destination when writing the preference fails',async()=>{

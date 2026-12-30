@@ -59,7 +59,7 @@ type Turn={
  personalRelation?:string;projectReadRelation?:string;
  projectEpoch?:symbol|null;queuedTarget?:string;ready?:Promise<void>;preparationFailure?:'turn_preparation_failed'|'binding_changed';
  prepareProject?:()=>Promise<void>;prepareTesting?:()=>Promise<void>;
- targetVersion?:number;permissionVersion?:number;desktopStopped?:boolean;desktopRestricted?:boolean;
+ targetVersion?:number;permissionVersion?:number;desktopStopped?:boolean;desktopRestricted?:boolean;nativeDesktopTest?:boolean;
  narrowing?:Promise<boolean>;recheckAttachment?:()=>Promise<void>;
  projectUnknown?:boolean;project?:{revision:string;workdir:string;available:boolean};temporary?:TemporaryKey[];
  connectionEpoch?:ConnectionEpoch;aliases?:Map<TemporaryKey,SavedKey>;
@@ -69,13 +69,18 @@ type Turn={
 // Only immutable Work pins survive settlement. Never retain the input body,
 // the page proof, a temporary login, a device resource or a registry ticket.
 type Continuation=Pick<Turn,'requestId'|'routeGroup'|'projectEpoch'|'projectReadRelation'|'personalRelation'|'personalRequest'|
- 'connectionEpoch'|'targetVersion'|'permissionVersion'|'queuedTarget'|'needsChoice'|'desktopStopped'|'narrowing'|'recheckAttachment'> &
+ 'connectionEpoch'|'targetVersion'|'permissionVersion'|'queuedTarget'|'needsChoice'|'desktopStopped'|'narrowing'|'recheckAttachment'|'nativeDesktopTest'> &
  {generation:string;policy:{inspect:boolean;desktop:boolean}};
 function resource(turn:Turn|undefined,id:string){
  if(turn)for(const item of turn.resources.values())if(item.id===id)return item;
 }
 function testPurpose(platform?:TestPlatform,work?:WorkReference):TestPlatform|undefined{
  return platform??(work?.platform==='windows'||work?.platform==='linux'?work.platform:undefined);
+}
+function nativeDesktopTesting(round:Turn){
+ // An admitted loan or an already requested native GUI test keeps its
+ // purpose for this request, including a resumed native goal.
+ return round.nativeDesktopTest||round.personalRequest==='test'||remoteInput(round.requestId).singleUse;
 }
 // The agent supplies selectors. Neither prompt text nor tool ranking selects
 // a machine. A receipt is resolved before this point and cannot be retargeted.
@@ -552,7 +557,8 @@ export class CoffeeTools {
     personalRelation:(!round.personalStopped||round.narrowing)&&!round.personalFailure&&round.personalRequest!=='test'?relationship:undefined,
     narrowing:round.narrowing,recheckAttachment:round.recheckAttachment,
     connectionEpoch:round.connectionEpoch,targetVersion:round.targetVersion,permissionVersion:round.permissionVersion,
-    queuedTarget:round.queuedTarget,needsChoice:round.needsChoice,desktopStopped:round.desktopStopped};
+    queuedTarget:round.queuedTarget,needsChoice:round.needsChoice,desktopStopped:round.desktopStopped,
+    nativeDesktopTest:nativeDesktopTesting(round)};
   }
   const turn=round.resources.get('testing');
   if(!turn?.desktop){this.releaseRound(ch);return;}
@@ -973,8 +979,8 @@ export class CoffeeTools {
    // handoff has no saved row, personal relationship or testing lease.
    const personal=origin==='sshme',saved=isSavedKey(origin)||selected?.nativeDesktop,dedicated=origin==='testing';
    const purpose=saved?'saved':selected?.purpose,assistance=selected?.assistanceGrant;
-   const nativeTest=selected?.nativeDesktop==='test';
-   const testAllowed=async()=>!nativeTest||!!b.manager&&!await b.manager.testingRestriction(task,'personal');
+   const testAllowed=async()=>!selected?.nativeDesktop||!nativeDesktopTesting(round)||
+    selected.nativeDesktop==='test'&&!!b.manager&&!await b.manager.testingRestriction(task,'personal');
    if(personal&&(!await selected?.valid()||!await b.current()))throw Error('SSH assistance request expired');
    if(ch.turn!==round||round.preparationFailure||round.settling||personal&&round.personalStopped||round.resources.has(origin))throw Error('turn_changed');
    const turn:Resource={id:randomUUID(),origin,cancel:new AbortController(),target:selected,invalidTestingConfig,
@@ -1359,14 +1365,16 @@ export class CoffeeTools {
         args.platform!==undefined&&args.platform!=='windows'||
         args.limit!==undefined&&(!Number.isInteger(args.limit)||Number(args.limit)<1||Number(args.limit)>5))
       return decline('invalid_query');
-     return json(res,200,{status:'observed',matches:[],dispatch:'not_sent',
-      next:'For a requested Windows GUI action use node "$PI_COFFEE_DESKTOP_LOGIN_CLI" HOST USER PORT on the same authorized SSH endpoint, with its existing trusted host key. Add --test for project tests. With a password add --password-stdin and supply it privately, never in arguments or logs. Search desktop.inspect with the returned target, then use its control path. No registration or /sshme.'});
-    }
-    if(args?.intent==='test'){
-     const issue=await manager.testingRestriction(task,'personal');
+     if(args.intent==='test')round.nativeDesktopTest=true;
+     const testing=nativeDesktopTesting(round);
+     const issue=testing?await manager.testingRestriction(task,'personal'):undefined;
      if(issue)return decline(issue);
+     if(!open())return decline('binding_changed');
+     return json(res,200,{status:'observed',matches:[],dispatch:'not_sent',
+      next:'For a requested Windows GUI action use node "$PI_COFFEE_DESKTOP_LOGIN_CLI" HOST USER PORT on the same authorized SSH endpoint, with its existing trusted host key. '+
+       (testing?'This request is a project test. Pass --test. ':'Add --test for project tests. ')+
+       'With a password add --password-stdin and supply it privately, never in arguments or logs. Search desktop.inspect with the returned target, then use its control path. No registration or /sshme.'});
     }
-    if(!open()||round.desktopStopped||round.desktopRestricted||!this.desktopAllowed(ch,round))return decline('binding_changed');
     // Private, loopback-only stdin handoff. It cannot send GUI input, read
     // saved credentials, change the test target or mint a runner.exec handle.
     let i=0;
@@ -1375,6 +1383,18 @@ export class CoffeeTools {
     let login;
     try{login=this.temporary.desktop(task,manager,args,i);}
     catch{return json(res,200,refused('invalid_temporary_target'));}
+    if(login.target.nativeDesktop==='test')round.nativeDesktopTest=true;
+    if(nativeDesktopTesting(round)){
+     const issue=await manager.testingRestriction(task,'personal');
+     if(issue||login.target.nativeDesktop!=='test'){
+      login.target.endPersonalTurn();
+      return decline(issue??'intent_not_authorized');
+     }
+    }
+    if(!open()||round.desktopStopped||round.desktopRestricted||!this.desktopAllowed(ch,round)){
+     login.target.endPersonalTurn();
+     return decline('binding_changed');
+    }
     try{await this.bindResource(ch,round,login.key,login.target);}
     catch{login.target.endPersonalTurn();return json(res,200,refused('binding_changed'));}
     return json(res,200,{status:'prepared',dispatch:'not_sent',target:login.key,canReplay:false});
@@ -1593,15 +1613,18 @@ export class CoffeeTools {
    const loan=personal&&route.intent==='test';
    const asProject=loan&&round.personalRequest!=='test'&&!!round.project;
    const nativeDesktop=turn.target?.nativeDesktop;
+   const nativeTest=()=>!!nativeDesktop&&nativeDesktopTesting(round);
    if(nativeDesktop&&(maintaining||tool==='search'&&!desktopQuery(args.query)))
     return json(res,200,{...refused('desktop_only'),matches:[]});
    const namedDesktop=(isSavedKey(turn.origin)||nativeDesktop)&&!maintaining&&turn.target?.windows&&ch.provider?.savedWindows===true;
    const runnerOnly=namedSSH&&!namedDesktop||loan&&!asProject&&round.personalRequest!=='test';
    const current=async()=>await live()&&(!turn.target||await (maintaining?turn.target.validLogin?.()??false:turn.target.valid()))&&
-    (!loan&&nativeDesktop!=='test'||!!manager&&!await manager.testingRestriction(task,'personal'))&&attached();
-   const issue=maintaining||nativeDesktop==='assist'?undefined:loan||namedSSH?await manager?.testingRestriction(task,'personal',isSavedKey(turn.origin)?turn.target?.revision:undefined):personal?undefined:(await manager?.testingRestriction(task,'dedicated',turn.target?.revision)??(turn.invalidTestingConfig?'testing_config_invalid':undefined));
+    (!loan&&!nativeTest()||!!manager&&!await manager.testingRestriction(task,'personal'))&&attached();
+   const issue=maintaining||nativeDesktop&&!nativeTest()?undefined:loan||namedSSH?await manager?.testingRestriction(task,'personal',isSavedKey(turn.origin)?turn.target?.revision:undefined):personal?undefined:(await manager?.testingRestriction(task,'dedicated',turn.target?.revision)??(turn.invalidTestingConfig?'testing_config_invalid':undefined));
    if(!await (issue?live():current()))return json(res,200,personal?await personalFailure():{...refused('binding_changed'),matches:[]});
-   if(issue&&nativeDesktop&&tool==='search')return json(res,200,{...refused(issue),matches:[]});
+   if(issue&&nativeDesktop)return json(res,200,tool==='search'?{...refused(issue),matches:[]}:refused(issue));
+   if(nativeDesktop==='assist'&&nativeTest())
+    return json(res,200,tool==='search'?{...refused('intent_not_authorized'),matches:[]}:refused('intent_not_authorized'));
    const wantsDesktop=tool==='search'?ch.registry.requestsDesktop(args.query):
     ch.registry.describe(args?.handle,turn.id)?.name.startsWith('desktop.');
    if(!issue&&!runnerOnly&&wantsDesktop){
