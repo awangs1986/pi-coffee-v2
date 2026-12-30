@@ -330,8 +330,18 @@ it('resumes a cleared branch without injecting its prior messages',async()=>{
     f.send({type:'prompt',requestId:'first',text:'After reset'});
     await expect.poll(()=>f.requests.length,{timeout:10000}).toBe(1);
     expect(f.requests[0]).toMatchObject({model:'selected',fixtureVersion:'new'});
+    expect(f.requests[0].messages.map((message:{role:string})=>message.role)).toEqual(['user']);
+    expect(JSON.stringify(f.requests[0].messages)).toContain('After reset');
     expect(JSON.stringify(f.requests[0].messages)).not.toContain('Earlier');
-    await expect.poll(()=>SessionManager.open(f.file).buildSessionContext().messages.length).toBe(2);
+    // Pi can persist structured system metadata while sending zero system
+    // messages to the provider. Wait for the actual user and assistant turn.
+    await expect.poll(()=>{
+      const messages=SessionManager.open(f.file).buildSessionContext().messages
+        .filter(message=>message.role==='user'||message.role==='assistant');
+      return {roles:messages.map(message=>message.role),content:JSON.stringify(messages)};
+    }).toEqual({roles:['user','assistant'],content:expect.stringContaining('Synthetic answer 1')});
+    const history=SessionManager.open(f.file).buildSessionContext().messages;
+    expect(JSON.stringify(history)).not.toContain('Earlier');
   } finally { await f.close(); }
 },45000);
 
