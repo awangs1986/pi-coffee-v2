@@ -111,17 +111,7 @@ function startFacts(db:DatabaseSync,id:string){
 export async function reserveOperation(owner:OperationOwner,active:Active,name:string,args:Params,operationId:string){
  const request=digest(owner.scope,owner.task,owner.requestId);
  const target=digest(owner.generation,owner.engine,active.target);
- const commandIntent=name==='runner.exec'&&!args.inputs?digest(name,args.environment,args.command):undefined;
- // Released clients only supported the configured directory. Retain that
- // receipt identity and give explicit paths and login mode their own keys.
- const intent=commandIntent?
-  args.workdir&&args.workdir!=='configured'?commandIntent+':'+digest(args.workdir):commandIntent:
-  digest(name,args);
- // A confirmed result belongs to its directory. An unresolved run of the
- // same command still blocks a retry in another directory, including old receipts.
- const matchesIntent=(row:Record<string,unknown>)=>row.intent===intent||
-  !!commandIntent&&row.status==='effect_unknown'&&typeof row.intent==='string'&&
-   (row.intent===commandIntent||row.intent.startsWith(commandIntent+':'));
+ const intent=name==='runner.exec'&&!args.inputs?digest(name,args.environment,args.command):digest(name,args);
  const turn=digest(owner.work?.round??active.turn,owner.clientInstance);
  const rpc=active.callId?digest(owner.engine==='codex'?turn:'pi',active.callId):null;
  const db=await openReceiptStore(owner.root,'tools');
@@ -152,7 +142,7 @@ export async function reserveOperation(owner:OperationOwner,active:Active,name:s
   const member=(value:unknown)=>typeof value==='string'&&value.split('/',1)[0]===group;
   // A newly started native goal can run the same suite again after a
   // confirmed exit. Reconnecting an RPC client is not a new goal turn.
-  const prior=records.find(row=>rpc&&row.rpc===rpc)??records.find(row=>matchesIntent(row)&&
+  const prior=records.find(row=>rpc&&row.rpc===rpc)??records.find(row=>row.intent===intent&&
    !(name==='runner.exec'&&route?.group&&member(row.round)&&row.round!==stamp&&
      row.target===target&&row.purpose===route.intent&&(row.status==='verified'||row.status==='error'))&&
    !(route&&member(row.round)&&row.origin&&row.origin!==route.origin&&row.target!==target&&
@@ -198,28 +188,20 @@ export async function reserveOperation(owner:OperationOwner,active:Active,name:s
 
 export async function settleOperation(owner:OperationOwner,operationId:string,result:Params){
  const dispatch=result.dispatch;
+ if(dispatch!=='sent'&&dispatch!=='not_sent')return;
  const status=String(result.status);
- const finished=(dispatch==='sent'||dispatch==='not_sent')&&['verified','delivered','error','refused'].includes(status);
- const observedStart=dispatch==='unknown'&&result.businessStarted==='started';
- if(!finished&&!observedStart)return;
+ if(!['verified','delivered','error','refused'].includes(status))return;
  const db=await openReceiptStore(owner.root,'tools');
  try{
   db.exec('PRAGMA synchronous=FULL');
   db.exec('BEGIN IMMEDIATE');
-  const request=digest(owner.scope,owner.task,owner.requestId);
-  const pending="operationId=? AND request=? AND status='effect_unknown'";
-  const changed=finished?db.prepare("UPDATE dispatch SET status=?,dispatch=? WHERE "+pending)
-   .run(status,String(dispatch),operationId,request).changes:0;
-  const confirmed=observedStart&&db.prepare("SELECT 1 FROM dispatch WHERE "+pending).get(operationId,request);
-  if((changed||confirmed)&&(result.businessStarted==='started'||result.businessStarted==='not_started')){
+  const changed=db.prepare("UPDATE dispatch SET status=?,dispatch=? WHERE operationId=? AND request=? AND status='effect_unknown'")
+   .run(status,dispatch,operationId,digest(owner.scope,owner.task,owner.requestId)).changes;
+  if(changed&&typeof result.businessStarted==='string'&&['started','not_started'].includes(result.businessStarted)){
    db.exec(`CREATE TABLE IF NOT EXISTS runner_start(operationId TEXT PRIMARY KEY,phase TEXT,
      businessStarted TEXT,directory TEXT,reason TEXT,testStarted INTEGER)`);
    const label=(value:unknown)=>typeof value==='string'&&/^[a-z_]{1,40}$/.test(value)?value:null;
-   db.prepare(`INSERT INTO runner_start VALUES (?,?,?,?,?,?)
-    ON CONFLICT(operationId) DO UPDATE SET phase=excluded.phase, businessStarted=excluded.businessStarted,
-      directory=COALESCE(excluded.directory,runner_start.directory), reason=excluded.reason,
-      testStarted=COALESCE(excluded.testStarted,runner_start.testStarted)
-    WHERE runner_start.businessStarted<>'started' OR excluded.businessStarted='started'`).run(operationId,label(result.phase),
+   db.prepare('INSERT INTO runner_start VALUES (?,?,?,?,?,?)').run(operationId,label(result.phase),
     result.businessStarted,label(result.directory),label(result.reason),typeof result.testStarted==='boolean'?Number(result.testStarted):null);
   }
   if(changed&&dispatch==='sent'&&(result.testStarted===true||status==='verified'))

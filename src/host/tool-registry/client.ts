@@ -87,13 +87,8 @@ export async function requestTool(endpoint:DesktopEndpoint,tool:string,args:unkn
  if((tool==='call'||tool==='exec')&&report.provider==='runner'&&(report.status==='error'||report.status==='effect_unknown')){
   if(report.status==='effect_unknown'||report.dispatch==='unknown'||report.businessStarted==='unknown')
    report.next??='Check the original operation on the same machine. Never replay an uncertain command.';
-  else if(report.businessStarted==='not_started'&&(report.phase==='workdir'||report.phase==='wsl')){
-   if(report.directoryPolicy==='explicit')
-    report.next??='The command did not start in the requested directory. Report the directory error. Ask the user before running it in a different directory.';
-   else if(report.directoryPolicy==='configured')
-    report.next??='The command did not start. Keep the same target and login. If the user did not specify a directory, use workdir=login to locate and verify a suitable remote test directory before running. Do not change defaults or run on the production Host.';
-   else report.next??='The command did not start. Report the directory or WSL error and keep the same target and login.';
-  }
+  else if(report.businessStarted==='not_started'&&(report.phase==='workdir'||report.phase==='wsl'))
+   report.next??='The command did not start. Keep the same target and login (the selected remote test machine, whether default or explicitly changed). Use workdir=login to find and verify a suitable remote test directory, then explicitly enter it before running. Do not change defaults, ask for saved credentials, or run on the production Host.';
   else if(report.businessStarted==='started')
    report.next??='The command started. Check its result. Do not repeat it as a login or directory fix.';
  }
