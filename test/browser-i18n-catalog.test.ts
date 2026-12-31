@@ -3,13 +3,15 @@
 // No mock Host, network, or conversation state is required.
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { builtinXML } from '../public/i18n-catalog.js';
 
 const read = (name: string) => readFileSync(name, 'utf8');
 const xml = (locale: string) => new DOMParser().parseFromString(
   read(`languages/${locale}.xml`), 'application/xml',
 );
 const shell = () => new DOMParser().parseFromString(read('public/index.html'), 'text/html');
-const locales = ['zh-CN', 'en'] as const;
+const locales = ['zh-CN', 'en', 'fr', 'ja', 'ko', 'es'] as const;
+const names = {'zh-CN':'简体中文',en:'English',fr:'Français',ja:'日本語',ko:'한국어',es:'Español'} as const;
 
 function catalog(locale: string) {
   const doc = xml(locale);
@@ -18,7 +20,7 @@ function catalog(locale: string) {
   expect(root.localName, locale).toBe('language');
   expect(root.getAttribute('locale'), locale).toBe(locale);
   expect(root.getAttribute('version'), locale).toBe('1');
-  expect(root.getAttribute('name')?.trim(), locale).toBeTruthy();
+  expect(root.getAttribute('name'), locale).toBe(names[locale as keyof typeof names]);
   const entries = new Map<string, string>();
   for (const child of Array.from(root.children)) {
     const id = child.getAttribute('id') ?? '';
@@ -30,7 +32,7 @@ function catalog(locale: string) {
     expect(value.trim(), `${locale}: empty ${id}`).not.toBe('');
     entries.set(id, value);
   }
-  expect(entries.size, locale).toBeGreaterThan(0);
+  expect(entries.size, locale).toBe(605);
   return entries;
 }
 
@@ -39,13 +41,17 @@ const variables = (value: string) => [...new Set(
 )].sort();
 
 describe('browser language-pack contract', () => {
+  it('embeds exactly the six checked-in XML files', () => {
+    expect(Object.keys(builtinXML)).toEqual([...locales]);
+    for (const locale of locales) expect(builtinXML[locale]).toBe(read('languages/'+locale+'.xml'));
+  });
   it.each(locales)('ships valid, nonempty, plain-text %s XML without duplicate IDs', locale => {
     catalog(locale);
   });
 
-  it('ships the same message IDs in both built-in languages and preserves interpolation variables', () => {
+  it.each(locales.slice(1))('ships the same message IDs and interpolation variables in %s', (locale) => {
     const zh = catalog('zh-CN');
-    const en = catalog('en');
+    const en = catalog(locale);
     expect([...en.keys()].sort()).toEqual([...zh.keys()].sort());
     const mismatches = [...zh.entries()].filter(([id, value]) =>
       JSON.stringify(variables(value)) !== JSON.stringify(variables(en.get(id)!)),

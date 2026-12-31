@@ -1,16 +1,16 @@
 # Web 界面语言 / Web language packs
 
-在左上角 **PI Coffee → 工作台设置与快捷键 → 界面语言** 选择简体中文或 English。选择立即生效，不刷新页面；同一浏览器、同一站点会记住选择。新用户及未设置语言的旧用户仍是简体中文。此设置只影响 Web 界面，不影响模型的回复语言、系统提示词、请求或账号。
+在左上角 **PI Coffee → 工作台设置与快捷键 → 界面语言** 选择简体中文、English、Français、日本語、한국어 或 Español。选择立即生效，不刷新页面；同一浏览器、同一站点会记住选择。新用户及未设置语言的旧用户仍是简体中文。此设置只影响 Web 界面，不影响模型的回复语言、系统提示词、请求或账号。
 
-**To switch:** open the **PI Coffee** menu → **Workbench settings and shortcuts** → **Interface language**. Choose **English** or **简体中文**. No server configuration, account write or restart is required.
+**To switch:** open the **PI Coffee** menu → **Workbench settings and shortcuts** → **Interface language**. Choose **简体中文**, **English**, **Français**, **日本語**, **한국어**, or **Español**. No server configuration, account write or restart is required.
 
 ## 导入与制作自己的 XML / Import your own XML
 
-复制 [English XML](../languages/en.xml) 或 [简体中文 XML](../languages/zh-CN.xml)，保留 `message id`，翻译内容，修改根节点上的 `locale`（标准 BCP 47 规范形式，例如 `ja` 或 `fr-CA`）及 `name`（语言自称）。保存为 UTF-8 XML，然后在同一设置页 **导入 XML 语言包**。不会上传文件；同一站点最多保留六个自定义语言包。再次导入同一语言会更新它，内置语言不允许被覆盖。清理站点数据会删除偏好与自定义语言包。
+复制 [English XML](../languages/en.xml) 或 [简体中文 XML](../languages/zh-CN.xml)，保留 `message id`，翻译内容，修改根节点上的 `locale`（标准 BCP 47 规范形式，例如 `de` 或 `fr-CA`）及 `name`（语言自称）。保存为 UTF-8 XML，然后在同一设置页 **导入 XML 语言包**。不会上传文件；同一站点最多保留六个自定义语言包。再次导入同一语言会更新它，内置语言不允许被覆盖；已导入的同名地区代码如果升级后变成内置语言（如 `fr`），将优先显示内置版本。清理站点数据会删除偏好与自定义语言包。
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
-<language version="1" locale="fr" name="Français">
+<language version="1" locale="fr-CA" name="Français (Canada)">
   <message id="ui.workbench-settings">Paramètres de l’atelier</message>
   <message id="language.title">Langue de l’interface</message>
   <message id="greeting.named">{greeting}, {name}</message>

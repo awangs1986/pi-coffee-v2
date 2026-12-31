@@ -2,7 +2,7 @@
 import {beforeEach,describe,expect,it,vi} from 'vitest';
 import {readFileSync} from 'node:fs';
 const html = readFileSync('public/index.html','utf8');
-const fixture = (messages: string, locale = 'fr') =>
+const fixture = (messages: string, locale = 'fr-CA') =>
   '<language version="1" locale="'+locale+'" name="Français">'+messages+'</language>';
 const sample = '<message id="language.title">Langue</message>';
 async function boot() {
@@ -24,6 +24,13 @@ describe('browser XML plugin',()=>{
     const {t}=await boot();
     expect(t('example.greeting','你好，{user}',{user:'$& <b>{user}</b>'})).toBe('你好，$& <b>{user}</b>');
   });
+  it.each(['fr','ja','ko','es'])('uses the new built-in %s at boot without changing user preference semantics',async(locale)=>{
+    localStorage.setItem('pi-coffee.web.language.v1',locale);
+    const {t}=await boot();
+    expect(document.documentElement.lang).toBe(locale);
+    expect(document.querySelector('#settings-title')?.textContent).toBe(t('ui.workbench-settings'));
+    expect(t('language.title')).not.toBe('界面语言');
+  });
   it('does not translate unbound/user content even when it contains annotation-like HTML',async()=>{
     await boot();
     const n=document.createElement('div');n.dataset.i18n='language.title';n.textContent='这是模型原文';
@@ -38,6 +45,6 @@ describe('browser XML plugin',()=>{
     localStorage.setItem('pi-coffee.web.language.v1','missing');
     localStorage.setItem('pi-coffee.web.language-packs.v1','not-json');
     await boot();expect(document.documentElement.lang).toBe('zh-CN');
-    expect(document.querySelectorAll('#web-language option').length).toBe(2);
+    expect(document.querySelectorAll('#web-language option').length).toBe(6);
   });
 });

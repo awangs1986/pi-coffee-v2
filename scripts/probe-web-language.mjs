@@ -57,22 +57,49 @@ try {
   await page.reload();
   await open();
   assert.equal(await locale.inputValue(),'en');
+  for (const [code,name] of [['fr','Français'],['ja','日本語'],['ko','한국어'],['es','Español']]) {
+    assert.equal(await locale.locator('option[value="'+code+'"]').textContent(),name);
+    const sentinel='Original user draft 中文';
+    await page.evaluate(text=>{
+      document.querySelector('#prompt').value=text;
+      const msg=document.createElement('div');msg.id='language-test-original';msg.className='msg assistant';
+      const source=document.createElement('code');source.dataset.i18n='ui.project';source.textContent=text;
+      msg.append(source);document.querySelector('#thread').append(msg);
+    },sentinel);
+    await locale.selectOption(code);
+    assert.equal(await page.locator('html').getAttribute('lang'),code);
+    const label=await page.locator('#settings-title').textContent();
+    assert.notEqual(label,originalTitle);
+    assert.notEqual(label,'Workbench settings');
+    assert.equal(await page.locator('#prompt').inputValue(),sentinel);
+    assert.equal(await page.locator('#language-test-original').textContent(),sentinel);
+    await page.reload();
+    await open();
+    assert.equal(await locale.inputValue(),code);
+    assert.equal(await page.locator('#settings-title').textContent(),label);
+    console.log('PASS: '+name+' live switch and reload');
+  }
   const upload = async xml => page.locator('#web-language-import').setInputFiles({
     name:'fr.xml',mimeType:'application/xml',buffer:Buffer.from(xml)
   });
-  const wrap = (id,body) => '<language locale="fr" name="Français" version="1"><message id="'+id+'">'+body+'</message></language>';
   const key=await page.locator('#settings-title').getAttribute('data-i18n');
+  await upload('<language locale="fr" name="Replacement" version="1"><message id="'+key+'">Invalid overwrite</message></language>');
+  await page.waitForFunction(()=>document.getElementById('web-language-status').textContent.length>0);
+  assert.equal(await locale.inputValue(),'es');
+  await locale.selectOption('fr');
+  assert.notEqual(await page.locator('#settings-title').textContent(),'Invalid overwrite');
+  const wrap = (id,body) => '<language locale="fr-CA" name="Français (Canada)" version="1"><message id="'+id+'">'+body+'</message></language>';
   await upload(wrap(key,'Options &lt;img src=x&gt;'));
-  await page.waitForFunction(()=>document.documentElement.lang==='fr');
+  await page.waitForFunction(()=>document.documentElement.lang==='fr-CA');
   assert.equal(await page.locator('#settings-title').textContent(),'Options <img src=x>');
   assert.equal(await page.locator('#settings-title img').count(),0);
   assert.match(await page.locator('#web-language-import').locator('..').textContent(),/导入 XML 语言包/,'missing keys fall back to Chinese');
   await upload('<!DOCTYPE language SYSTEM "https://invalid.example/unsafe.dtd">'+wrap(key,'no'));
   await page.waitForFunction(()=>document.getElementById('web-language-status').textContent.length>0);
-  assert.equal(await locale.inputValue(),'fr','bad pack does not change selection');
+  assert.equal(await locale.inputValue(),'fr-CA','bad pack does not change selection');
   assert.equal(await page.locator('#settings-title').textContent(),'Options <img src=x>');
   await page.reload(); await open();
-  assert.equal(await locale.inputValue(),'fr');
+  assert.equal(await locale.inputValue(),'fr-CA');
   assert.equal(await page.locator('#settings-title').textContent(),'Options <img src=x>');
   await locale.selectOption('zh-CN');
   assert.equal(await page.locator('#settings-title').textContent(),originalTitle);
