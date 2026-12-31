@@ -33,6 +33,48 @@ describe('durable conversation display index',()=>{
   expect(changes.operations.find(o=>o.entityId==='m0')).toMatchObject({type:'replaceText',payload:{isNew:false,entry:{text:'changed'}}});expect(changes.operations.some(o=>o.type==='deleteEntity'&&o.entityId==='m1')).toBe(true);expect(changes.operations.at(-1)).toMatchObject({type:'setMetadata',payload:{pagesInvalidated:true}});
   await expect(index.page('c',{cursor:page.olderCursor})).rejects.toMatchObject({code:'reset_required'});await expect(index.changes('c',{bindingEpoch:page.bindingEpoch,afterRevision:'999999'})).rejects.toMatchObject({code:'reset_required'});
  });
+ it('retains a delivered user message across an incomplete native compaction audit, reload and recovery',async()=>{
+  const {index,root}=await make();const beforeEntry={kind:'user',id:'old-user',text:'Earlier request'};
+  const user={kind:'user',id:'user-A',text:'Execute A exactly'},compact={kind:'note',id:'compact',text:'Context compressed'},answer=entry('answer','Executed A');
+  const options={binding:'codex:original:branch',sourceFreshness:'current',sourceGeneration:'before',checkedAt:new Date().toISOString()};
+  await index.reconcile('c',[beforeEntry],options);
+  index.event('c',{type:'run_started'});index.event('c',{type:'sync_entity',entry:user});index.event('c',{type:'sync_entity',entry:compact});
+  index.event('c',{type:'message_completed',id:answer.id,text:answer.text});index.event('c',{type:'run_completed'});await index.flush();
+  const before=await index.page('c');
+  const stale=await index.reconcile('c',[beforeEntry,compact,answer],{...options,sourceGeneration:'incomplete',expectedEpoch:before.bindingEpoch,expectedRevision:before.headRevision});
+  expect(stale).toMatchObject({bindingEpoch:before.bindingEpoch,sourceFreshness:'unknown',retainedUserHistory:true,lastSourceCheckAt:options.checkedAt});
+  expect((await index.page('c')).entries.map(e=>e.id)).toEqual([beforeEntry.id,user.id,compact.id,answer.id]);
+  expect((await index.changes('c',{bindingEpoch:before.bindingEpoch,afterRevision:before.headRevision})).operations.some(o=>o.type==='deleteEntity'&&o.entityId===user.id)).toBe(false);
+  await index.close();const reopened=(await make({root})).index;
+  expect((await reopened.page('c'))).toMatchObject({retainedUserHistory:true,sourceFreshness:'unknown',entries:expect.arrayContaining([expect.objectContaining(user)])});
+  await reopened.reconcile('c',[beforeEntry,user,compact,answer],{...options,sourceGeneration:'complete'});
+  const full=await reopened.page('c');expect(full.sourceFreshness).toBe('current');expect(full.retainedUserHistory).toBeUndefined();expect(full.entries.filter(e=>e.id===user.id)).toHaveLength(1);
+  // A real rollback/branch has a different native binding and may remove A.
+  await reopened.reconcile('c',[beforeEntry],{...options,binding:'codex:original:rollback'});
+  const rolled=await reopened.page('c');expect(rolled.bindingEpoch).not.toBe(before.bindingEpoch);expect(rolled.entries.map(e=>e.id)).toEqual([beforeEntry.id]);expect(rolled.retainedUserHistory).toBeUndefined();
+ });
+ it('retained history admission requires a fresh same-native audit; an unknown branch cannot enroll old rows',async()=>{
+  const user={kind:'user',id:'user-A',text:'Execute A'};
+  const original={binding:'codex:original:branch',sourceFreshness:'current',sourceGeneration:'one',checkedAt:new Date().toISOString()};
+  let source={...original,history:{entries:[],leafId:null}};
+  const {index}=await make({factory:{readHistory:async()=>source}});
+  await index.reconcile('c',[user],original);
+  await index.reconcile('c',[],original);
+  const matched=await index.retainedDisplayPage('c',{}, {engine:'codex',nativeId:'original',state:'connected'});
+  expect(matched?.entries).toEqual(expect.arrayContaining([expect.objectContaining(user)]));
+  expect(await index.retainedDisplayPage('c',{}, {engine:'codex',nativeId:'replacement',state:'connected'})).toBeUndefined();
+  source={...source,binding:'codex:original',sourceFreshness:'unknown'};
+  expect(await index.retainedDisplayPage('c',{}, {engine:'codex',nativeId:'original',state:'connected'})).toBeUndefined();
+  const retained=await index.page('c');expect(retained.retainedUserHistory).toBeUndefined();expect(retained.entries).toEqual(expect.arrayContaining([expect.objectContaining(user)]));
+ });
+ it('replaces provisional Pi user entities by native IDs without duplicate bubbles',async()=>{
+  const {index}=await make();const options={binding:'pi:same-branch',sourceFreshness:'current',checkedAt:new Date().toISOString()};
+  await index.reconcile('c',[],options);
+  index.event('c',{type:'message_start',message:{role:'user',content:'User A'}});index.event('c',{type:'message_end',message:{role:'user',content:'User A'}});await index.flush();
+  expect((await index.page('c')).entries[0].id).toMatch(/^live:/);
+  await index.reconcile('c',[{kind:'user',id:'native-A',text:'User A'}],options);
+  const page=await index.page('c');expect(page.sourceFreshness).toBe('current');expect(page.retainedUserHistory).toBeUndefined();expect(page.entries.map(e=>e.id)).toEqual(['native-A']);
+ });
  it('changes epoch on rebinding and keeps deletion tombstones against late work',async()=>{
   const {index}=await make();await index.reconcile('c',[entry('a')],{binding:'pi:first'});const first=await index.meta('c');await index.reconcile('c',[entry('b')],{binding:'codex:second'});expect((await index.meta('c')).bindingEpoch).not.toBe(first.bindingEpoch);
   await index.remove('c');await expect(index.reconcile('c',[entry('late')])).rejects.toMatchObject({code:'conversation_deleted'});

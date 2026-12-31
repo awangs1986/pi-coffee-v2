@@ -137,13 +137,14 @@ export function applyOperations(state, batch, receipts = new Map()) {
   }
   if (from !== batch.throughRevision || compareRevision(batch.throughRevision, applied) > 0) throw new SyncError('revision_gap');
   const bounded = boundedWindow([...entries.values()]), keep = new Set(bounded.map(entry => entry.id));
+  const windowTrimmed = bounded.length < entries.size;
   for (const entry of state.entries) if (!keep.has(entry.id)) deleted.add(entry.id);
   for (const id of changed.keys()) if (!keep.has(id)) changed.delete(id);
   return { state: { ...state, entries: bounded, appliedRevision: applied, headRevision: batch.headRevision, runState,
     snapshotId: typeof batch.snapshotId === 'string' ? batch.snapshotId : state.snapshotId,
     olderCursor: typeof batch.olderCursor === 'string' ? batch.olderCursor : state.olderCursor,
     status: compareRevision(applied, batch.headRevision) === 0 ? 'current' : 'syncing' },
-    changed: [...changed.values()], deleted: [...deleted], receipts: addedReceipts, operations: visibleOperations, contentChanged, pagesInvalidated };
+    changed: [...changed.values()], deleted: [...deleted], receipts: addedReceipts, operations: visibleOperations, contentChanged, pagesInvalidated, windowTrimmed };
 }
 
 /** IndexedDB is a replaceable cache, with transactional compare-and-set across tabs. */
@@ -343,6 +344,14 @@ export class ConversationRepository {
     if (!this._valid(context) || !actor.state || (batch.userScope !== undefined && batch.userScope !== context.userScope)) throw new SyncError('stale_scope');
     const merged = applyOperations(actor.state, batch, actor.receipts);
     if (!merged.operations.length) return actor.state;
+    // A locally trimmed tail must not make older records unreachable. When
+    // the first older page becomes necessary, keep the readable window until
+    // an authoritative snapshot supplies its cursor. Later trims can recover
+    // against the live anchor on demand, without reloading every delta.
+    if (merged.windowTrimmed && !merged.state.olderCursor) {
+      actor.needsSnapshot = true;
+      return actor.state;
+    }
     const committed = await this.store.commit(this._cacheScope(context.userScope), actor.id, actor.state, merged.state, { ...merged, guard: () => this._valid(context) });
     if (!this._valid(context)) throw new SyncError('stale_scope');
     if (committed.conflict) throw new SyncError('store_conflict');
@@ -458,7 +467,7 @@ export class ConversationRepository {
     return actor.syncing;
   }
 
-  async loadOlder(id, cursor) {
+  async loadOlder(id, cursor, anchorEntityId) {
     if (typeof cursor !== 'string' || !cursor) return undefined;
     const actor = this._actor(id), context = this._context(id); await this.getLocal(id);
     const epoch = actor.state?.bindingEpoch, snapshotId = actor.state?.snapshotId;
@@ -468,7 +477,24 @@ export class ConversationRepository {
     if (cached && cached.snapshotId === snapshotId && valid()) return cached;
     let frame;
     try { frame = await this._read(id, 'page', { cursor, limitBytes: String(PAGE_BYTES) }, context, 1); }
-    catch (error) { if (error.code === 'reset_required' && this._valid(context)) void this.sync(id, { priority: 1, forceSnapshot: true }); throw error; }
+    catch (error) {
+      if (error.code !== 'reset_required') throw error;
+      // A cursor belongs to its original snapshot and first row. A new
+      // tail can have moved past that row. Re-anchor to the first visible
+      // entity rather than silently skipping the gap before the old cursor.
+      if (valid() && typeof anchorEntityId === 'string' && anchorEntityId && anchorEntityId.length <= 1024) {
+        const anchored = await this._read(id, 'page', { anchorEntityId, limitBytes: String(PAGE_BYTES) }, context, 1);
+        identity(anchored, id);
+        if (valid() && anchored.bindingEpoch === epoch && anchored.snapshotId === snapshotId &&
+            anchored.anchorEntityId === anchorEntityId && anchored.anchorAdjusted !== true) {
+          const page = snapshotState(anchored, id);
+          const anchor = page.entries.findIndex(entry => entry.id === anchorEntityId);
+          if (anchor >= 0) return { ...page, entries: page.entries.slice(0, anchor), baseRevision: anchored.baseRevision };
+        }
+      }
+      if (this._valid(context)) void this.sync(id, { priority: 1, forceSnapshot: true });
+      throw error;
+    }
     identity(frame, id); if (!valid() || frame.bindingEpoch !== epoch || frame.snapshotId !== snapshotId) throw new SyncError('reset_required');
     const page = { ...snapshotState(frame, id), baseRevision: frame.baseRevision };
     await this.store.putPage(this._cacheScope(context.userScope), id, cursor, page, valid);

@@ -19,8 +19,8 @@ function fake() {
  const factory:any={create:vi.fn(async()=>session),list:vi.fn(async()=>[]),delete:vi.fn(async()=>true),capabilities:async()=>({followUp:true})};return {session,factory};
 }
 async function socket(host:HostServer,user?:string){const ws=new WebSocket(`ws://127.0.0.1:${host.address().port}/host`,{headers:{authorization:'Bearer secret',...(user?{'x-pi-coffee-user':user}:{})}});const frames:any[]=[];ws.on('message',data=>frames.push(JSON.parse(data.toString())));await once(ws,'open');return {ws,frames};}
-async function primeV2(host:HostServer,factory:any,entries:any[]=[]){
- factory.readHistory=async()=>({history:{entries,leafId:entries.at(-1)?.id??null},binding:'verified',sourceGeneration:'generation',sourceFreshness:'current',checkedAt:new Date().toISOString()});
+async function primeV2(host:HostServer,factory:any,entries:any[]=[],binding='verified'){
+ factory.readHistory=async()=>({history:{entries,leafId:entries.at(-1)?.id??null},binding,sourceGeneration:'generation',sourceFreshness:'current',checkedAt:new Date().toISOString()});
  // This is fixture initialization, not a latency assertion. Use the suite's
  // bounded polling budget on slow shared runners and show transport failures.
  await expect.poll(async()=>{
@@ -234,6 +234,36 @@ describe('read-only sync seam',()=>{
     await vi.waitFor(()=>expect(session.abort).toHaveBeenCalledTimes(1));expect(frames.some(f=>f.type==='ack'&&f.requestId==='urgent-stop')).toBe(true);expect(session.prompt).not.toHaveBeenCalled();
     release();await vi.waitFor(()=>expect(frames.some(f=>f.type==='error'&&f.requestId==='suspended')).toBe(true));await vi.waitFor(()=>expect(frames.some(f=>f.type==='error'&&f.requestId==='queued-before-stop')).toBe(true));expect(session.prompt).not.toHaveBeenCalled();ws.close();await once(ws,'close');
   }finally{release();spy.mockRestore();}
+ });
+ it('reopens the retained indexed transcript when the same native binding drops a delivered user message',async()=>{
+  const {factory,session}=fake(),host=new HostServer({port:0,token:'secret',factory,conversationIndexRoot:await root()});servers.push(host);await host.start();
+  const user={kind:'user',id:'user-A',text:'Execute A exactly'},compact={kind:'note',id:'compact',text:'Context compressed'},answer={kind:'assistant',id:'answer',text:'Executed A'};
+  const binding='codex:original:verified-branch';
+  let nativeId='original';session.executionIdentity=()=>({engine:'codex',nativeId,state:'connected'});
+  await primeV2(host,factory,[user,compact,answer],binding);
+  const first=await socket(host);first.ws.send(JSON.stringify({v:1,type:'open',sessionId:'c',syncProtocol:2}));
+  await vi.waitFor(()=>expect(first.frames.find(f=>f.type==='history')?.entries.find((e:any)=>e.id===user.id)?.text).toBe(user.text));
+  first.ws.close();await once(first.ws,'close');
+  const incomplete=[compact,answer];
+  factory.readHistory=async()=>({history:{entries:incomplete,leafId:answer.id},binding,sourceGeneration:'missing-A',sourceFreshness:'current',checkedAt:new Date().toISOString()});
+  session.getHistory.mockResolvedValue({entries:incomplete,leafId:answer.id});
+  await expect.poll(async()=>{
+   const r=await fetch('http://127.0.0.1:'+host.address().port+'/api/conversations/c/page',{headers:{authorization:'Bearer secret'}});
+   return (await r.json()).retainedUserHistory;
+  },{timeout:6000}).toBe(true);
+  const reopened=await socket(host);reopened.ws.send(JSON.stringify({v:1,type:'open',sessionId:'c',syncProtocol:2}));
+  await vi.waitFor(()=>expect(reopened.frames.find(f=>f.type==='history')).toMatchObject({syncProtocol:2,sourceFreshness:'unknown',entries:expect.arrayContaining([expect.objectContaining(user)])}));
+  expect(session.prompt).not.toHaveBeenCalled();reopened.ws.close();await once(reopened.ws,'close');
+  // Same task ID now points to a different native source which cannot yet be audited.
+  nativeId='replacement';
+  factory.readHistory=async()=>({history:{entries:[],leafId:null},binding:'codex:replacement',sourceGeneration:'unknown',sourceFreshness:'unknown',checkedAt:new Date().toISOString()});
+  session.getHistory.mockResolvedValue({entries:[{kind:'assistant',id:'new',text:'New binding'}],leafId:'new'});
+  const changed=await socket(host);changed.ws.send(JSON.stringify({v:1,type:'open',sessionId:'c',syncProtocol:2}));
+  await vi.waitFor(()=>expect(changed.frames.find(f=>f.type==='history')?.entries.map((e:any)=>e.id)).toEqual(['new']));
+  expect(changed.frames.find(f=>f.type==='opened').syncProtocol).toBeUndefined();
+  const page=await (await fetch('http://127.0.0.1:'+host.address().port+'/api/conversations/c/page',{headers:{authorization:'Bearer secret'}})).json();
+  expect(page.entries).toEqual(expect.arrayContaining([expect.objectContaining(user)]));expect(page.retainedUserHistory).toBeUndefined();
+  changed.ws.close();await once(changed.ws,'close');
  });
  it('declines cold v2 enrollment for unsupported legacy source and preserves readable native history',async()=>{
   const {factory,session}=fake();factory.readHistory=async()=>({history:{entries:[],leafId:null},binding:'old-codex',sourceGeneration:'unknown',sourceFreshness:'unknown',checkedAt:new Date().toISOString()});session.getHistory.mockResolvedValue({entries:[{kind:'assistant',id:'native-old',text:'Existing Codex response_item history'}],leafId:'native-old'});
