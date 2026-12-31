@@ -141,6 +141,34 @@ describe.skipIf(!assets)('R16 admission and withdrawal with the released npm pac
   try{expect(()=>next.opened(binding(root).b)).toThrow('desktop_stop_unconfirmed');}
   finally{next.close();}
  });
+ it.each([true,false])('keeps an opened native session through re-observation and records the actual close (%s)',async confirmed=>{
+  const root=await directory(),{channel,sent}=r16Fixture(m=>m.name==='close'?{confirmed}:undefined);
+  const provider=await createR16Provider({root,mode:'business',tasks:['fixture/doc'],assets:assets!,channel});
+  onTestFinished(()=>provider.shutdown!());
+  const {b,stopped}=binding(root);
+  b.target.purpose='saved';
+  const probe=vi.fn(async()=>{});
+  probe.mockRejectedValueOnce(Error('ssh_host_key_unverified'));
+  authorize(b,{purpose:'saved',nativeDesktop:true,mode:'control',runnerRoot:root,grantId:'native',
+   current:b.current,stopped,async withConnection(open){
+    await probe();
+    return open({host:'fixture.invalid',username:'ops',port:22,platform:'windows'},'known_hosts');
+   }});
+  const turn=new DesktopTurn(provider,b,'control');
+  const read=(signal:AbortSignal=b.signal)=>turn.invoke('desktop.inspect',{window:'Fixture'},signal,randomUUID());
+  expect(await read()).toMatchObject({status:'refused',reason:'ssh_host_key_unverified',dispatch:'not_sent'});
+  expect(await read()).toMatchObject({status:'observed'});
+  probe.mockRejectedValueOnce(Error('desktop_login_probe_failed'));
+  expect(await read()).toMatchObject({status:'observed'});
+  expect(probe).toHaveBeenCalledTimes(2);
+  const cancel=new AbortController();cancel.abort();
+  expect(await read(cancel.signal)).toMatchObject({dispatch:'not_sent'});
+  expect(turn.stopConfirmed()).toBe(false);
+  await turn.close();
+  expect(sent.filter(m=>m.name==='close')).toHaveLength(1);
+  expect(await provider.lastStop!(b)).toMatchObject({confirmed});
+  expect(turn.stopConfirmed()).toBe(confirmed);
+ });
 });
 
 it('records stop separately from display return and blocks a changed generation on the same handoff',async()=>{

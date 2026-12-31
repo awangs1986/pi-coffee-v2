@@ -42,6 +42,10 @@ export function r16Transport(binding:DesktopBinding,grant:DesktopAuthority,asset
       !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(username)||!isAbsolute(knownHosts)||/[\0\r\n%]/.test(knownHosts))
     throw new Failure('target_changed');
    return {next:{host,port,username,knownHosts,mode},password};
+  },signal).catch(error=>{
+   if(error instanceof Error&&['ssh_host_key_unverified','ssh_authentication_failed','desktop_login_probe_failed','binding_changed'].includes(error.message))
+    throw new Failure(error.message);
+   throw error;
   });
   if(signal.aborted)throw new Failure('binding_changed');
   route??=next;
@@ -67,6 +71,7 @@ export function r16Transport(binding:DesktopBinding,grant:DesktopAuthority,asset
    const {args,password}=await Promise.race([reserved??prepare(command,request,signal),aborted])
     .finally(()=>signal.removeEventListener('abort',cancel));
    if(signal.aborted)throw cancelled();
+   if(!reserved&&await resolveAuthorizedWindowsTurn(binding)!==grant||signal.aborted)throw cancelled();
    const child=spawn(password?'sshpass':'ssh',password?['-d','3','ssh',...args]:args,
     {detached:process.platform!=='win32',stdio:['pipe','pipe','ignore',password?'pipe':'ignore']});
    const stdin=child.stdin!,stdout=child.stdout!;

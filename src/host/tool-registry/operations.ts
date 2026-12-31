@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {openReceiptStore} from '../receipt-store.js';
+import type {DatabaseSync} from 'node:sqlite';
 import type {Active,Params} from './registry.js';
 
 export type WorkRoute={
@@ -95,12 +96,32 @@ export async function findWork(ctx:WorkContext,resume:string,filter:Partial<Work
  }finally{db.close();}
 }
 
+// Keep dispatch compatible with older Hosts. Only bounded launch facts
+// belong in the original receipt store, never a path, command or stderr.
+function startFacts(db:DatabaseSync,id:string){
+ if(!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='runner_start'").get())return;
+ const row=db.prepare("SELECT phase,businessStarted,directory,reason,testStarted FROM runner_start WHERE operationId=?").get(id);
+ if(!row)return;
+ return {phase:row.phase,businessStarted:row.businessStarted,...(row.directory?{directory:row.directory}:{}),
+  ...(row.reason?{reason:row.reason}:{}),...(row.testStarted===null?{}:{testStarted:row.testStarted===1})};
+}
+
 // The request survives transport replacement. Native/RPC identifiers alone
 // do not. Persist only hashes, the Host operation ID and a minimal outcome.
 export async function reserveOperation(owner:OperationOwner,active:Active,name:string,args:Params,operationId:string){
  const request=digest(owner.scope,owner.task,owner.requestId);
  const target=digest(owner.generation,owner.engine,active.target);
- const intent=name==='runner.exec'&&!args.inputs?digest(name,args.environment,args.command):digest(name,args);
+ const commandIntent=name==='runner.exec'&&!args.inputs?digest(name,args.environment,args.command):undefined;
+ // Released clients only supported the configured directory. Retain that
+ // receipt identity and give explicit paths and login mode their own keys.
+ const intent=commandIntent?
+  args.workdir&&args.workdir!=='configured'?commandIntent+':'+digest(args.workdir):commandIntent:
+  digest(name,args);
+ // A confirmed result belongs to its directory. An unresolved run of the
+ // same command still blocks a retry in another directory, including old receipts.
+ const matchesIntent=(row:Record<string,unknown>)=>row.intent===intent||
+  !!commandIntent&&row.status==='effect_unknown'&&typeof row.intent==='string'&&
+   (row.intent===commandIntent||row.intent.startsWith(commandIntent+':'));
  const turn=digest(owner.work?.round??active.turn,owner.clientInstance);
  const rpc=active.callId?digest(owner.engine==='codex'?turn:'pi',active.callId):null;
  const db=await openReceiptStore(owner.root,'tools');
@@ -131,7 +152,7 @@ export async function reserveOperation(owner:OperationOwner,active:Active,name:s
   const member=(value:unknown)=>typeof value==='string'&&value.split('/',1)[0]===group;
   // A newly started native goal can run the same suite again after a
   // confirmed exit. Reconnecting an RPC client is not a new goal turn.
-  const prior=records.find(row=>rpc&&row.rpc===rpc)??records.find(row=>row.intent===intent&&
+  const prior=records.find(row=>rpc&&row.rpc===rpc)??records.find(row=>matchesIntent(row)&&
    !(name==='runner.exec'&&route?.group&&member(row.round)&&row.round!==stamp&&
      row.target===target&&row.purpose===route.intent&&(row.status==='verified'||row.status==='error'))&&
    !(route&&member(row.round)&&row.origin&&row.origin!==route.origin&&row.target!==target&&
@@ -144,7 +165,7 @@ export async function reserveOperation(owner:OperationOwner,active:Active,name:s
    if(prior.turn===turn&&(!rpc||rpc!==prior.rpc))
     return {operationId:prior.operationId,status:'refused',dispatch:'not_sent',reason:'effect_unknown',canReplay:false};
    return {operationId:prior.operationId,status:prior.status,dispatch:prior.dispatch,replay:true,canReplay:false,
-    ...(prior.ref?{workRef:prior.ref}:{})};
+    ...(prior.ref?{workRef:prior.ref}:{}),...startFacts(db,String(prior.operationId))};
   }
   // Different origins can coexist only in a single live Work chain.
   // A changed configuration, a restored round or a legacy dispatch
@@ -177,15 +198,30 @@ export async function reserveOperation(owner:OperationOwner,active:Active,name:s
 
 export async function settleOperation(owner:OperationOwner,operationId:string,result:Params){
  const dispatch=result.dispatch;
- if(dispatch!=='sent'&&dispatch!=='not_sent')return;
  const status=String(result.status);
- if(!['verified','delivered','error','refused'].includes(status))return;
+ const finished=(dispatch==='sent'||dispatch==='not_sent')&&['verified','delivered','error','refused'].includes(status);
+ const observedStart=dispatch==='unknown'&&result.businessStarted==='started';
+ if(!finished&&!observedStart)return;
  const db=await openReceiptStore(owner.root,'tools');
  try{
   db.exec('PRAGMA synchronous=FULL');
   db.exec('BEGIN IMMEDIATE');
-  const changed=db.prepare("UPDATE dispatch SET status=?,dispatch=? WHERE operationId=? AND request=? AND status='effect_unknown'")
-   .run(status,dispatch,operationId,digest(owner.scope,owner.task,owner.requestId)).changes;
+  const request=digest(owner.scope,owner.task,owner.requestId);
+  const pending="operationId=? AND request=? AND status='effect_unknown'";
+  const changed=finished?db.prepare("UPDATE dispatch SET status=?,dispatch=? WHERE "+pending)
+   .run(status,String(dispatch),operationId,request).changes:0;
+  const confirmed=observedStart&&db.prepare("SELECT 1 FROM dispatch WHERE "+pending).get(operationId,request);
+  if((changed||confirmed)&&(result.businessStarted==='started'||result.businessStarted==='not_started')){
+   db.exec(`CREATE TABLE IF NOT EXISTS runner_start(operationId TEXT PRIMARY KEY,phase TEXT,
+     businessStarted TEXT,directory TEXT,reason TEXT,testStarted INTEGER)`);
+   const label=(value:unknown)=>typeof value==='string'&&/^[a-z_]{1,40}$/.test(value)?value:null;
+   db.prepare(`INSERT INTO runner_start VALUES (?,?,?,?,?,?)
+    ON CONFLICT(operationId) DO UPDATE SET phase=excluded.phase, businessStarted=excluded.businessStarted,
+      directory=COALESCE(excluded.directory,runner_start.directory), reason=excluded.reason,
+      testStarted=COALESCE(excluded.testStarted,runner_start.testStarted)
+    WHERE runner_start.businessStarted<>'started' OR excluded.businessStarted='started'`).run(operationId,label(result.phase),
+    result.businessStarted,label(result.directory),label(result.reason),typeof result.testStarted==='boolean'?Number(result.testStarted):null);
+  }
   if(changed&&dispatch==='sent'&&(result.testStarted===true||status==='verified'))
    // Preserve evidence for an explicit loan without making the personal
    // computer the test default after the job ends. Unknowns remain visible.
@@ -206,7 +242,7 @@ export async function readOperation(root:string,scope:string,task:string,request
   if(row){
    const routed=db.prepare("SELECT 1 FROM sqlite_schema WHERE name='operation_route'").get();
    const route=routed&&db.prepare('SELECT origin,intent FROM operation_route WHERE operationId=?').get(operationId);
-   return {...row,...route,canReplay:false};
+   return {...row,...route,...startFacts(db,operationId),canReplay:false};
   }
  }finally{db.close();}
 }

@@ -12,7 +12,7 @@ export function inputFacts(context:InputContext,entry?:Entry):string {
   }
   if(!entry)throw Error('SSH assistance is unavailable');
   const discovery=entry==='work'?{tool:'runner.inspect',origin:'sshme'}:
-    entry==='status'?{command:'node "$PI_COFFEE_WORK_STATUS" sshme'}:
+    entry==='status'?{command:'"$PI_COFFEE_WORK_NODE" "$PI_COFFEE_WORK_STATUS" sshme'}:
     {command:'node "$PI_COFFEE_ASSIST_CLI" inspect'};
   return JSON.stringify({...envelope,origin:'sshme',discovery});
 }

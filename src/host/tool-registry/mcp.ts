@@ -23,6 +23,6 @@ input.on('line',line=>{
  const controller=new AbortController();
  pending.set(id,controller);
  void requestTool(endpoint,params.name,params.arguments,controller.signal,id,undefined,undefined,clientInstance).then(result=>send({result}))
-  .catch(()=>send({result:unavailableTool('transport')}))
+  .catch(()=>send({result:unavailableTool('transport',params.name,params.arguments)}))
   .finally(()=>pending.delete(id));
 });

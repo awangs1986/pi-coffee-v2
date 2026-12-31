@@ -1,9 +1,9 @@
 import {createHash} from 'node:crypto';
-import {INDEPENDENT_SSH_RULE,PREVIOUS_WORK_TARGET_RULE,PREVIOUS_WORK_TOOLS_HINT} from '../session-instructions.js';
+import {INDEPENDENT_SSH_RULE,PREVIOUS_HOST_ENVIRONMENT,PREVIOUS_WORK_POLICY,PREVIOUS_WORK_TARGET_RULE,PREVIOUS_WORK_TOOLS_HINT,revision3WorkHints} from '../session-instructions.js';
 export interface DesktopEndpoint {registry:true;url:string;token:string;access:'session'}
 const object={type:'object',additionalProperties:false} as const;
 export const fixedTools=[
- {name:'search',annotations:{readOnlyHint:true,openWorldHint:false},description:'Remote tests, files, GUI, work.report. Check runner.inspect first. Projects: intent=test and platform, omit origin for default. Explicit dedicated: origin=testing. Personal: origin=sshme. Saved logins: query=connections then target. Remember test choices: runner.select. Logs/status/files: target + intent=maintain. Continue: resume=auto or workRef. Never substitute.',
+ {name:'search',annotations:{readOnlyHint:true,openWorldHint:false},description:'Use exact queries, one name per query. GUI after native Windows SSH: {"query":"desktop.ssh"}. Save future test choice: {"query":"runner.select"} (native for unregistered SSH). Defaults: runner.inspect, intent=test and platform. Dedicated managed login: origin=testing. Personal: origin=sshme. Named logins only: query=connections then target. Put target in its own field. Commands: runner.exec. Files: runner.transfer. Logs/status/files: target + intent=maintain. Continue: resume=auto or workRef. Never redirect pending work.',
   inputSchema:{...object,properties:{query:{type:'string',minLength:1,maxLength:256},limit:{type:'integer',minimum:1,maximum:5},
     origin:{type:'string',enum:['testing','sshme']},intent:{type:'string',enum:['test','assist','maintain']},
     job:{type:'string',pattern:'^[a-zA-Z0-9_.-]{1,48}$',description:'Stable non-secret work label for the same suite across turns.'},
@@ -33,6 +33,7 @@ export function projectModelReport(report:Record<string,unknown>,supportsImages:
   visualGap:supportsImages?'image_unavailable':'model_image_unsupported',
   next:'Use named controls or OCR. Do not claim to see an image or replay an action.'};
 }
+const noDispatch='No remote operation was dispatched by this request. '+INDEPENDENT_SSH_RULE;
 const recoverySteps={
  expired_session:['session','Wait for the current turn and search again. Never resend a pending action.'],
  stale_handle:['discovery','Search for a fresh handle in the current turn. Never replay the action.'],
@@ -41,14 +42,24 @@ const recoverySteps={
  sshme_preparation_failed:['preparation','The personal connection could not be checked. Do not replace its login.'],
  sshme_attachment_changed:['attachment','The attachment changed. Ask for the original file again.'],
  sshme_reconfirmation_required:['authorization','Confirm /sshme only for this personal operation.'],
+ ssh_host_key_unverified:['authorization','Verify the original SSH host key with the same native SSH login before continuing.'],
+ ssh_authentication_failed:['authorization','Check the current login for the original machine. Do not repeat the failed password.'],
+ desktop_login_probe_failed:['preparation','Check SSH availability on the same machine. No GUI input was sent.'],
+ selection_changed:['selection','Read the current test preference before applying the requested change.'],
+ selection_storage_failed:['selection','The test preference store could not be read or updated. Do not claim the preference was saved.'],
  permission_revoked:['authorization','Access was revoked. Do not bypass this restriction.'],
- coffee_client_incomplete:['registration','Restore the tool entry. Check original dispatch status before any other action.'],
+ coffee_client_incomplete:['registration',noDispatch],
 } as const;
-export function unavailableTool(phase:'transport'|'gateway'|'registration'){
- const unsent=phase==='registration';
- const report={status:'refused',phase,reason:unsent?'coffee_client_incomplete':'coffee_entry_unavailable',
+export function unavailableTool(phase:'transport'|'gateway'|'registration',tool?:string,args?:unknown){
+ // Pi calls share one name. Only Host-issued read handles can match this
+ // prefix. A lost response to an opaque or mutating call stays uncertain.
+ const handle=(args as {handle?:unknown}|null)?.handle;
+ const unsent=phase==='registration'||tool==='search'||tool==='target'||tool==='status'||tool==='desktop.ssh'||
+  tool==='call'&&typeof handle==='string'&&handle.startsWith('read.');
+
+ const report={status:'refused',phase,reason:phase==='registration'?'coffee_client_incomplete':'coffee_entry_unavailable',
   dispatch:unsent?'not_sent':'unknown',canReplay:false,matches:[],
-  next:unsent?recoverySteps.coffee_client_incomplete[1]:
+  next:unsent?noDispatch:
    'Check the original receipt. Do not replay a command, transfer or GUI action or change machines.'};
  return {isError:true,content:[{type:'text' as const,text:JSON.stringify(report)}]};
 }
@@ -59,18 +70,33 @@ export async function requestTool(endpoint:DesktopEndpoint,tool:string,args:unkn
  try{
   response=await fetch(endpoint.url,{method:'POST',redirect:'error',signal:signal?AbortSignal.any([deadline,signal]):deadline,
    headers:{authorization:'Bearer '+endpoint.token,'content-type':'application/json'},body:JSON.stringify({tool,args,callId,supportsImages,modelKey,clientInstance})});
-  if(!response.ok&&response.status!==403){await response.body?.cancel();return unavailableTool('gateway');}
+  if(!response.ok&&response.status!==403){await response.body?.cancel();return unavailableTool('gateway',tool,args);}
   body=await response.json();
- }catch{return unavailableTool('transport');}
- if(!body||typeof body!=='object'||Array.isArray(body))return unavailableTool('gateway');
+ }catch{return unavailableTool('transport',tool,args);}
+ if(!body||typeof body!=='object'||Array.isArray(body))return unavailableTool('gateway',tool,args);
  if(!response.ok){
   // Only the Host's pre-dispatch refusal is conclusive. Never forward a
   // proxy error page, diagnostics, auth advice or an unverified operation ID.
   if(body.status!=='refused'||body.reason!=='expired_session'||body.dispatch!=='not_sent'||body.canReplay!==false)
-   return unavailableTool('gateway');
+   return unavailableTool('gateway',tool,args);
   body={status:'refused',reason:'expired_session',dispatch:'not_sent',canReplay:false,matches:[]};
  }
  const {image,...report}=body;
+ // Both adapters receive the same Host evidence. Never infer business
+ // startup from localized command output, the SSH exit code or testStarted.
+ if((tool==='call'||tool==='exec')&&report.provider==='runner'&&(report.status==='error'||report.status==='effect_unknown')){
+  if(report.status==='effect_unknown'||report.dispatch==='unknown'||report.businessStarted==='unknown')
+   report.next??='Check the original operation on the same machine. Never replay an uncertain command.';
+  else if(report.businessStarted==='not_started'&&(report.phase==='workdir'||report.phase==='wsl')){
+   if(report.directoryPolicy==='explicit')
+    report.next??='The command did not start in the requested directory. Report the directory error. Ask the user before running it in a different directory.';
+   else if(report.directoryPolicy==='configured')
+    report.next??='The command did not start. Keep the same target and login. If the user did not specify a directory, use workdir=login to locate and verify a suitable remote test directory before running. Do not change defaults or run on the production Host.';
+   else report.next??='The command did not start. Report the directory or WSL error and keep the same target and login.';
+  }
+  else if(report.businessStarted==='started')
+   report.next??='The command started. Check its result. Do not repeat it as a login or directory fix.';
+ }
  if(report.status==='refused'&&report.dispatch==='not_sent'&&typeof report.reason==='string'&&Object.hasOwn(recoverySteps,report.reason)){
   const [phase,next]=recoverySteps[report.reason as keyof typeof recoverySteps];
   report.phase??=phase;report.next??=next;
@@ -79,7 +105,7 @@ export async function requestTool(endpoint:DesktopEndpoint,tool:string,args:unkn
  // continuation and dispatch decisions while describing independent new work.
  const lookup=args as {origin?:string;intent?:string;resume?:string}|undefined;
  if(tool==='search'&&report.status==='refused'&&report.dispatch==='not_sent'&&
-    (report.reason==='target_changed'||report.reason==='target_unavailable')&&
+    ['target_changed','target_unavailable','selection_unavailable','selection_storage_failed','testing_config_invalid','provider_unavailable'].includes(report.reason)&&
     lookup?.origin!=='sshme'&&lookup?.intent!=='assist'&&!lookup?.resume&&
     report.origin!=='sshme'&&!report.workRef&&!report.operationId){
   const prior=typeof report.next==='string'?report.next+' ':'';
@@ -128,7 +154,11 @@ const originalWorkHint='Use Coffee Tools for testing, files and remote GUI. Run 
 const desktopHint='For authorized GUI work use desktop.inspect with window read-only first, then its returned ID with requestControl=true for edits. Use desktop.run with the latest control view. Verify results. Never use shell GUI input, switch machines or replay uncertain actions.';
 const targetGuard='Verify purpose=sshme with inspect before acting. Never read runner configuration, use a test machine or substitute another connection. If unavailable, stop and request /sshme again.';
 export const legacyAssistanceHints=[
- PREVIOUS_WORK_TARGET_RULE,PREVIOUS_WORK_TOOLS_HINT,
+ ...revision3WorkHints,
+ revision3WorkHints[0]+' Use Coffee Tools for managed remote work and GUI. Check runner.inspect for managed target status. Use runner.select for explicit future test choices only.',
+ 'Within PI Coffee Work only, if tools fail check the same target with node "$PI_COFFEE_WORK_STATUS" ORIGIN [operationId] or ORIGIN test [linux|windows] [job]. Never replay uncertain actions or use shell GUI input.',
+ PREVIOUS_HOST_ENVIRONMENT,PREVIOUS_WORK_TARGET_RULE,PREVIOUS_WORK_TOOLS_HINT,PREVIOUS_WORK_POLICY,
+ PREVIOUS_WORK_POLICY+' Use Coffee Tools for managed remote work and GUI. Check runner.inspect for managed target status.',
  "Use Coffee Tools for remote tests and GUI. Never test on this Host. Run project tests remotely. Honor the user's selected machine and scope across turns.",
  "Never test on this Host. Run project tests remotely. Honor the user's selected machine and scope across turns.",
  'Use Coffee Tools for remote tests and GUI. Never test on this Host.',

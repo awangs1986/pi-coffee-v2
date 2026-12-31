@@ -2126,9 +2126,6 @@ describe('temporary SSH inputs in the real composer',()=>{
   const requests:any[]=[];
   vi.mocked(fetch).mockImplementation(async(url,init)=>{
    const body=init?.body?JSON.parse(String(init.body)):{};
-   if(url==='/api/runners'&&body.action==='connection_settings'){
-    return Response.json({connections:[],editToken:'revision',scopes:['conversation','account','project']});
-   }
    if(url==='/api/runners'&&body.action==='temporary'){
     expect(new Headers(init!.headers).get('x-coffee-expected-scope')).toBe('synthetic-local-first-user');
     requests.push(body);return prepare(body);
@@ -2161,17 +2158,31 @@ describe('temporary SSH inputs in the real composer',()=>{
   expect(frames().map(f=>f.text)).toEqual([original]);
  });
  async function once(host='server.test'){
-  const field=(suffix:string)=>document.querySelector<HTMLInputElement>('#work-ssh-'+suffix)!;
-  const dialog=document.querySelector<HTMLDialogElement>('#work-ssh-dialog')!;
-  dialog.showModal=()=>{dialog.open=true};
-  dialog.close=()=>{dialog.open=false;dialog.dispatchEvent(new Event('close'))};
-  field('btn').click();await tick();
-  field('scope').value='once';field('scope').dispatchEvent(new Event('change'));
+  const field=(suffix:string)=>document.querySelector<HTMLInputElement>('#once-login-'+suffix)!;
+  expect(document.querySelector('#work-ssh-btn,#work-ssh-dialog')).toBeNull();
+  expect(field('btn').hidden).toBe(false);
+  field('btn').click();
+  expect(field('form').hidden).toBe(false);
   field('host').value=host;field('username').value='ops';field('password').value=password;
-  field('save').click();await tick();
-  expect(dialog.open).toBe(false);
+  field('attach').click();await tick();
+  expect(field('form').hidden).toBe(true);
   expect(field('password').value).toBe('');
  }
+ it('does not send a draft prematurely or retain unsubmitted private input across Work navigation',async()=>{
+  const app=await setup('pi',1,()=>{},'project');
+  const requests=intercept(ready,false,true);
+  await app.select('a');draft('第一条');
+  document.getElementById('once-login-btn')!.click();
+  const field=document.querySelector<HTMLInputElement>('#once-login-password')!;
+  field.value=password;submit();await tick();
+  expect(frames()).toHaveLength(0);expect(prompt().value).toBe('第一条');
+  await app.select('b');
+  expect(field.value).toBe('');
+  expect(document.getElementById('once-login-form')!.hidden).toBe(true);
+  draft('第二条');submit();await tick();
+  expect(requests).toHaveLength(0);
+  expect(frames().map(f=>f.text)).toEqual(['第二条']);
+ });
  it.each(['pi','codex'] as const)('binds only explicitly supplied private fields once on %s',async engine=>{
   const app=await setup(engine,1,()=>{},'project');
   const requests=intercept(ready,true,true);

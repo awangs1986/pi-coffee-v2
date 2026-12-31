@@ -9,7 +9,7 @@ import {once} from 'node:events';
 it('starts the personal Host without broker, actor registry or source qualification profiles',async()=>{
  const root=await mkdtemp(join(tmpdir(),'coffee-personal-start-'));
  await mkdir(join(root,'agent'),{mode:0o700});
- const child=spawn(process.execPath,['dist/src/main.js','host'],{env:{PATH:process.env.PATH,HOME:root,PI_COFFEE_PERSONAL_BACKUP:'1',PI_COFFEE_BACKUP_ROOT:join(root,'backup'),PI_COFFEE_AGENT_DIR:join(root,'agent'),PI_COFFEE_WORKDIR:join(root,'work'),PI_COFFEE_SESSION_DIR:join(root,'sessions'),PI_COFFEE_HOST_PORT:'0',PI_COFFEE_TRANSFER_PORT:'0',PI_COFFEE_HOST_TOKEN:'personal-test',PI_COFFEE_EXTENSIONS:'off'},stdio:['ignore','pipe','pipe']});
+ const child=spawn(process.execPath,['dist/src/main.js','host'],{env:{PATH:process.env.PATH,HOME:root,PI_COFFEE_PERSONAL_BACKUP:'1',PI_COFFEE_BACKUP_ROOT:join(root,'backup'),PI_COFFEE_BACKUP_ADMIN:'fixtureadmin',PI_COFFEE_AGENT_DIR:join(root,'agent'),PI_COFFEE_WORKDIR:join(root,'work'),PI_COFFEE_SESSION_DIR:join(root,'sessions'),PI_COFFEE_HOST_PORT:'0',PI_COFFEE_TRANSFER_PORT:'0',PI_COFFEE_HOST_TOKEN:'personal-test',PI_COFFEE_EXTENSIONS:'off'},stdio:['ignore','pipe','pipe']});
  let stdout='',stderr='';child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);
  try{
   await expect.poll(()=>stdout.match(/Host ws:\/\/127\.0\.0\.1:(\d+)\/host/)?.[1]??(child.exitCode!==null?stderr:undefined),{timeout:20000}).toMatch(/^\d+$/);
@@ -29,7 +29,7 @@ it('starts the personal Host without broker, actor registry or source qualificat
 it.skipIf(!process.env.PI_COFFEE_TEST_RESTIC)('backs up and restores a Pi task through the actual personal Host composition',async()=>{
  const root=await mkdtemp(join(tmpdir(),'coffee-personal-cycle-')),nativeDir=join(root,'sessions'),disk=join(root,'disk');
  for(const path of [join(root,'agent'),nativeDir,disk])await mkdir(path,{mode:0o700});
- const child=spawn(process.execPath,['dist/src/main.js','host'],{env:{PATH:process.env.PATH,HOME:root,PI_COFFEE_PERSONAL_BACKUP:'1',PI_COFFEE_BACKUP_ROOT:join(root,'backup'),PI_COFFEE_RESTIC_BINARY:process.env.PI_COFFEE_TEST_RESTIC,PI_COFFEE_AGENT_DIR:join(root,'agent'),PI_COFFEE_WORKDIR:join(root,'work'),PI_COFFEE_SESSION_DIR:nativeDir,PI_COFFEE_HOST_PORT:'0',PI_COFFEE_TRANSFER_PORT:'0',PI_COFFEE_HOST_TOKEN:'personal-test'},stdio:['ignore','pipe','pipe']});
+ const child=spawn(process.execPath,['dist/src/main.js','host'],{env:{PATH:process.env.PATH,HOME:root,PI_COFFEE_PERSONAL_BACKUP:'1',PI_COFFEE_BACKUP_ROOT:join(root,'backup'),PI_COFFEE_BACKUP_ADMIN:'fixtureadmin',PI_COFFEE_RESTIC_BINARY:process.env.PI_COFFEE_TEST_RESTIC,PI_COFFEE_AGENT_DIR:join(root,'agent'),PI_COFFEE_WORKDIR:join(root,'work'),PI_COFFEE_SESSION_DIR:nativeDir,PI_COFFEE_HOST_PORT:'0',PI_COFFEE_TRANSFER_PORT:'0',PI_COFFEE_HOST_TOKEN:'personal-test'},stdio:['ignore','pipe','pipe']});
  let stdout='';child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',()=>{});
  try{
   await expect.poll(()=>stdout.match(/Host ws:\/\/127\.0\.0\.1:(\d+)\/host/)?.[1],{timeout:20000}).toMatch(/^\d+$/);

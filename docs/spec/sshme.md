@@ -97,8 +97,10 @@ Codex can remind the model once on thread recovery to ignore historical
 pauses tied to SSHME. Ending a personal operation does not add a new status
 block to subsequent messages.
 
-Files and images attached while personal assistance is active retain their
-content-bound association. Older clients and Hosts without the new capability
+Ordinary Work uploads and images use the ordinary outbox once, without
+a personal ticket or relationship hint. The next ordinary text can still
+use the existing relationship. Explicit personal requests retain their
+content-bound association. Older clients and Hosts without the capability
 retain the previous page-ticket flow. If the Host rejects an association with
 `sshme_page_expired`, the browser can request a new page ticket for the same
 relation once and re-prepare the association for the unchanged draft. This
@@ -156,7 +158,8 @@ read. Changing machines does not repeat an operation with an unknown result.
 In Work, ordinary SSH text is passed unchanged to the native Agent. It may
 appear in its model requests and history. The composer does not infer a login,
 convert it to a managed setting or require SSHME. A user who wants the password
-kept out of that thread supplies it in the private Work connection dialog.
+kept out of that thread uses the key button in the Work composer to attach
+a one-use login privately. The private form does not manage saved connections.
 
 The one-use option attaches the selected login to the next Work request in
 memory only. The Host binds it to that request and its attachments. Navigating

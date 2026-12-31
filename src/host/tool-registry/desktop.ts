@@ -3,7 +3,7 @@ import type {DesktopBinding,DesktopCapability,DesktopSession} from '../desktop-p
 import {object,refused,type Params} from './registry.js';
 import type {Capability} from './runner.js';
 import type {ReleaseRefs} from './release-refs.js';
-import {isTestingBinding,retireTurn,type ManagedProvider as DesktopProvider,type Mode as Level} from '../desktop-authority.js';
+import {isTestingBinding,resolveAuthorizedWindowsTurn,retireTurn,type ManagedProvider as DesktopProvider,type Mode as Level} from '../desktop-authority.js';
 // Interpret common user restrictions only. A phrase cannot authorize a
 // device or override an existing restriction. Keep the original text out
 // of leases and journals. Explicit stop always takes the normal stop path.
@@ -199,13 +199,24 @@ export class DesktopTurn {
    const b=this.binding;
    let session:DesktopSession & Partial<Pick<ProviderSession,'receipt'|'reconcile'>>;
    try{
-    this.device??=this.refs?.pin('device');
-    session=await (this.session??=this.provider.open(b));
+    if(!this.session){
+     // Only a first open can discard preparation after a refused login.
+     // An existing session must stay available for its closing receipt.
+     if(b.target.purpose==='saved'&&name==='desktop.inspect'){
+      const grant=await resolveAuthorizedWindowsTurn(b);
+      if(grant?.nativeDesktop)await grant.withConnection?.(()=>undefined,signal);
+     }
+     if(signal.aborted||!await b.current())return refused('desktop_permission_changed');
+     this.device??=this.refs?.pin('device');
+     this.session=this.provider.open(b);
+    }
+    session=await this.session;
    }catch(error){
     this.device?.();this.device=undefined;
     this.session=undefined;
     const detail=error as {eventId?:unknown;message?:unknown;reportUnavailable?:unknown};
-    const reason=typeof detail?.message==='string'&&['target_changed','target_unavailable','desktop_not_authorized','binding_changed'].includes(detail.message)
+    const reason=typeof detail?.message==='string'&&['target_changed','target_unavailable','desktop_not_authorized','binding_changed','ssh_host_key_unverified',
+      'ssh_authentication_failed','desktop_login_probe_failed'].includes(detail.message)
      ?detail.message:'desktop_unavailable';
     return {...refused(reason),...(typeof detail?.eventId==='string'&&/^[0-9a-f-]{36}$/.test(detail.eventId)?{eventId:detail.eventId}:{}),
      ...(detail?.reportUnavailable===true?{reportUnavailable:true}:{})};

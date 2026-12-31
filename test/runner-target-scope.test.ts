@@ -1,7 +1,7 @@
 import {afterEach,expect,it,vi} from 'vitest';
 import {createHash,randomUUID} from 'node:crypto';
 import {once} from 'node:events';
-import {copyFile,mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {copyFile,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createServer} from 'node:http';
@@ -72,6 +72,27 @@ async function setup(root:string,scope='alice',workspace=root){
  }
  return {work,received,manager,sshme,tools};
 }
+
+it.each(['pi','codex'] as const)('keeps the dedicated %s login when the named list is empty and the same machine is requested again',async engine=>{
+ const a=await setup(await sandbox()),client=a.work(engine);
+ const {runner}=await a.manager.handleWeb({action:'save',runner:{name:'lab',host:'192.0.2.22',port:2222,
+  platform:'windows',username:'remote-only',password:secret,workdir:'E:\\missing'}}) as any;
+ const run=vi.spyOn(a.manager,'run').mockResolvedValue({code:0,stdout:'ok',stderr:''});
+ await client.begin();
+ const list=await client.request('search',{query:'connections'});
+ expect(list).toMatchObject({connections:[],next:expect.stringContaining('excludes the dedicated test login')});
+ const [match]=(await client.request('search',{query:'runner.inspect',platform:'linux',intent:'test'})).matches;
+ const observed=await client.request(engine==='pi'?'call':'target',{handle:match.handle,arguments:{}});
+ expect(observed).toMatchObject({state:'configured',origin:'testing',login:'managed',connectivity:'unchecked'});
+ expect(JSON.stringify([observed,list])).not.toMatch(/remote-only|192\.0\.2\.22|missing/);
+ expect(run).not.toHaveBeenCalled();
+ await client.begin();
+ const [same]=(await client.search('linux',{origin:'testing'})).matches;
+ expect(await client.execute(same.handle,'wsl')).toMatchObject({origin:'testing',status:'verified',testStarted:false});
+ expect(run).toHaveBeenCalledOnce();
+ expect(run.mock.calls[0][0]).toBe(runner.id);
+ expect(a.received).toEqual([]);
+});
 
 it.each(['pi','codex'] as const)('keeps logout from renewing %s Work or redirecting a stale input to the dedicated machine',async engine=>{
  const a=await setup(await sandbox()),client=a.work(engine);
@@ -161,6 +182,104 @@ it.each(['logout','end_sshme'] as const)('delivers a queued legacy association a
   expect(await client.execute(test.handle,'windows')).toMatchObject({status:'verified',stdout:'lab'});
   expect(dedicated).toHaveBeenCalledOnce();
  }
+});
+
+it('remembers an independent conversation destination without saving credentials or inventing a test',async()=>{
+ const root=await sandbox(),a=await setup(root),pi=a.work('pi');
+ const windows=await pi.add('win','conversation','windows'),project=await pi.add('other','project');
+ const native={host:'linux.test',port:2202,username:'ops'};
+ const choice={action:'set',scope:'conversation',platform:'linux',native};
+ await pi.begin();
+ expect((await pi.request('search',{query:'runner.select',intent:'test',platform:'linux'})).matches[0]).toMatchObject({name:'runner.select'});
+ await pi.choose({...choice,native:undefined,scope:'project',target:project});
+ await pi.choose({action:'set',scope:'conversation',platform:'windows',target:windows});
+ for(const bad of [{scope:'project'},{scope:'account'},{target:'testing'},{action:'restore'},
+   {native:{...native,password:secret}},{native:{host:'user@host'}},{native:{host:'bad',port:0}}])
+  expect(await pi.choose({...choice,...bad})).toMatchObject({status:'refused',dispatch:'not_sent'});
+ expect(await pi.choose(choice)).toMatchObject({...choice,status:'verified',dispatch:'not_sent'});
+ expect(a.received).toEqual([]);
+ expect((await pi.request('search',{query:'connections'})).connections).toHaveLength(2);
+ await a.tools.close();
+ const b=await setup(root),codex=b.work('codex');
+ await codex.begin();
+ const expected={status:'observed',native,platform:'linux',selectedBy:'conversation',dispatch:'not_sent',matches:[]};
+ expect(await codex.search('linux',{resume:'auto'})).toMatchObject(expected);
+ expect(await codex.request('search',{query:'runner.inspect',platform:'linux'})).toMatchObject(expected);
+ expect(await codex.recover({origin:'testing',platform:'linux'})).toMatchObject({...expected,gui:false});
+ expect((await codex.search('windows')).matches[0]).toMatchObject({target:windows});
+ expect((await codex.choose({scope:'conversation',action:'restore',platform:'linux'})).status).toBe('verified');
+ expect((await codex.search('linux')).matches[0]).toMatchObject({target:project});
+ expect(b.received).toEqual([]);
+});
+
+it('honors the explicit machine for this job even when a different destination was remembered',async()=>{
+ const a=await setup(await sandbox()),c=a.work('codex');
+ const once=await c.add('once');
+ await c.begin();
+ const native={host:'preferred.test'};
+ await c.choose({action:'set',scope:'conversation',platform:'linux',native});
+ const [selected]=(await c.search('linux',{target:once})).matches;
+ expect(selected.target).toBe(once);
+ expect(await c.execute(selected.handle)).toMatchObject({status:'verified',stdout:'once.test'});
+ expect(a.received).toEqual(['once.test']);
+ expect(await c.search('linux')).toMatchObject({native,dispatch:'not_sent',matches:[]});
+});
+
+it('keeps native preferences usable when an unrelated saved login inventory cannot be read',async()=>{
+ const a=await setup(await sandbox()),client=a.work('codex');
+ const folder=join(a.sshme.forConversation('work').root,'connections',client.projectIdentity);
+ await mkdir(folder,{recursive:true,mode:0o700});
+ await writeFile(join(folder,'index.json'),'{incomplete',{mode:0o600});
+ await client.begin();
+ const native={host:'named.example'};
+ expect(await client.choose({action:'set',scope:'conversation',platform:'linux',native})).toMatchObject({status:'verified'});
+ expect(await client.search('linux')).toMatchObject({native,matches:[]});
+ expect(a.received).toEqual([]);
+});
+
+it('preserves a native Windows preference when the rollback version edits Linux',async()=>{
+ const a=await setup(await sandbox()),c=a.work('codex');
+ const windows=await c.add('windows','conversation','windows');
+ const replacement=await c.add('replacement','conversation','windows');
+ const linux=await c.add('linux'),nextLinux=await c.add('next-linux');
+ await c.begin();
+ for(const [platform,target] of [['windows',windows],['linux',linux]]){
+  expect(await c.choose({action:'set',scope:'conversation',platform,target})).toMatchObject({status:'verified'});
+ }
+ const native={host:'independent.test'};
+ expect(await c.choose({action:'set',scope:'conversation',platform:'windows',native})).toMatchObject({status:'verified'});
+ expect(await c.search('windows')).toMatchObject({native});
+ expect((await c.search('linux')).matches[0]).toMatchObject({target:linux});
+ const path=join(a.sshme.forConversation('work').root,'connections',c.projectIdentity,'targets.json');
+ const {choices,nativeChoices}=JSON.parse(await readFile(path,'utf8'));
+ expect(choices).toEqual(expect.arrayContaining([{platform:'windows',target:windows},{platform:'linux',target:linux}]));
+ expect(choices).toHaveLength(2);
+ expect(nativeChoices).toEqual([{platform:'windows',native}]);
+ // The old writer only writes revision and managed choices.
+ const legacyWrite=(win:string,lin:string)=>writeFile(path,JSON.stringify({revision:randomUUID(),
+  choices:[{platform:'windows',target:win},{platform:'linux',target:lin}]}),{mode:0o600});
+ await legacyWrite(windows,nextLinux);
+ expect(await c.search('windows')).toMatchObject({native});
+ expect((await c.search('linux')).matches[0]).toMatchObject({target:nextLinux});
+ await c.choose({action:'clear',scope:'conversation',platform:'linux'});
+ expect(await c.search('windows')).toMatchObject({native});
+ const after=JSON.parse(await readFile(path,'utf8'));
+ expect(after.choices).toEqual([{platform:'windows',target:windows}]);
+ expect(after.nativeChoices).toEqual([{platform:'windows',native}]);
+ await legacyWrite(replacement,nextLinux);
+ expect((await c.search('windows')).matches[0]).toMatchObject({target:replacement});
+});
+
+it('does not report a saved destination when writing the preference fails',async()=>{
+ const a=await setup(await sandbox()),c=a.work('pi');
+ await c.begin();
+ const store=a.sshme.connectionStores('work',c.projectIdentity,'main')[0].store;
+ vi.spyOn(store,'updateTestChoices').mockRejectedValueOnce(Object.assign(Error('write failed'),{code:'ENOSPC'}));
+ const action={action:'set',scope:'conversation',native:{host:'new.test'}};
+ expect(await c.choose(action)).toMatchObject({status:'refused',reason:'selection_storage_failed',dispatch:'not_sent'});
+ expect((await store.testChoices(c.projectIdentity)).choices).toEqual([]);
+ expect(await c.choose(action)).toMatchObject({status:'verified',native:{host:'new.test'}});
+ expect(await c.search()).toMatchObject({native:action.native,matches:[]});
 });
 
 it('persists independent Windows and Linux choices across a Pi to Codex switch and cold restart without running a test on selection',async()=>{
@@ -260,7 +379,7 @@ it('keeps scoped defaults and private locks separate and never moves a previousl
  expect(await bob.choose({action:'set',scope:'account',target:account})).toMatchObject({status:'refused'});
 });
 
-it('prefers an applicable continuous SSHME connection and fences the exact relationship and the legacy dedicated login',async()=>{
+it('keeps a logs-only SSHME connection separate from tests and fences the exact relationship and the legacy dedicated login',async()=>{
  const a=await setup(await sandbox()),client=a.work('codex');
  const shared=await client.add('team','project');
  const device=a.sshme.forConversation('work',async()=>({work:true,workspace:'ab'.repeat(32),generation:'cd'.repeat(32)}));
@@ -281,7 +400,21 @@ it('prefers an applicable continuous SSHME connection and fences the exact relat
  expect((await client.search()).matches[0]).toMatchObject({origin:'testing'});
  const set=(scope:string,platform:string,target:string)=>client.choose({action:'set',scope,platform,target});
  expect((await set('project','linux',shared)).status).toBe('verified');
- expect((await client.search('linux')).matches[0]).toMatchObject({selection:'sshme',origin:'sshme',locked:false});
+ const firstTest=(await client.search('linux',{job:'same-suite'})).matches[0];
+ expect(firstTest).toMatchObject({selection:'project',target:shared,locked:false});
+ a.tools.temporary.run=async row=>{
+  a.received.push(row.host);
+  return {code:0,stdout:'COFFEE_TEST_CASE_STARTED_V1\n',stderr:''};
+ };
+ expect(await client.execute(firstTest.handle)).toMatchObject({testStarted:true,target:shared});
+ await client.begin(first.relation);
+ const logs=await client.request('search',{query:'runner.exec',origin:'sshme',intent:'assist'});
+ expect(await client.execute(logs.matches[0].handle)).toMatchObject({origin:'sshme',dispatch:'sent'});
+ await client.begin(first.relation);
+ const continued=(await client.search('linux',{job:'same-suite',resume:'auto'})).matches[0];
+ expect(continued).toMatchObject({selection:'history',target:shared});
+ expect(await client.execute(continued.handle)).toMatchObject({testStarted:true,target:shared});
+ receiver.mockClear();
  expect((await client.search('windows')).matches[0]).toMatchObject({origin:'testing'});
  expect((await set('project','linux','sshme')).status).toBe('refused');
  expect((await set('conversation','linux','sshme')).status).toBe('verified');
@@ -296,7 +429,7 @@ it('prefers an applicable continuous SSHME connection and fences the exact relat
  }
  expect((await client.choose({action:'restore',scope:'conversation',platform:'linux'})).status).toBe('verified');
  expect((await client.search('linux')).matches[0]).toMatchObject({selection:'project',target:shared});
- expect(a.received).toEqual([]);
+ expect(a.received).toEqual(['team.test','team.test']);
  expect(await a.sshme.hasLiveWorkSession('work')).toBe(true);
 });
 
@@ -318,8 +451,8 @@ it('resumes an evidenced test on a continuously authorized personal login withou
  const first=await connect(),job='lint',platform='linux';
  const resume=()=>client.search(platform,{job,resume:'auto'});
  await client.begin(first.relation);
- const initial=(await client.search(platform,{job})).matches[0];
- expect(initial).toMatchObject({selection:'sshme',origin:'sshme'});
+ const initial=(await client.search(platform,{job,origin:'sshme'})).matches[0];
+ expect(initial).toMatchObject({selectedBy:'explicit',origin:'sshme'});
  const receipt=await client.execute(initial.handle);
  expect(receipt).toMatchObject({dispatch:'sent',testStarted:true});
  await client.begin(first.relation);
@@ -483,7 +616,7 @@ it('reports the exact applied scope, overrides old test history, and keeps an un
  const previous=(await client.request('search',{query:'runner.select'})).matches[0];
  expect((await lock(next)).status).toBe('verified');
  expect(await client.request('call',{handle:previous.handle,arguments:{action:'clear',scope:'conversation',platform}}))
-  .toMatchObject({status:'refused',reason:'stale_handle'});
+  .toMatchObject({status:'refused',reason:'selection_changed',dispatch:'not_sent'});
  expect(await query({resume:'auto'})).toMatchObject({selection:'conversation',selectedBy:'conversation',locked:true,target:next});
  const plain=async()=>client.request('search',{query:'runner.exec',resume:'auto'});
  expect((await plain()).matches[0]).toMatchObject({target:next,selection:'conversation'});

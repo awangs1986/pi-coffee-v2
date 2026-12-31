@@ -37,7 +37,7 @@ it.each(['pi','codex'] as const)('%s preserves a Host refusal and never turns a 
   if(count===1){
    res.writeHead(403,{'content-type':'application/json'});
    res.end(JSON.stringify({status:'refused',reason:'expired_session',dispatch:'not_sent',canReplay:false,next:secret,detail:secret}));
-  }else if(count===2){
+  }else if(count===2||count===4){
    res.writeHead(502,{'content-type':'application/json'});
    res.end(JSON.stringify({reason:'sshme_reconfirmation_required',dispatch:'not_sent',operationId:secret}));
   }else res.destroy();
@@ -53,8 +53,16 @@ it.each(['pi','codex'] as const)('%s preserves a Host refusal and never turns a 
     expect(result).toMatchObject({isError:true,report:{phase,dispatch:'unknown',canReplay:false}});
     expect(JSON.stringify(result)).not.toMatch(/SYNTHETIC-ERROR-PRIVATE|sshme_reconfirmation_required|\/sshme/);
    }
+   for(const phase of ['gateway','transport']){
+    const result=await invoke('search',{query:'runner.inspect',intent:'test',platform:'linux'});
+    expect(result).toMatchObject({isError:true,report:{phase,dispatch:'not_sent',canReplay:false}});
+    expect(result.report.next).toContain('independent SSH login');
+    expect(JSON.stringify(result)).not.toMatch(/SYNTHETIC-ERROR-PRIVATE|original receipt/);
+   }
+   const target=await invoke('target',{handle:'read.example',arguments:{}});
+   expect(target.report).toMatchObject({dispatch:'not_sent',phase:'transport',canReplay:false});
   });
-  expect(count).toBe(3);
+  expect(count).toBe(6);
  }finally{server.closeAllConnections();server.close();}
 },15000);
 

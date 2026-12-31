@@ -1,15 +1,18 @@
 import type {DesktopJournal,DesktopSnapshot,ReceiptScope} from './desktop-journal.js';
 import type {ReportStore,TurnDecision,WindowsProvider} from '@pi-coffee/desktop-provider';
+import type {Runner} from './runners.js';
 import type {DesktopBinding,DesktopProvider} from './desktop-provider.js';
 
 export type Mode='view'|'background'|'control';
 export interface DesktopAuthority {
  /** Older grants are for testing only. SSHME must supply its own turn grant. */
  purpose?:DesktopBinding['target']['purpose'];
+ nativeDesktop?:true;
  runnerRoot:string;
  grantId:string;
  mode:Mode;
- withConnection?:TurnDecision['withConnection'];
+ withConnection?<T>(open:(row:Pick<Runner,'host'|'username'|'port'|'platform'>,knownHosts:string,password?:string)=>T,
+  signal?:AbortSignal):Promise<T>;
  saveTarget?:TurnDecision['saveTarget'];
  current():Promise<boolean>;
  stopped():void;

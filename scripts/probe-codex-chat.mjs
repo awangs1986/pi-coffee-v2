@@ -57,9 +57,9 @@ try{
   const prompt=prompts.at(-1),create=creates.at(-1);
   if(prompts.length!==before+1||prompt?.model!=='gpt-6-luna'||create?.engine!=='codex'||create?.workspaceKind!=='chat'||create?.projectId)throw Error('Repository-free Luna draft was not submitted once: '+JSON.stringify({create,prompt}));
   if(!await page.locator('#sp-chat-actions').isVisible()&&await page.locator('#sp-chat-actions').evaluate(node=>node.classList.contains('hidden')))throw Error('Codex Chat clear action missing');
-  const workHidden=await page.locator('#work-ssh-btn').evaluate(button=>
-   button.hidden&&getComputedStyle(button).display==='none');
-  if(!workHidden)throw Error('Work SSH connections must be hidden in Chat');
+  const workHidden=await page.locator('#work-ssh-btn,#work-ssh-dialog').count()===0&&
+   await page.locator('#once-login-btn').isHidden();
+  if(!workHidden)throw Error('Chat must not expose Work login controls');
   evidence.push({width,workHidden,engine:create.engine,workspaceKind:create.workspaceKind,model:prompt.model,noProject:true,promptCount:1,auxiliaryRefreshDidNotBlock:true});await page.close();
  }
  if(errors.length)throw Error(JSON.stringify(errors));

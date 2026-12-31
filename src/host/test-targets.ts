@@ -1,13 +1,15 @@
 import {createHash,randomUUID} from 'node:crypto';
-import {connectionEpoch,isSavedKey,type ConnectionEpoch,type ConnectionStore,type TestChoices,type TestPlatform} from './work-connections.js';
+import {connectionEpoch,isSavedKey,isNativeTarget,type ConnectionEpoch,type ConnectionStore,type TestChoices,type TestPlatform} from './work-connections.js';
 import {object,refused,type Definition,type Params} from './tool-registry/registry.js';
 
 export const selectTestTarget:Definition={
  name:'runner.select',version:1,scopes:['work'],effect:'write',priority:1,providerId:'host',entrypointId:'runner.select',
  aliases:[],tags:[],timeoutMs:5000,
- description:'Save an explicit test choice without executing. Set target to a connections ID, testing or continuous sshme. Use broader scopes only on explicit request. Restore defaults in conversation. For one explicit job use borrow (target sshme) then finish, both with job and platform.',
+ description:'Save an explicit test choice without executing. Use target for a connections ID, testing or continuous sshme. For an independent SSH host set native={host,port?,username?} instead (conversation only, no credentials). Use broader scopes only on explicit request. Restore defaults in conversation. For one explicit job use borrow (target sshme) then finish, both with job and platform.',
  inputSchema:{type:'object',additionalProperties:false,required:['action','scope'],properties:{
   action:{type:'string',enum:['set','clear','restore','borrow','finish']},scope:{type:'string',enum:['conversation','project','account']},
+  native:{type:'object',additionalProperties:false,required:['host'],properties:{
+   host:{type:'string',minLength:1,maxLength:253},port:{type:'integer',minimum:1,maximum:65535},username:{type:'string',minLength:1,maxLength:64}}},
   job:{type:'string',minLength:1,maxLength:48},
   platform:{type:'string',enum:['windows','linux']},target:{type:'string',maxLength:17}
  }}
@@ -20,7 +22,7 @@ export const choiceBinding=(identity:string)=>createHash('sha256').update(identi
 export const choiceVersion=(entries:Entry[])=>choiceBinding(JSON.stringify(entries.map(e=>[e.scope,e.project,e.revision])));
 export function summarizeTargets(entries:Entry[]){
  return {version:choiceVersion(entries),choices:entries.flatMap(({scope,choices})=>
-  choices.map(({target,platform,after,job})=>({scope,platform,target,job,...(after?{restored:true}:{})})))};
+  choices.map(({target,native,platform,after,job})=>({scope,platform,target,native,job,...(after?{restored:true}:{})})))};
 }
 export async function editTarget(stores:ConnectionStore[],input:Params,generation:string,current:()=>boolean){
  const {choice,editToken,version}=input;
@@ -39,8 +41,13 @@ export function chosenTest(entries:Entry[],platform?:TestPlatform,job?:string){
   const choice=choices.find(c=>!c.job&&c.platform===platform)??choices.find(c=>!c.platform);
   return {...choice,scope};
  });
- return {locked:loan?{...loan,scope:local.scope}:local.target?local:undefined,borrowed:!!loan,
+ return {locked:loan?{...loan,scope:local.scope}:local.target||local.native?local:undefined,borrowed:!!loan,
   after:local.after,fallback:shared.find(c=>c.target)};
+}
+export function independentChoice({locked}:ReturnType<typeof chosenTest>){
+ if(locked?.native)return {status:'observed',selectedBy:'conversation',locked:true,platform:locked.platform,
+  native:locked.native,dispatch:'not_sent',canReplay:false,matches:[],gui:false,
+  next:'Use the selected host with your own authorized SSH login. Ask only for missing login details. Never test on the production Host.'};
 }
 // A conversation lock for every platform shadows broader defaults but
 // cannot hide a platform-specific override within the same conversation.
@@ -50,9 +57,11 @@ export function needsTestPlatform(entries:Entry[],selected?:ReturnType<typeof ch
 }
 export async function changeTarget(entries:Entry[],pins:ConnectionEpoch,args:Params,current:()=>boolean,
  bound?:{target:'testing'|'sshme';platform:string;binding:string}){
- const {target,scope,action,job}=args,platform=args.platform as TestPlatform|undefined;
+ const {target,native,scope,action,job}=args,platform=args.platform as TestPlatform|undefined;
  const entry=entries.find(row=>row.scope===scope);
  if(!entry||platform!==undefined&&platform!=='windows'&&platform!=='linux')return refused('invalid_selection');
+ if(native!==undefined&&(action!=='set'||scope!=='conversation'||target!==undefined||!isNativeTarget(native)))
+  return refused('invalid_selection');
  if(action==='borrow'||action==='finish'){
   if(scope!=='conversation'||!platform||typeof job!=='string'||!/^[a-zA-Z0-9_.-]{1,48}$/.test(job))
    return refused('invalid_selection');
@@ -69,7 +78,9 @@ export async function changeTarget(entries:Entry[],pins:ConnectionEpoch,args:Par
     action!=='set'&&action!=='clear'&&action!=='restore'||action==='restore'&&scope!=='conversation'||
     action!=='set'&&target!==undefined)return refused('invalid_selection');
  const choices=entry.choices.filter(c=>c.job||platform&&c.platform!==platform);
- if(action==='set'&&(target==='testing'||target==='sshme')){
+ if(isNativeTarget(native)){
+  choices.push({native,platform});
+ }else if(action==='set'&&(target==='testing'||target==='sshme')){
   if(target==='sshme'&&scope!=='conversation')return refused('login_scope_required');
   if(!bound||bound.target!==target)return refused('target_changed');
   if(platform==='windows'&&bound.platform!=='windows'||platform==='linux'&&bound.platform==='macos')return refused('unsupported_environment');
@@ -93,5 +104,5 @@ export async function changeTarget(entries:Entry[],pins:ConnectionEpoch,args:Par
  }else if(action==='restore')choices.push({platform,after:Date.now()});
  else if(platform&&choices.some(c=>!c.platform))choices.push({platform});
  const revision=await entry.store.updateTestChoices(entry.project,entry.revision,choices,current);
- return {status:'verified',dispatch:'not_sent',action,scope,platform,target,revision,canReplay:false};
+ return {status:'verified',dispatch:'not_sent',action,scope,platform,target,native,revision,canReplay:false};
 }

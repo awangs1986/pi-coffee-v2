@@ -7,6 +7,7 @@ import {join} from 'node:path';
 import {afterEach, beforeEach, expect, it} from 'vitest';
 import {windowsLauncher} from '../src/host/runner-ssh.js';
 import {TransferServer, type LocalSendTarget, type LocalSendEvent} from '../src/host/transfer.js';
+import {localTls} from './fixtures/local-tls.js';
 
 // The SSH boundary is replaced by an isolated command receiver. The actual
 // target command, TLS handshake and streams use the listening TransferServer.
@@ -34,10 +35,8 @@ beforeEach(async () => {
   host = join(root, 'host');
   receiver = join(root, 'target');
   await Promise.all([mkdir(host), mkdir(receiver)]);
-  const cert = await readFile('test/fixtures/tls/test-cert.pem');
-  const key = await readFile('test/fixtures/tls/test-key.pem');
   events = [];
-  server = new TransferServer({host: '127.0.0.1', port: 0, workdir: host, tls: {cert, key},
+  server = new TransferServer({host: '127.0.0.1', port: 0, workdir: host, tls: await localTls(),
     onLocalSend: event => { events.push(event); }});
 
   await server.start();
@@ -176,7 +175,7 @@ it.each(['cancel', 'revoke'] as const)('stops an admitted transfer on %s without
 it.each(['send', 'receive'] as const)('stages a Windows %s over a pinned, single-use grant on the same listener', async direction => {
   // Simulate the Windows receiver at its SSH stdin and HTTPS interfaces. No
   // PowerShell execution or device behaviour is asserted on the Linux runner.
-  const cert = await readFile('test/fixtures/tls/test-cert.pem');
+  const {cert} = await localTls();
   const key = new X509Certificate(cert).publicKey.export({type: 'spki', format: 'der'});
   const pin = 'sha256//' + createHash('sha256').update(key).digest('base64');
   const local = join(host, 'package'), remote = 'C:/Temp/test stage.bin';

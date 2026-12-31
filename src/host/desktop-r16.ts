@@ -112,6 +112,7 @@ export async function createR16Provider(config:Candidate){
    await resolveAuthorizedWindowsTurn(b)===grant&&!signal.aborted;
   const transport=r16Transport(b,grant,assets);
   const extensions:Extensions={images:b.images===true};
+  if(grant.nativeDesktop&&purpose==='saved'&&level==='control')extensions.allowLaunch=true;
   if(isTestingBinding(b)){
    if(level!=='view'){
     const init=await initializeTurn?.(b,grant);
@@ -175,7 +176,7 @@ export async function createR16Provider(config:Candidate){
     live.delete(b);
     stopped(b,receipt,reason);
    }
-  });
+  },extensions.allowLaunch===true);
   const abort=()=>{void adapted.close().catch(()=>{});};
   live.set(b,{session:raw,close:adapted.close});
   signal.addEventListener('abort',abort,{once:true});

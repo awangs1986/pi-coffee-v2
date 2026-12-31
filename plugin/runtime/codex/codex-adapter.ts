@@ -227,8 +227,10 @@ export class CodexSessionFactory implements PiSessionFactory {
     delete env.PI_COFFEE_ASSIST_TOKEN;
     delete env.PI_COFFEE_ASSIST_CLI;
     delete env.PI_COFFEE_ASSIST_URL;
+    delete env.PI_COFFEE_DESKTOP_LOGIN_CLI;
     delete env.COFFEE_TOOLS_URL;
     delete env.COFFEE_TOOLS_TOKEN;
+    delete env.PI_COFFEE_WORK_NODE;
     delete env.PI_COFFEE_WORK_STATUS;
     delete env.PI_COFFEE_WORK_STATUS_URL;
     delete env.PI_COFFEE_WORK_STATUS_TOKEN;
@@ -241,6 +243,8 @@ export class CodexSessionFactory implements PiSessionFactory {
       (!env.PI_COFFEE_INITIAL_MODE && !!this.coffee && !this.coffee.assistanceOnly));
     this.reader=this.workMode&&!this.coffee?.assistanceOnly?
       this.coffee?this.coffee.workStatus:await this.options.workStatus?.():undefined;
+    // A login shell can reset PATH even when the Host has a bundled Node.
+    if(this.workMode&&(this.reader||this.coffee))env.PI_COFFEE_WORK_NODE=process.execPath;
     Object.assign(env,statusEnvironment(this.reader));
     if(this.coffee?.assistanceOnly){
       env.PI_COFFEE_ASSIST_URL=this.coffee.url;
@@ -248,6 +252,7 @@ export class CodexSessionFactory implements PiSessionFactory {
       env.PI_COFFEE_ASSIST_CLI=fileURLToPath(new URL('../../../src/host/tool-registry/assist.js',import.meta.url));
     }else if(this.coffee){
       env.COFFEE_TOOLS_URL=this.coffee.url;env.COFFEE_TOOLS_TOKEN=this.coffee.token;
+      if(this.workMode)env.PI_COFFEE_DESKTOP_LOGIN_CLI=fileURLToPath(new URL('../../../src/host/tool-registry/desktop-ssh.js',import.meta.url));
       const entry=fileURLToPath(new URL('../../../src/host/tool-registry/mcp.js',import.meta.url));
       // Only pin our transport. Do not auto-approve the generic write-capable call.
       const pinned={command:process.execPath,args:[entry],env_vars:['COFFEE_TOOLS_URL','COFFEE_TOOLS_TOKEN'],enabled:true,tool_timeout_sec:360};

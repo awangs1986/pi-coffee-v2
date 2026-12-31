@@ -170,7 +170,10 @@ export class ToolRegistry {
   const limit=Number(input.limit??3);
   const ranked=this.rank(input.query,active);
   for(const {d} of ranked){
-   const handle=randomBytes(24).toString('base64url');
+   // Pi has a generic call tool. Distinguish local reads on transport loss
+   // without keeping a second handle map. Authorization still uses the full key.
+   const localRead=d.effect==='read'&&(d.name==='runner.inspect'||d.name==='desktop.status');
+   const handle=(localRead?'read.':'')+randomBytes(24).toString('base64url');
    const match:Match={name:d.name,description:d.description,inputSchema:structuredClone(d.inputSchema),effect:d.effect,availability:'unverified',requires:[...d.requires??[]],handle};
    if(Buffer.byteLength(JSON.stringify({...result,matches:[...result.matches,match]}))>8192){
     if(!result.matches.length)return {...result,reason:'narrow_query',next:'Search for an individual action in '+d.name.split('.')[0]};
@@ -202,7 +205,8 @@ export class ToolRegistry {
   const ticket=this.handles.get(input.handle);
   if(!ticket||ticket.revision!==this.revisions.get(ticket.name))return refused('stale_handle');
   const previous=ticket.active;
-  if(previous.turn!==active.turn||previous.target!==active.target||previous.mode!==active.mode)return refused('stale_handle');
+  if(previous.turn!==active.turn||previous.mode!==active.mode)return refused('stale_handle');
+  if(previous.target!==active.target)return refused(ticket.name==='runner.select'?'selection_changed':'stale_handle');
   const d=this.eligible(ticket.name,active)[0];
   if(!d||Object.keys(input).some(k=>k!=='arguments'&&k!=='handle')||
      !Check(d.inputSchema as TSchema,input.arguments))return refused('invalid_arguments');
@@ -240,6 +244,8 @@ export class ToolRegistry {
    refused('inspect_first'):await this.attempt(d,input.arguments,signal,valid,{...active,operationId});
   if(owner)await settleOperation(owner,operationId,first).catch(()=>{});
   if(receipt)receipt.summary={operationId:first.operationId??operationId,status:first.status,dispatch:first.dispatch,
+   ...(d.name==='runner.exec'?{phase:first.phase,businessStarted:first.businessStarted,directory:first.directory,
+     directoryPolicy:first.directoryPolicy,testStarted:first.testStarted,reason:first.reason}:{}),
    ...(d.name==='desktop.run'?{id:first.id,progress:first.progress,verifiedThrough:first.verifiedThrough}:{} )};
   const result={provider:d.providerId,operationId,...first,
    ...(owner?.work&&first.dispatch!=='not_sent'&&!first.replay?{workRef:previous.workRef??operationId}:{})};

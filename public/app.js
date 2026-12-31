@@ -58,8 +58,7 @@ import {initTakeoverControls} from "./takeover-controls.js";
 import {initQueueControls} from './queue-controls.js';
 import {initRunners} from "./runners.js";
 import {initSshme,parseSshme,SSHME_COMMAND} from './sshme.js';
-import {initWorkConnections} from './work-connections.js';
-import {temporaryConnections} from './temporary-ssh.js';
+import {bindOnceLogin,temporaryConnections} from './temporary-ssh.js';
 import {createRestartController,isRestart,RESTART_COMMAND} from './restart.js';
 import { initSkills } from "./skills.js";
 // PI Coffee browser shell — controller. The browser is a view: conversations,
@@ -192,7 +191,7 @@ function rememberTask(id){navigation.adopt(id);if(id){sessionStorage.setItem(ACT
 let pendingOpenId = null, queuedPrompt = null, prepareNew = false;
 const textDrafts=createComposerDrafts();
 const temporaryVault=temporaryConnections();
-let temporaryPending,refreshWorkConnections;
+let temporaryPending,onceLoginEditor;
 // Only a private form can attach a single-use login. Composer text is opaque.
 let onceLogins;
 function currentLogins(){
@@ -214,7 +213,7 @@ function addOnceLogin(login){
   return true;
 }
 function refreshSshRetention(){
-  refreshWorkConnections?.();
+  onceLoginEditor?.refresh();
   const targets=currentLogins()?.targets??[];
   const list=$('#work-ssh-retention');
   list.hidden=!targets.length;
@@ -244,6 +243,7 @@ function maskConnectionFields(field) {
   field.setSelectionRange(cursor,cursor);
 }
 function cancelTemporary(){
+  onceLoginEditor?.reset();
   onceLogins=undefined;
   temporaryPending?.controller.abort();
   temporaryPending=undefined;
@@ -4512,6 +4512,7 @@ ui.prompt.addEventListener('keydown', (event) => {
 });
 $('#composer').addEventListener('submit', (event) => {
   event.preventDefault();
+  if(onceLoginEditor?.editing()){toast('请先附加或取消本次登录。');return;}
   if(temporaryPending){toast('正在核对临时 SSH 目标，请勿重复发送。');return;}
   if(maintenanceError){toast('发送已暂停，草稿已保留。');return;}
   if(uploads.some(u=>u.uncertain)){toast('请核对保存结果未知的附件，或移除后继续。');return;}
@@ -4572,7 +4573,7 @@ $('#composer').addEventListener('submit', (event) => {
     const editor=ui.prompt.value,wasStreaming=streaming;
     queuedPrompt={afterUpload:()=>current()&&opened&&binding===activeBindingEpoch&&recovery===activeRecoveryGeneration&&
       revision===promptEditRevision&&editor===ui.prompt.value&&wasStreaming===streaming&&
-      (!follow||sshmePanel.hasSession({activeId,user:currentUser}))};
+      (!follow||workspaceState?.capabilities?.sshmePlainInput&&currentTask()?.workspaceKind==='project'||sshmePanel.hasSession({activeId,user:currentUser}))};
     const pending=draftFiles;draftFiles=[];
     void uploadFiles(pending).then(()=>flushFirstPrompt());
     return;
@@ -4663,7 +4664,7 @@ async function reserveTemporary(split,draft,images,wireText,first) {
     if(current())toast('临时 SSH 目标未确认。消息未发送，请核对连接资料。');
   }finally{
     clearTimeout(timer);
-    if(temporaryPending===attempt)temporaryPending=undefined;
+    if(temporaryPending===attempt){temporaryPending=undefined;onceLoginEditor?.refresh();}
     if(!sent&&first&&current()&&!ui.prompt.value.includes(draft)){
       ui.prompt.value=[draft,ui.prompt.value].filter(Boolean).join('\n\n');
       autoGrow();refreshComposer();
@@ -4819,23 +4820,31 @@ const githubAccountManager=initGitHubAccounts({scope:()=>currentUser,onOpen:()=>
   const task=currentTask(),project=workspaceState?.projects.find(p=>p.id===task?.projectId);
   return workspaceState?.capabilities?.taskGitHubAccounts&&task?.workspaceKind==='project'&&!task.archived&&project&&projectForge(project)==='gitea'?{id:task.id,name:sessionTitle(sessions.find(s=>s.id===task.id)||{id:task.id}),githubAccountId:task.githubAccountId}:null;
 },bindTask:async(id,accountId)=>{if(activeId!==id)throw Error('当前对话已切换，请刷新后再操作');await workspaceApi({action:'github_task_bind',id,accountId});await loadWorkspace();},bind:async(projectId,accountId)=>{await workspaceApi({action:'github_bind',projectId,accountId});await loadWorkspace();}});
-refreshWorkConnections=initWorkConnections({
-  onOnce:addOnceLogin,
-  context:()=>workspaceState?.capabilities?.workConnections===true&&opened&&currentTask()?.workspaceKind==='project'&&!currentTask()?.archived?
-    {id:activeId,owner:currentUser,epoch:taskSelectionEpoch}:undefined,
-  onOpen:()=>{closeBrandMenu();closeSidebarOnMobile();}
+onceLoginEditor=bindOnceLogin({
+  attach:addOnceLogin,notify:toast,
+  scope:()=>{
+    const task=currentTask();
+    if(!connected||!opened||!historyReady||!activeId||task?.workspaceKind!=='project'||task.archived||
+       workspaceState?.capabilities?.workConnections!==true||takeoverBusy()||temporaryPending||queuedPrompt)return;
+    return JSON.stringify([currentUser,activeId,taskSelectionEpoch,activeBindingEpoch,connectionEpoch]);
+  }
 });
-initRunners({onOpen:()=>{closeBrandMenu();closeSidebarOnMobile();}});
+initRunners({
+ onOpen:()=>{closeBrandMenu();closeSidebarOnMobile();},
+ workContext:()=>activeId&&workspaceState?.capabilities?.workConnections===true&&currentTask()?.workspaceKind==='project'&&!currentTask()?.archived?
+  {id:activeId,owner:currentUser,epoch:taskSelectionEpoch}:undefined
+});
 function sendAssistance(prompt,context,requestId,relation){
-  const ordinary=context.followUp===true&&requestId===undefined&&!context.proof?.manifest&&!context.proof?.images?.length;
+  const ordinary=context.followUp===true&&requestId===undefined;
   if(sshmeSubmission||!ordinary&&(typeof requestId!=='string'||!requestId.startsWith('web-sshme-'))||typeof prompt!=='string'||!prompt.trim())return false;
   // Chromium ignores requestSubmit() inside a trusted form submission,
-  // even from its microtask checkpoint. This text already passed the normal
-  // composer checks. Dispatch once through the existing outbox.
+  // even from its microtask checkpoint. follow() just checked the draft
+  // and its full upload proof. Dispatch once through the ordinary outbox.
   if(ordinary&&context.plainInput===true){
-    if(attachments.length||uploads.length||draftFiles.length||filesAwaitingTransfer.length||temporaryPending)return false;
-    return submitPrompt(prompt,[],undefined,undefined,false,relation);
+    if(draftFiles.length||filesAwaitingTransfer.length||uploads.some(u=>u.state!=='done')||temporaryPending||currentLogins())return false;
+    return submitPrompt(prompt,attachments.slice(),undefined,undefined,false,relation);
   }
+  if(ordinary&&(context.proof?.manifest||context.proof?.images?.length||context.proof?.files?.length))return false;
   // Only the synchronous submit receives the prepared body. A blocked submit
   // leaves the original /sshme command in the composer, never plain text.
   const submission={prompt,requestId,draft:context.text,followUp:context.followUp===true,accepted:false};
@@ -4997,6 +5006,7 @@ document.addEventListener('keydown', (event) => {
     if (!ui.slash.classList.contains('hidden')) { ui.slash.classList.add('hidden'); return; }
     if ($('#diff-dialog').open) { closeDiffDialog(true); return; }
     if(document.querySelector('dialog[open]'))return; // Escape belongs to the open dialog, including queue and SSHME forms.
+    if(onceLoginEditor?.editing()){onceLoginEditor.cancel();return;}
     if (workspaceDetailOpen) { closeWorkspaceDetail(); return; }
     if(skillPanel.isOpen()){skillPanel.close();return;}
     if(searchOpen){setSearchOpen(false);$('#search-open').focus();return;}
