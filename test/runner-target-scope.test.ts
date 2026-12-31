@@ -215,10 +215,11 @@ it('keeps native preferences usable when an unrelated saved login inventory cann
  expect(a.received).toEqual([]);
 });
 
-it('keeps managed Windows and Linux choices readable by the rollback version',async()=>{
+it('preserves a native Windows preference when the rollback version edits Linux',async()=>{
  const a=await setup(await sandbox()),c=a.work('codex');
  const windows=await c.add('windows','conversation','windows');
- const linux=await c.add('linux');
+ const replacement=await c.add('replacement','conversation','windows');
+ const linux=await c.add('linux'),nextLinux=await c.add('next-linux');
  await c.begin();
  for(const [platform,target] of [['windows',windows],['linux',linux]]){
   expect(await c.choose({action:'set',scope:'conversation',platform,target})).toMatchObject({status:'verified'});
@@ -232,11 +233,19 @@ it('keeps managed Windows and Linux choices readable by the rollback version',as
  expect(choices).toEqual(expect.arrayContaining([{platform:'windows',target:windows},{platform:'linux',target:linux}]));
  expect(choices).toHaveLength(2);
  expect(nativeChoices).toEqual([{platform:'windows',native}]);
+ // The old writer only writes revision and managed choices.
+ const legacyWrite=(win:string,lin:string)=>writeFile(path,JSON.stringify({revision:randomUUID(),
+  choices:[{platform:'windows',target:win},{platform:'linux',target:lin}]}),{mode:0o600});
+ await legacyWrite(windows,nextLinux);
+ expect(await c.search('windows')).toMatchObject({native});
+ expect((await c.search('linux')).matches[0]).toMatchObject({target:nextLinux});
  await c.choose({action:'clear',scope:'conversation',platform:'linux'});
  expect(await c.search('windows')).toMatchObject({native});
  const after=JSON.parse(await readFile(path,'utf8'));
  expect(after.choices).toEqual([{platform:'windows',target:windows}]);
  expect(after.nativeChoices).toEqual([{platform:'windows',native}]);
+ await legacyWrite(replacement,nextLinux);
+ expect((await c.search('windows')).matches[0]).toMatchObject({target:replacement});
 });
 
 it('does not report a saved destination when writing the preference fails',async()=>{

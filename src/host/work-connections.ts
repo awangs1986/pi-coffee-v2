@@ -28,6 +28,22 @@ export function isNativeTarget(value:unknown):value is NativeTarget{
 }
 export type TestChoice={platform?:TestPlatform;native?:NativeTarget;target?:SavedKey|'testing'|'sshme';binding?:string;after?:number;job?:string;borrowId?:string};
 export type TestChoices={revision:string;choices:TestChoice[]};
+type NativeChoice={platform?:TestPlatform;native:NativeTarget};
+const nativeChoiceFile='native-targets.json';
+const choiceLimit=16384;
+function isNativeChoice(value:unknown):value is NativeChoice{
+ if(!value||typeof value!=='object'||Array.isArray(value))return false;
+ const {platform,native}=value as NativeChoice;
+ return (platform===undefined||platform==='windows'||platform==='linux')&&isNativeTarget(native)&&
+  Object.keys(value).every(key=>key==='platform'||key==='native');
+}
+function legacySlot(choices:TestChoice[],platform?:TestPlatform){
+ const slot=(purpose?:TestPlatform)=>{
+  const value=choices.find(c=>!c.job&&c.platform===purpose);
+  return value?[value.target,value.binding,value.after]:null;
+ };
+ return createHash('sha256').update(JSON.stringify([slot(),slot(platform)])).digest('hex');
+}
 export type ConnectionVersion=Readonly<{owner:symbol;sequence:number}>;
 export type ConnectionEpoch=Partial<Record<ConnectionScope,ConnectionVersion>>;
 export function connectionEpoch(stores:ConnectionStore[]):ConnectionEpoch{
@@ -129,14 +145,22 @@ export class WorkConnections {
    return {rows:rows.map(summary),cleanup:await pendingCleanup(folder,rows)};
   });
  }
+ private async recoverNativeChoices(folder:string,legacyChoices:TestChoice[]):Promise<NativeChoice[]>{
+  const raw=await privateFile(join(folder,nativeChoiceFile),choiceLimit);
+  if(raw===undefined)return [];
+  const rows=JSON.parse(raw) as {choice:NativeChoice;slot:string}[];
+  if(!Array.isArray(rows)||rows.some(row=>!row||!isNativeChoice(row.choice)||
+     typeof row.slot!=='string'||!/^[a-f0-9]{64}$/.test(row.slot))||
+     new Set(rows.map(row=>row.choice.platform)).size!==rows.length)throw changed();
+  return rows.filter(({choice,slot})=>slot===legacySlot(legacyChoices,choice.platform)).map(({choice})=>choice);
+ }
  private async readChoices(folder:string):Promise<TestChoices&{legacyChoices:TestChoice[]}>{
-  const raw=await privateFile(join(folder,'targets.json'),16384);
+  const raw=await privateFile(join(folder,'targets.json'),choiceLimit);
   if(raw===undefined)return {revision:'',choices:[],legacyChoices:[]};
-  const {revision,choices,nativeChoices=[]}=JSON.parse(raw);
+  const {revision,choices,nativeChoices}=JSON.parse(raw) as {revision:string;choices:TestChoice[];nativeChoices?:NativeChoice[]};
   if(typeof revision!=='string'||!/^[a-f0-9-]{36}$/.test(revision)||!Array.isArray(choices)||
-     !Array.isArray(nativeChoices)||new Set(nativeChoices.map(c=>c.platform)).size!==nativeChoices.length||
-     nativeChoices.some(c=>!isNativeTarget(c.native)||Object.keys(c).some(k=>k!=='platform'&&k!=='native')||
-      c.platform!==undefined&&c.platform!=='windows'&&c.platform!=='linux')||
+     nativeChoices!==undefined&&(!Array.isArray(nativeChoices)||!nativeChoices.every(isNativeChoice)||
+      new Set(nativeChoices.map(c=>c.platform)).size!==nativeChoices.length)||
      new Set(choices.map(c=>JSON.stringify([c.platform,c.job]))).size!==choices.length||choices.some(c=>
       c.platform!==undefined&&c.platform!=='windows'&&c.platform!=='linux'||
       c.job!==undefined&&(!c.platform||c.target!=='sshme'||typeof c.job!=='string'||!/^[a-zA-Z0-9_.-]{1,48}$/.test(c.job))||
@@ -146,11 +170,13 @@ export class WorkConnections {
       c.after!==undefined&&(c.target!==undefined||!Number.isSafeInteger(c.after)||c.after<1)||
       c.native!==undefined&&(!isNativeTarget(c.native)||c.target!==undefined||c.after!==undefined)||
       Object.keys(c).some(k=>!['platform','native','target','after','binding','job','borrowId'].includes(k))))throw changed();
-  // Older readers only inspect choices. Keep the managed choice underneath
-  // an independent override so a rollback restores the previous destination.
-  const overrides=new Set(nativeChoices.map(c=>c.platform));
-  return {revision,choices:[...choices.filter(c=>c.job||!overrides.has(c.platform)),...nativeChoices],
-   legacyChoices:choices.filter(c=>!c.native)};
+  const legacyChoices=choices.filter(c=>!c.native);
+  // The older writer strips top-level extensions. Recover only overrides
+  // whose corresponding managed choice and default it has left alone.
+  const independent=nativeChoices??(legacyChoices.length===choices.length?
+   await this.recoverNativeChoices(folder,legacyChoices):[]);
+  const overrides=new Set(independent.map(c=>c.platform));
+  return {revision,choices:[...choices.filter(c=>c.job||!overrides.has(c.platform)),...independent],legacyChoices};
  }
  testChoices(project:string){
   return this.serial(async()=>{
@@ -166,12 +192,19 @@ export class WorkConnections {
    await mkdir(folder,{recursive:true,mode:0o700});
    if(this.retired||!current())throw Error('binding_changed');
    const revision=randomUUID();
-   const nativeChoices=choices.filter(c=>c.native);
+   const nativeChoices=choices.filter(isNativeChoice);
    const legacyChoices=choices.flatMap(c=>c.native?
     before.legacyChoices.filter(old=>!old.job&&old.platform===c.platform):[c]);
-   const data=JSON.stringify({revision,choices:legacyChoices,...(nativeChoices.length?{nativeChoices}:{})});
-   if(Buffer.byteLength(data)>16384)throw changed();
+   const data=JSON.stringify({revision,choices:legacyChoices,nativeChoices});
+   const recovery=JSON.stringify(nativeChoices.map(choice=>({choice,slot:legacySlot(legacyChoices,choice.platform)})));
+   if(Buffer.byteLength(data)>choiceLimit||Buffer.byteLength(recovery)>choiceLimit)throw changed();
+   const backup=join(folder,nativeChoiceFile);
+   const hasBackup=nativeChoices.length>0||!!await lstat(backup).catch(missing);
+   if(this.retired||!current())throw Error('binding_changed');
+   // Publish the authoritative decision first. Report a verified save only
+   // after the compatibility copy is durable too.
    await this.atomic(join(folder,'targets.json'),data);
+   if(hasBackup)await this.atomic(backup,recovery);
    return revision;
   });
  }
