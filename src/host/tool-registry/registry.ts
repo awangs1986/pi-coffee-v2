@@ -170,7 +170,10 @@ export class ToolRegistry {
   const limit=Number(input.limit??3);
   const ranked=this.rank(input.query,active);
   for(const {d} of ranked){
-   const handle=randomBytes(24).toString('base64url');
+   // Pi has a generic call tool. Distinguish local reads on transport loss
+   // without keeping a second handle map. Authorization still uses the full key.
+   const localRead=d.effect==='read'&&(d.name==='runner.inspect'||d.name==='desktop.status');
+   const handle=(localRead?'read.':'')+randomBytes(24).toString('base64url');
    const match:Match={name:d.name,description:d.description,inputSchema:structuredClone(d.inputSchema),effect:d.effect,availability:'unverified',requires:[...d.requires??[]],handle};
    if(Buffer.byteLength(JSON.stringify({...result,matches:[...result.matches,match]}))>8192){
     if(!result.matches.length)return {...result,reason:'narrow_query',next:'Search for an individual action in '+d.name.split('.')[0]};

@@ -16,7 +16,7 @@ async function modelReceipt(tool:string,args:object,reply:object){
  return JSON.parse(content.text);
 }
 
-it.each(['target_changed','target_unavailable'])('keeps independent SSH available after a new managed lookup returns %s',async reason=>{
+it.each(['target_changed','target_unavailable','selection_unavailable','selection_storage_failed'])('keeps independent SSH available after a new managed lookup returns %s',async reason=>{
  const reply={...refusal,reason,next:'Keep the intended target.'};
  const receipt=await modelReceipt('search',lookup,reply);
  expect(receipt).toMatchObject({...refusal,reason});

@@ -77,6 +77,11 @@ function resource(turn:Turn|undefined,id:string){
 function testPurpose(platform?:TestPlatform,work?:WorkReference):TestPlatform|undefined{
  return platform??(work?.platform==='windows'||work?.platform==='linux'?work.platform:undefined);
 }
+// Ambiguous history cannot choose a continuation. An independent GUI
+// target is bound by the current login, never by a history lookup.
+function needsChoice(round:Turn,resource?:Resource){
+ return round.needsChoice&&!resource?.target?.nativeDesktop;
+}
 function nativeDesktopTesting(round:Turn){
  // An admitted loan or an already requested native GUI test keeps its
  // purpose for this request, including a resumed native goal.
@@ -623,7 +628,7 @@ export class CoffeeTools {
     await this.stopDesktop(scope,task,previous,turn.lease,true);
     if(this.state(scope,task).unknown)return refused('desktop_stop_unconfirmed');
     if(signal.aborted||turn.cancel.signal.aborted||turn.desktop!==previous||ch.turn!==round||
-       round.settling||round.needsChoice||round.resources.get(turn.origin)!==turn)return refused('binding_changed');
+       round.settling||needsChoice(round,turn)||round.resources.get(turn.origin)!==turn)return refused('binding_changed');
     if(!this.permissions(round).desktop)return refused('provider_unavailable');
     const next=turn.installDesktop?.();
     if(!next)return refused('provider_unavailable');
@@ -1012,7 +1017,7 @@ export class CoffeeTools {
     }
     turn.desktopCancel=new AbortController();
     const signal=AbortSignal.any([turn.cancel.signal,turn.desktopCancel.signal]);
-    const attached=()=>ch.turn===round&&!round.preparationFailure&&!round.needsChoice&&round.resources.get(origin)===turn&&!signal.aborted;
+    const attached=()=>ch.turn===round&&!round.preparationFailure&&!needsChoice(round,turn)&&round.resources.get(origin)===turn&&!signal.aborted;
     const valid=async()=>attached()&&(!saved||active()&&ch.provider?.savedWindows===true)&&await b.current()&&
      await selected.valid()&&(grant.current===selected.valid||await grant.current())&&
      (!personal||round.personalRequest!=='test'||!!b.manager&&!await b.manager.testingRestriction(task,'personal'))&&attached()&&
@@ -1348,10 +1353,6 @@ export class CoffeeTools {
    let job:string|undefined,borrowId:string|undefined;
    let equivalent:Active['equivalent'];
    let turn:Resource,work:WorkReference|undefined,route:WorkRoute,selectedBy:Active['selectedBy'];
-   // Only a later user turn can clarify ambiguous work. A model-supplied
-   // selector or an earlier handle cannot replace that clarification.
-   if(round.needsChoice)return json(res,200,{...refused('ambiguous_work'),status:'needs_decision',matches:[],
-     next:'Ask which work to continue and wait for the next user turn.'});
    if(tool==='desktop.ssh'||tool==='search'&&args?.query==='desktop.ssh'){
     const decline=(reason:string)=>json(res,200,{...refused(reason),matches:[]});
     if(!open()||!await ch.binding.current()||!open())return decline('binding_changed');
@@ -1399,6 +1400,11 @@ export class CoffeeTools {
     catch{login.target.endPersonalTurn();return json(res,200,refused('binding_changed'));}
     return json(res,200,{status:'prepared',dispatch:'not_sent',target:login.key,canReplay:false});
    }
+   if(round.needsChoice){
+    const origin=tool==='search'?args?.target:ch.registry.selection(args?.handle)?.route.origin;
+    if(needsChoice(round,round.resources.get(origin)))return json(res,200,{...refused('ambiguous_work'),status:'needs_decision',matches:[],
+     next:'Ask which work to continue before resuming it.'});
+   }
    if(tool==='search'&&args?.query==='runner.select'||tool!=='search'&&ch.registry.describe(args?.handle,round.id)?.name==='runner.select'){
     const entries=this.targetStores(ch,round);
     if(!entries)return json(res,200,{...refused('selection_unavailable'),matches:[]});
@@ -1438,7 +1444,7 @@ export class CoffeeTools {
       const {target,name,platform,host,port,username}=row;
       return name?{target,name,platform,scope}:{target,host,port,username,platform};
      })}));
-    if(args.intent!=='maintain')await round.prepareProject?.();
+    if(args.intent!=='maintain'&&!round.resources.get(args.target as TemporaryKey)?.target?.nativeDesktop)await round.prepareProject?.();
     if(!open())return json(res,200,{...refused('binding_changed'),matches:[]});
     // Only a stable saved version may narrow a continuation. T labels
     // resolve against this submission for new operations only.
@@ -1588,7 +1594,7 @@ export class CoffeeTools {
    const personal=turn.origin==='sshme';
    const namedSSH=turn.origin!=='testing'&&!personal;
    const scopedChoice=selectedBy==='conversation'||selectedBy==='project'||selectedBy==='account'||selectedBy==='borrow';
-   const attached=()=>open()&&!round.needsChoice&&(!scopedChoice||!!round.connectionEpoch)&&
+   const attached=()=>open()&&!needsChoice(round,turn)&&(!scopedChoice||!!round.connectionEpoch)&&
     round.resources.get(turn.origin)===turn&&!turn.cancel.signal.aborted;
    const loanCurrent=async()=>{
     if(!borrowId)return true;

@@ -5,11 +5,12 @@ import {createServer} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import {homedir,tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {describe,expect,it,onTestFinished} from 'vitest';
+import {describe,expect,it,onTestFinished,vi} from 'vitest';
 import {resolveAuthorizedWindowsTurn} from '../src/host/desktop-authority.js';
 import {R16} from '../src/host/desktop-artifacts.js';
 import {createR16Provider} from '../src/host/desktop-r16.js';
 import {RunnerManager} from '../src/host/runners.js';
+import * as operations from '../src/host/tool-registry/operations.js';
 import {CoffeeTools} from '../src/host/tool-registry/service.js';
 import {r16Fixture} from './fixtures/r16-channel.js';
 import {throughWorkTools} from './fixtures/work-tool-bridge.js';
@@ -228,6 +229,11 @@ describe.skipIf(!assets)('native SSH desktop handoff',()=>{
     expect((await invoke('search',{query:'desktop.ssh',...selectors})).report)
      .toMatchObject({reason:'invalid_query',dispatch:'not_sent'});
    }
+   // An unrelated ambiguous continuation must not capture an explicit GUI handoff.
+   const history=vi.spyOn(operations,'continuationChoices').mockResolvedValueOnce(
+    ['one','two'].map(workRef=>({workRef,origin:'testing',intent:'test',name:'runner.exec',target:'other',pending:null})));
+   const resume=()=>invoke('search',{query:'runner.exec',resume:'auto'});
+   try{expect((await resume()).report.reason).toBe('ambiguous_work');}finally{history.mockRestore();}
    const hint=(await invoke('search',{query:'desktop.ssh'})).report;
    expect(hint.next).toContain('PI_COFFEE_DESKTOP_LOGIN_CLI');
    const child=spawn(process.execPath,['dist/src/host/tool-registry/desktop-ssh.js','independent.invalid','ops','2202','--password-stdin'],
@@ -258,9 +264,10 @@ describe.skipIf(!assets)('native SSH desktop handoff',()=>{
    expect(probes).toEqual(['independent.invalid','independent.invalid']);
    expect(contexts).toMatchObject([{target:{domain:'saved'},mode:'control'}]);
    expect(sent.filter(m=>m.name==='run')).toHaveLength(1);
-   expect((await invoke('search',{query:'connections'})).report.connections).toEqual([]);
+   expect((await resume()).report.reason).toBe('ambiguous_work');
    await tools.settle('scope','task');
    await tools.begin('scope','task','continue','web-after');
+   expect((await invoke('search',{query:'connections'})).report.connections).toEqual([]);
    expect((await inspect('Notepad')).report.dispatch).toBe('not_sent');
    expect((await find('desktop.inspect')).matches).toEqual([]);
   });

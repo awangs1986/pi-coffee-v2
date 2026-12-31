@@ -23,7 +23,9 @@ async function status(){
 }
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
  status().then(value=>console.log(JSON.stringify(value))).catch(()=>{
-  console.error('Original target and receipt unavailable. Do not switch machines, retry input or use shell GUI control.');
+  console.error(process.argv[3]&&process.argv[3]!=='test'
+   ?'Original receipt unavailable. Never replay uncertain actions.'
+   :'Lookup unavailable. No remote operation sent. Use independent SSH for a new authorized explicit target.');
   process.exitCode=1;
  });
 }
