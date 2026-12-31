@@ -1,11 +1,12 @@
+import { t } from './i18n.js';
 // Browser-only presentation. All task operations still go through app.js.
 import {attentionOf} from './sidebar.js';
 
 const suggestions = [
-  ['修复一个线上问题','从报错堆栈定位到具体提交','帮我定位以下报错的原因并给出修复方案。','M5 12h14M12 12v9M7 8l-3-3m13 3 3-3M5 13H2m17 0h3M6 18l-3 3m15-3 3 3M9 6V5a3 3 0 0 1 6 0v1M5 14a7 7 0 0 0 14 0v-2a7 7 0 0 0-14 0z'],
-  ['为模块补充测试','覆盖边界条件和异常路径','请为这个模块补充测试，覆盖边界条件和异常路径。','M9 3h6M10 3v7L4 20q0 1 1 1h14q1 0 1-1l-6-10V3M8 14h8'],
-  ['解释一段陌生代码','梳理调用链与数据流','帮我梳理这段代码的调用链和数据流。','M16 20H4V3h10l5 5v4M14 3v6h5M18 18l4 4M18 15a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0'],
-  ['审查一个 Pull Request','按项目规范逐条给出意见','请按项目规范审查这个 Pull Request，指出问题和相应的文件与行号。','M5 8v8m0-8a2.5 2.5 0 1 1 0-5 2.5 2.5 0 0 1 0 5m0 8a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5m14 0a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5V9q0-4-4-4h-4m3-3-3 3 3 3']
+  ['suggestion.fix','修复一个线上问题','从报错堆栈定位到具体提交','帮我定位以下报错的原因并给出修复方案。','M5 12h14M12 12v9M7 8l-3-3m13 3 3-3M5 13H2m17 0h3M6 18l-3 3m15-3 3 3M9 6V5a3 3 0 0 1 6 0v1M5 14a7 7 0 0 0 14 0v-2a7 7 0 0 0-14 0z'],
+  ['suggestion.test','为模块补充测试','覆盖边界条件和异常路径','请为这个模块补充测试，覆盖边界条件和异常路径。','M9 3h6M10 3v7L4 20q0 1 1 1h14q1 0 1-1l-6-10V3M8 14h8'],
+  ['suggestion.explain','解释一段陌生代码','梳理调用链与数据流','帮我梳理这段代码的调用链和数据流。','M16 20H4V3h10l5 5v4M14 3v6h5M18 18l4 4M18 15a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0'],
+  ['suggestion.review','审查一个 Pull Request','按项目规范逐条给出意见','请按项目规范审查这个 Pull Request，指出问题和相应的文件与行号。','M5 8v8m0-8a2.5 2.5 0 1 1 0-5 2.5 2.5 0 0 1 0 5m0 8a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5m14 0a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5V9q0-4-4-4h-4m3-3-3 3 3 3']
 ];
 const $ = selector => document.querySelector(selector);
 function part(tag, text, className) {
@@ -17,14 +18,14 @@ function part(tag, text, className) {
 
 export function welcomeHeading(name) {
   const hour=new Date().getHours();
-  const greeting=hour<6?'夜深了':hour<11?'早上好':hour<14?'中午好':hour<18?'下午好':'晚上好';
+  const greeting=hour<6?t("greeting.late","夜深了"):hour<11?t("greeting.morning","早上好"):hour<14?t("greeting.noon","中午好"):hour<18?t("greeting.afternoon","下午好"):t("greeting.evening","晚上好");
   const hero=part('div','','hero welcome');
   hero.id='hero';
   const art=part('img','');art.src='/login-coffee-maid-chibi.webp';art.alt='';
   const copy=part('div','','welcome-copy');
-  copy.append(part('span','咖啡煮好了，今天也一起写点好代码吧。','coffee-note'),
-    part('h1',name?greeting+'，'+name:greeting),
-    part('p','让 PI Coffee 处理编程任务、回答问题，或者协调多个子代理。'),
+  copy.append(part('span',t("welcome.coffee","咖啡煮好了，今天也一起写点好代码吧。"),'coffee-note'),
+    part('h1',name?t('greeting.named','{greeting}，{name}',{greeting,name}):greeting),
+    part('p',t("welcome.intro","让 PI Coffee 处理编程任务、回答问题，或者协调多个子代理。")),
     part('div','','chips'));
   hero.append(art,copy);
   return hero;
@@ -34,13 +35,18 @@ export function setupWorkbench({prompt, onFilter, onOpen, applyTheme, closeMenu,
   let filter='all';
   const toolbar=$('#session-filters');
   const active=$('#welcome-active');
+  const updateLabels = [];
+  document.addEventListener('pi-coffee:languagechange',()=>{delete active.dataset.signature; for (const update of updateLabels) update();});
   const suggestionBox=$('#suggestions');
-  for(const [title,sub,text,path] of suggestions){
+  for(const [key,title,sub,text,path] of suggestions){
     const button=part('button','');button.type='button';button.dataset.suggestion=title;
     const icon=document.createElementNS('http://www.w3.org/2000/svg','svg');
     icon.setAttribute('viewBox','0 0 24 24');icon.setAttribute('aria-hidden','true');
     const drawing=document.createElementNS(icon.namespaceURI,'path');drawing.setAttribute('d',path);icon.append(drawing);
-    button.append(icon,part('span',title),part('small',sub));
+    const label=part('span',''), description=part('small','');
+    const update=()=>{label.textContent=t(key+'.title',title);description.textContent=t(key+'.description',sub);};
+    update(); updateLabels.push(update);
+    button.append(icon,label,description);
     button.onclick=()=>{
       if(prompt.disabled)return;
       if(!prompt.value.includes(text)){
@@ -126,13 +132,13 @@ export function setupWorkbench({prompt, onFilter, onOpen, applyTheme, closeMenu,
       if(active.dataset.signature!==signature||!active.firstChild){
         active.dataset.signature=signature;
         active.hidden=!rows.length;
-        active.replaceChildren(part('h2','进行中'));
+        active.replaceChildren(part('h2',t("welcome.inProgress","进行中")));
         const list=part('div','','welcome-list');
         for(const row of rows){
           const waiting=attentionOf(row)==='waiting',group=groupName(row);
           const button=part('button','');button.type='button';
           button.append(waiting?part('span','?','welcome-question'):runningIcon(),
-            part('span',title(row)),part('small',(waiting?'等你回答':'运行中')+(group?' · '+group:'')),part('span','›'));
+            part('span',title(row)),part('small',(waiting?t("welcome.waiting","等你回答"):t("common.running","运行中"))+(group?' · '+group:'')),part('span','›'));
           button.onclick=()=>onOpen(row.id);list.append(button);
         }
         active.append(list);
@@ -161,14 +167,15 @@ export function setupPreferences(){
     for(const tip of document.querySelectorAll('[data-send-label]'))tip.textContent=mod?'Ctrl / ⌘ ↵':'↵';
     for(const tip of document.querySelectorAll('[data-break-label]'))tip.textContent=mod?'↵':'⇧↵';
     $('#send').setAttribute('aria-keyshortcuts',mod?'Control+Enter Meta+Enter':'Enter');
-    $('#notify-status').textContent=!supported?'此浏览器不支持通知':Notification.permission==='denied'?'浏览器已阻止通知':'任务完成或需要回答时';
+    $('#notify-status').textContent=!supported?t("preferences.noNotifications","此浏览器不支持通知"):Notification.permission==='denied'?t("preferences.notificationsBlocked","浏览器已阻止通知"):t("preferences.notificationEvents","任务完成或需要回答时");
   }
   function save(){
     apply();
     try{localStorage.setItem(key,JSON.stringify({density:density.value,send:send.value,fold:fold.checked,notify:notify.checked}));}
-    catch{$('#preference-scope').textContent='浏览器存储不可用，更改仅在本页生效。';}
+    catch{$('#preference-scope').textContent=t("preferences.storageUnavailable","浏览器存储不可用，更改仅在本页生效。");}
   }
   apply();
+  document.addEventListener('pi-coffee:languagechange',apply);
   for(const ctrl of [density,send,fold])ctrl.onchange=save;
   notify.onchange=async()=>{
     if(notify.checked&&!allowed()){
@@ -187,7 +194,7 @@ export function setupPreferences(){
 // Search the already rendered task. Never wake another agent or open hidden histories.
 export function appendLoadedMatches({list,thread,files,query,category,open,review}){
   const messages=category==='messages';
-  const label=messages?'本对话已加载的消息':'本对话已加载的文件和改动';
+  const label=messages?t("search.loadedMessages","本对话已加载的消息"):t("search.loadedFiles","本对话已加载的文件和改动");
   list.append(part('li',label,'search-group'));
   function add(text,target,type){
     const start=text.toLowerCase().indexOf(query);
@@ -209,14 +216,14 @@ export function appendLoadedMatches({list,thread,files,query,category,open,revie
   if(messages){
     for(const node of thread.querySelectorAll('.msg.user,.msg.assistant')){
       const text=(node.querySelector('.body,.bubble')||node).textContent.trim();
-      if(text)add(text,jump(node),node.classList.contains('user')?'我':'Agent');
+      if(text)add(text,jump(node),node.classList.contains('user')?t("search.me","我"):'Agent');
     }
   }else{
-    for(const file of files)add(file.path,()=>{open();review(file.path);},'改动');
+    for(const file of files)add(file.path,()=>{open();review(file.path);},t("workspace.changes","改动"));
     for(const node of thread.querySelectorAll('a[data-workspace-path],a[data-delivery-path],a[data-document-path]')){
       const name=node.dataset.workspacePath||node.dataset.deliveryPath||node.dataset.documentPath;
-      if(name)add(name,jump(node),'文件');
+      if(name)add(name,jump(node),t("search.file","文件"));
     }
   }
-  if(!list.querySelector('button'))list.append(part('li','未找到匹配内容','empty-list'));
+  if(!list.querySelector('button'))list.append(part('li',t("search.noLoadedMatch","未找到匹配内容"),'empty-list'));
 }
