@@ -4829,7 +4829,11 @@ onceLoginEditor=bindOnceLogin({
     return JSON.stringify([currentUser,activeId,taskSelectionEpoch,activeBindingEpoch,connectionEpoch]);
   }
 });
-initRunners({onOpen:()=>{closeBrandMenu();closeSidebarOnMobile();}});
+initRunners({
+ onOpen:()=>{closeBrandMenu();closeSidebarOnMobile();},
+ workContext:()=>activeId&&workspaceState?.capabilities?.workConnections===true&&currentTask()?.workspaceKind==='project'&&!currentTask()?.archived?
+  {id:activeId,owner:currentUser,epoch:taskSelectionEpoch}:undefined
+});
 function sendAssistance(prompt,context,requestId,relation){
   const ordinary=context.followUp===true&&requestId===undefined;
   if(sshmeSubmission||!ordinary&&(typeof requestId!=='string'||!requestId.startsWith('web-sshme-'))||typeof prompt!=='string'||!prompt.trim())return false;

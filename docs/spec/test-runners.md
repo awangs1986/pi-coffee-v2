@@ -4,6 +4,9 @@ Work uses the [selected remote test machine](../adr/0025-test-targets.md)
 and its [authorized login](../adr/0026-remote-access.md). Use the key button
 in the composer for a private, one-use login. Removing the Work connection
 editor preserves saved connections, dedicated test settings and SSHME.
+In an existing Work, open **远程计算机 · 测试服务器** and expand
+**已保存的 SSH 凭据** to revoke a previous login or update its password.
+The list follows the current Work's conversation, project and account access.
 
 ## Same-machine recovery
 
@@ -19,11 +22,15 @@ failure reports the phase and reason. When the business command is known not
 to have started, the Agent can use `runner.exec` with `workdir: "login"` on
 that same binding to locate a suitable test directory. Confirm the project,
 revision, edits, permissions and dependencies, then explicitly enter that
-directory in the remote command. Keep the user's saved settings intact.
+directory in the remote command. If the user names a directory, pass its
+absolute path as `workdir`. A failure to create or enter that directory
+ends the operation. Ask before using a different path. Keep the user's
+saved settings intact.
 No suitable location means stop. Connection probes, maintenance, transfers
 and staged input verification use their own locations.
 
 `dispatch` describes the remote request. `businessStarted` reports
 `not_started`, `started` or `unknown`. `testStarted` only reports observed
 test cases. Creating a directory can precede a command that never starts.
-Unknown results require checking the original operation and must not be replayed.
+The original operation keeps evidence of a confirmed launch even if its
+result is unknown. Check that operation and do not replay it.

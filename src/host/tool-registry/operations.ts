@@ -111,7 +111,17 @@ function startFacts(db:DatabaseSync,id:string){
 export async function reserveOperation(owner:OperationOwner,active:Active,name:string,args:Params,operationId:string){
  const request=digest(owner.scope,owner.task,owner.requestId);
  const target=digest(owner.generation,owner.engine,active.target);
- const intent=name==='runner.exec'&&!args.inputs?digest(name,args.environment,args.command):digest(name,args);
+ const commandIntent=name==='runner.exec'&&!args.inputs?digest(name,args.environment,args.command):undefined;
+ // Released clients only supported the configured directory. Retain that
+ // receipt identity and give explicit paths and login mode their own keys.
+ const intent=commandIntent?
+  args.workdir&&args.workdir!=='configured'?commandIntent+':'+digest(args.workdir):commandIntent:
+  digest(name,args);
+ // A confirmed result belongs to its directory. An unresolved run of the
+ // same command still blocks a retry in another directory, including old receipts.
+ const matchesIntent=(row:Record<string,unknown>)=>row.intent===intent||
+  !!commandIntent&&row.status==='effect_unknown'&&typeof row.intent==='string'&&
+   (row.intent===commandIntent||row.intent.startsWith(commandIntent+':'));
  const turn=digest(owner.work?.round??active.turn,owner.clientInstance);
  const rpc=active.callId?digest(owner.engine==='codex'?turn:'pi',active.callId):null;
  const db=await openReceiptStore(owner.root,'tools');
@@ -142,7 +152,7 @@ export async function reserveOperation(owner:OperationOwner,active:Active,name:s
   const member=(value:unknown)=>typeof value==='string'&&value.split('/',1)[0]===group;
   // A newly started native goal can run the same suite again after a
   // confirmed exit. Reconnecting an RPC client is not a new goal turn.
-  const prior=records.find(row=>rpc&&row.rpc===rpc)??records.find(row=>row.intent===intent&&
+  const prior=records.find(row=>rpc&&row.rpc===rpc)??records.find(row=>matchesIntent(row)&&
    !(name==='runner.exec'&&route?.group&&member(row.round)&&row.round!==stamp&&
      row.target===target&&row.purpose===route.intent&&(row.status==='verified'||row.status==='error'))&&
    !(route&&member(row.round)&&row.origin&&row.origin!==route.origin&&row.target!==target&&
@@ -188,20 +198,28 @@ export async function reserveOperation(owner:OperationOwner,active:Active,name:s
 
 export async function settleOperation(owner:OperationOwner,operationId:string,result:Params){
  const dispatch=result.dispatch;
- if(dispatch!=='sent'&&dispatch!=='not_sent')return;
  const status=String(result.status);
- if(!['verified','delivered','error','refused'].includes(status))return;
+ const finished=(dispatch==='sent'||dispatch==='not_sent')&&['verified','delivered','error','refused'].includes(status);
+ const observedStart=dispatch==='unknown'&&result.businessStarted==='started';
+ if(!finished&&!observedStart)return;
  const db=await openReceiptStore(owner.root,'tools');
  try{
   db.exec('PRAGMA synchronous=FULL');
   db.exec('BEGIN IMMEDIATE');
-  const changed=db.prepare("UPDATE dispatch SET status=?,dispatch=? WHERE operationId=? AND request=? AND status='effect_unknown'")
-   .run(status,dispatch,operationId,digest(owner.scope,owner.task,owner.requestId)).changes;
-  if(changed&&typeof result.businessStarted==='string'&&['started','not_started'].includes(result.businessStarted)){
+  const request=digest(owner.scope,owner.task,owner.requestId);
+  const pending="operationId=? AND request=? AND status='effect_unknown'";
+  const changed=finished?db.prepare("UPDATE dispatch SET status=?,dispatch=? WHERE "+pending)
+   .run(status,String(dispatch),operationId,request).changes:0;
+  const confirmed=observedStart&&db.prepare("SELECT 1 FROM dispatch WHERE "+pending).get(operationId,request);
+  if((changed||confirmed)&&(result.businessStarted==='started'||result.businessStarted==='not_started')){
    db.exec(`CREATE TABLE IF NOT EXISTS runner_start(operationId TEXT PRIMARY KEY,phase TEXT,
      businessStarted TEXT,directory TEXT,reason TEXT,testStarted INTEGER)`);
    const label=(value:unknown)=>typeof value==='string'&&/^[a-z_]{1,40}$/.test(value)?value:null;
-   db.prepare('INSERT INTO runner_start VALUES (?,?,?,?,?,?)').run(operationId,label(result.phase),
+   db.prepare(`INSERT INTO runner_start VALUES (?,?,?,?,?,?)
+    ON CONFLICT(operationId) DO UPDATE SET phase=excluded.phase, businessStarted=excluded.businessStarted,
+      directory=COALESCE(excluded.directory,runner_start.directory), reason=excluded.reason,
+      testStarted=COALESCE(excluded.testStarted,runner_start.testStarted)
+    WHERE runner_start.businessStarted<>'started' OR excluded.businessStarted='started'`).run(operationId,label(result.phase),
     result.businessStarted,label(result.directory),label(result.reason),typeof result.testStarted==='boolean'?Number(result.testStarted):null);
   }
   if(changed&&dispatch==='sent'&&(result.testStarted===true||status==='verified'))
@@ -286,7 +304,7 @@ export async function reconcileDesktop(root:string,scope:string,task:string,gene
 
 // Recovery must account for every unresolved dispatch, not just the first
 // page of recent work. A legacy or stale row cannot prove independence.
-export async function pendingWork(ctx:WorkContext,total:number){
+export async function pendingWork(ctx:WorkContext,total:number,operationId?:string){
  const db=await openReceiptStore(ctx.root,'tools',true);
  try{
   const rows=db.prepare(`SELECT w.origin,w.intent,w.name,w.ref AS workRef,d.target,d.operationId AS pending
@@ -294,6 +312,12 @@ export async function pendingWork(ctx:WorkContext,total:number){
    WHERE o.owner=? AND d.status='effect_unknown'
     AND w.context=CASE WHEN w.intent='maintain' THEN ? ELSE ? END ORDER BY d.rowid`)
    .all(digest(ctx.scope,ctx.task),contextId({...ctx,projectRevision:undefined}),contextId(ctx));
-  if(rows.length===total)return rows as unknown as WorkReference[];
+  if(rows.length!==total)return;
+  const pending=rows as unknown as (WorkReference&{start?:ReturnType<typeof startFacts>})[];
+  // Expose launch facts only for the requested operation in this Work.
+  // The status reader must still validate the original login and target.
+  const original=operationId&&pending.find(row=>row.pending===operationId&&row.name==='runner.exec');
+  if(original)original.start=startFacts(db,operationId);
+  return pending;
  }finally{db.close();}
 }

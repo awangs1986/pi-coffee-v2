@@ -1189,11 +1189,11 @@ export class CoffeeTools {
    if(unknown||row.revoked||row.revoking||row.inFlight||!open())return denied('receipt_unavailable');
    const revision=row.revision;
    const ctx={root,scope,task,generation,engine,projectIdentity,projectRevision:round.project?.revision};
-   const pending=row.unresolved?await pendingWork(ctx,row.unresolved).catch(()=>undefined):[];
+   const pending=row.unresolved?await pendingWork(ctx,row.unresolved,operationId).catch(()=>undefined):[];
    if(!pending)return denied('receipt_unavailable');
    const original=pending.find(r=>r.origin===origin&&(!operationId||r.pending===operationId));
    if(operationId&&!original&&pending.some(r=>r.pending===operationId))return denied('receipt_unavailable');
-   const reconcile=(ref:WorkReference)=>json(res,200,{status:'refused',reason:'reconcile_required',origin,operationId:ref.pending,
+   const reconcile=(ref:typeof pending[number])=>json(res,200,{...ref.start,status:'refused',reason:'reconcile_required',origin,operationId:ref.pending,
     workRef:ref.workRef,dispatch:'unknown',canReplay:false,gui:false,
     next:'Check only the original operation on the original machine. Never repeat it or switch targets.'});
    // A fresh native turn intentionally starts without device resources.

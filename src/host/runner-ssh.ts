@@ -7,9 +7,15 @@ import {resolve} from 'node:path';
 import type {Writable} from 'node:stream';
 import type {Runner} from './runners.js';
 import {runnerStart,type StartEvidence} from './runner-start.js';
-export type RunnerOperation=({kind:'test';environment?:'windows'|'wsl';requireKnownHost?:true}|{kind:'exec';command:string;workdir?:'login'|'configured';reportStart?:true;inputPrefix?:number;requireKnownHost?:true;localSendInput?:Buffer;desktopSetup?:boolean;desktopInput?:Buffer;desktopTimeoutMs?:number;checkDesktop?:boolean;environment?:'windows'|'wsl'}|{kind:'upload';local:string;requireKnownHost?:true;desktopSetup?:boolean;desktopTimeoutMs?:number;remote:string}|{kind:'download';local:string;remote:string})&{signal?:AbortSignal;singleFile?:boolean};
+export type RunnerOperation=({kind:'test';environment?:'windows'|'wsl';requireKnownHost?:true}|{kind:'exec';command:string;workdir?:string;reportStart?:true;inputPrefix?:number;requireKnownHost?:true;localSendInput?:Buffer;desktopSetup?:boolean;desktopInput?:Buffer;desktopTimeoutMs?:number;checkDesktop?:boolean;environment?:'windows'|'wsl'}|{kind:'upload';local:string;requireKnownHost?:true;desktopSetup?:boolean;desktopTimeoutMs?:number;remote:string}|{kind:'download';local:string;remote:string})&{signal?:AbortSignal;singleFile?:boolean};
 export interface RunnerResult {code:number;stdout:string;stderr:string;execution?:StartEvidence;}
 const sh=(s:string)=>"'"+s.replaceAll("'","'\\''")+"'";
+export function validRunnerDirectory(path:string,environment:'windows'|'posix'|'wsl'){
+ if(!path||path.length>1024||/[\x00-\x1f\x7f]/.test(path))return false;
+ const posix=path.startsWith('/');
+ const windows=/^(?:[a-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/i.test(path);
+ return environment==='windows'?windows:environment==='posix'?posix:posix||windows;
+}
 // The outer cmd resolves a PATH entry or an absolute fallback, never a bare
 // executable from the working directory. Probe before sending the payload.
 // An exit from the payload (even nonzero) is final, not a reason to try again.
@@ -37,9 +43,12 @@ export function runnerInvocation(runner:Runner,knownHosts:string,operation:Runne
  // command can also explicitly choose the same account's login directory.
  const op=operation.kind==='exec'?operation:undefined;
  const offset=op?.inputPrefix??0;
- const dir=op&&!offset&&!op.desktopSetup&&!op.localSendInput&&op.workdir!=='login'?runner.workdir:'';
- const launch=op&&(dir||offset||useWsl||op.reportStart)
-  ?runnerStart(dir,!!offset):undefined;
+ const explicit=op?.workdir&&op.workdir!=='configured'&&op.workdir!=='login'?op.workdir:undefined;
+ if(explicit&&!validRunnerDirectory(explicit,useWsl?'wsl':runner.platform==='windows'?'windows':'posix'))
+  throw Error('Invalid remote working directory');
+ const dir=op&&!offset&&!op.desktopSetup&&!op.localSendInput&&op.workdir!=='login'?explicit??runner.workdir:'';
+ const wslPath=useWsl&&!!explicit?.startsWith('/');
+ const launch=op&&(dir||offset||useWsl||op.reportStart)?runnerStart(dir,!!offset):undefined;
  const guard=command.slice(0,offset),body=command.slice(offset);
  const args=[...options,'-p',String(runner.port),'-l',runner.username,'--',runner.host];
  if(runner.platform!=='windows'){
@@ -47,11 +56,11 @@ export function runnerInvocation(runner:Runner,knownHosts:string,operation:Runne
   args.push('sh -lc '+sh(start+body));
   return {program:'ssh',args,launch};
  }
- let script="$ErrorActionPreference='Stop'; "+(launch?.powershell()??'');
+ let script="$ErrorActionPreference='Stop'; "+(wslPath?'':launch?.powershell()??'');
  if(useWsl){
   // The launch marker belongs inside the selected distribution, after
   // validating its real cwd. A successful wsl.exe spawn is not enough.
-  const prefix=launch?launch.wsl()+launch.shellStarted+'\n':'';
+  const prefix=launch?(wslPath?launch.posix():launch.wsl())+launch.shellStarted+'\n':'';
   const bytes=Buffer.from(prefix+body+'\n','utf8').toString('base64');
   script+=`$p=New-Object System.Diagnostics.Process; $p.StartInfo.FileName='wsl.exe'; $p.StartInfo.Arguments='--exec sh'; $p.StartInfo.UseShellExecute=$false; $p.StartInfo.WorkingDirectory=(Get-Location).ProviderPath; $p.StartInfo.RedirectStandardInput=$true; try { if (-not $p.Start()) { throw 'Unable to start WSL' } } catch { ${launch?.wslFailed??'throw'}; exit 73 }; $bytes=[Convert]::FromBase64String('${bytes}'); $p.StandardInput.BaseStream.Write($bytes,0,$bytes.Length); $p.StandardInput.BaseStream.Close(); $p.WaitForExit(); exit $p.ExitCode`;
  }else{
@@ -171,7 +180,16 @@ export async function runRunner(runner:Runner,password:string|undefined,knownHos
  return new Promise((resolve,reject)=>{
   const child=spawn(password?'sshpass':invocation.program,password?['-d','3',invocation.program,...invocation.args]:invocation.args,{detached:process.platform!=='win32',stdio:[input?'pipe':'ignore','pipe','pipe',password?'pipe':'ignore']});
   let stdout='',stderr='',size=0,failure:string|undefined;
-  const fail=(message:string)=>{failure=message;killRunnerChild(child);child.stdout?.destroy();child.stderr?.destroy();clearTimeout(timer);reject(new Error(message));};
+  const fail=(message:string)=>{
+   if(failure)return;
+   failure=message;killRunnerChild(child);child.stdout?.destroy();child.stderr?.destroy();clearTimeout(timer);
+   const launch='launch' in invocation?invocation.launch:undefined;
+   const start=operation.kind==='exec'&&operation.reportStart&&launch?.read(stdout,255,stderr);
+   if(start&&start.execution.businessStarted==='started'){
+    resolve({code:255,stdout:'',stderr:'',execution:start.execution});return;
+   }
+   reject(new Error(message));
+  };
   const timer=setTimeout(()=>{fail('Remote operation timed out');},operation.kind==='test'||operation.kind==='exec'&&operation.checkDesktop?20000:setupTimeout);
   const cancel=()=>fail('Remote operation interrupted');
   operation.signal?.addEventListener('abort',cancel,{once:true});
@@ -181,7 +199,7 @@ export async function runRunner(runner:Runner,password:string|undefined,knownHos
   child.on('error',()=>{clearTimeout(timer);reject(new Error('SSH could not start; install openssh-client and sshpass on the Host for password authentication'));});
   child.on('close',code=>{
    clearTimeout(timer);
-   if(failure)return reject(new Error(failure));
+   if(failure)return;
    const result={code:code??255,stdout,stderr};
    if('launch' in invocation&&invocation.launch)
     return resolve({...result,...invocation.launch.read(stdout,result.code,stderr)});

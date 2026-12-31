@@ -12,7 +12,7 @@ it('quotes POSIX workdirs, encodes PowerShell commands and keeps SFTP paths as i
  expect(linux.args).toContain('BatchMode=yes');expect(linux.args).toContain('StrictHostKeyChecking=accept-new');
  const windows=runnerInvocation({...runner,platform:'windows',workdir:"C:\\Test O'Brien"},'/private/known_hosts',{kind:'exec',command:'Write-Output "hello"; exit 9'},true);
  const script=decodePowerShell(windows.args.at(-1)!);
- expect(script).toContain("C:\\Test O''Brien");
+ expect(script).toContain(Buffer.from("C:\\Test O'Brien",'utf16le').toString('base64'));
  expect(script).toContain("Set-Location -LiteralPath $d");expect(script).toContain('exit 9');
  const upload=runnerInvocation(runner,'/private/known_hosts',{kind:'upload',local:'-local.txt',remote:'/tmp/a b.txt'},false);
  expect(upload.program).toBe('scp');expect(upload.args.at(-1)).toBe('test@localhost:/tmp/a b.txt');expect(upload.args).not.toContain('-O');
@@ -62,7 +62,7 @@ it('runs Linux commands through the same Windows SSH connection and default WSL 
  const wsl=runnerInvocation(host,'/private/known_hosts',{kind:'exec',environment:'wsl',command},true);
  expect(wsl.program).toBe('ssh');expect(wsl.args.slice(0,-1)).toEqual(windows.args.slice(0,-1));
  const script=decodePowerShell(wsl.args.at(-1)!);
- expect(script).toContain("FileName='wsl.exe'");expect(script).toContain("Arguments='--exec sh'");expect(script).toContain('RedirectStandardInput=$true');const stdin=Buffer.from(script.match(/FromBase64String\('([^']+)'\)/)![1],'base64').toString();
+ expect(script).toContain("FileName='wsl.exe'");expect(script).toContain("Arguments='--exec sh'");expect(script).toContain('RedirectStandardInput=$true');const stdin=Buffer.from(script.match(/\$bytes=\[Convert\]::FromBase64String\('([^']+)'\)/)![1],'base64').toString();
  expect(stdin).toContain("wslpath -u 'C:/work'");
  expect(stdin.endsWith(command+'\n')).toBe(true);expect(script).toContain('exit $p.ExitCode');
  expect(script).not.toContain(command);expect(()=>runnerInvocation(runner,'/private/known_hosts',{kind:'exec',environment:'wsl',command},false)).toThrow('Windows');
@@ -93,11 +93,50 @@ it.skipIf(process.platform!=='linux')('creates only the configured directory and
    execution:{phase:'workdir',businessStarted:'not_started',reason:'not_directory'}});
   expect(await run(conflict,'printf alternate',true)).toMatchObject({code:0,stdout:'alternate',
    execution:{phase:'command',directory:'login',businessStarted:'started'}});
+  const inExplicit=(workdir:string)=>runRunner({...runner,workdir:dir},undefined,join(root,'hosts'),
+   {kind:'exec',command:'pwd -P; printf ran',workdir,reportStart:true});
+  const explicit=join(root,'separate');
+  expect(await inExplicit(explicit)).toMatchObject({code:0,stdout:explicit+'\nran'});
+  expect(await inExplicit(conflict)).toMatchObject({code:73,stdout:'',
+   execution:{phase:'workdir',businessStarted:'not_started',reason:'not_directory'}});
   expect(await readFile(conflict,'utf8')).toBe('x');
   const {args}=runnerInvocation({...runner,workdir:conflict},'hosts',{kind:'test'},false);
   expect(args.at(-1)).not.toContain(conflict);
   const prepared=await run(dir,'exit 255');
   expect(prepared.execution?.businessStarted).toBe('started');
+ }finally{vi.unstubAllEnvs();await rm(root,{recursive:true,force:true});}
+});
+it('passes a named Windows directory with typographic quotes as data',()=>{
+ const workdir="E:/测试/O’Neill's folder";
+ const inv=runnerInvocation({...runner,platform:'windows'},'known',{kind:'exec',workdir,command:'Get-Location'},false);
+ const script=decodePowerShell(inv.args.at(-1)!);
+ expect(script).not.toContain('Neill');
+ const data=script.match(/\$d=\[Text.Encoding\]::Unicode.GetString\(\[Convert\]::FromBase64String\('([^']+)'\)/)![1];
+ expect(Buffer.from(data,'base64').toString('utf16le')).toBe(workdir);
+});
+it('recognizes WSL launch markers with unrelated output between them and keeps that output',()=>{
+ const host={...runner,platform:'windows' as const,workdir:'C:/fixture'};
+ const {launch}=runnerInvocation(host,'known',{kind:'exec',environment:'wsl',command:'exit 73'},false);
+ const tag=/coffee-[a-f0-9]+:/.exec(launch!.started)![0];
+ const output='Windows notice\r\n'+tag+'prepared\r\nWSL notice\n'+tag+'started\ncommand output\n';
+ expect(launch!.read(output,73,'')).toEqual({stdout:'Windows notice\r\nWSL notice\ncommand output\n',
+  execution:{phase:'command',businessStarted:'started',directory:'prepared'}});
+ expect(launch!.read(output.replace(tag+'started\n',tag+'wsl_mapping_failed\n'),73,'').execution)
+  .toMatchObject({phase:'wsl',businessStarted:'not_started',reason:'wsl_mapping_failed'});
+ expect(launch!.read(output.replace(tag+'started\n',''),255,'').execution)
+  .toMatchObject({phase:'transport',businessStarted:'unknown',directory:'prepared'});
+});
+it.skipIf(process.platform!=='linux')('preserves a confirmed business launch if SSH is interrupted before its final response',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'coffee-start-'));
+ try{
+  await writeFile(join(root,'ssh'),'#!/bin/sh\nfor last do :; done\nexec /bin/sh -c "$last"\n',{mode:0o700});
+  vi.stubEnv('PATH',root+':'+process.env.PATH);
+  const abort=new AbortController();
+  const pending=runRunner({...runner,workdir:root},undefined,join(root,'hosts'),
+   {kind:'exec',command:'printf observed > ready; exec sleep 10',reportStart:true,signal:abort.signal});
+  try{await vi.waitFor(async()=>expect(await readFile(join(root,'ready'),'utf8')).toBe('observed'));}
+  finally{abort.abort();}
+  expect(await pending).toMatchObject({code:255,execution:{phase:'command',businessStarted:'started'}});
  }finally{vi.unstubAllEnvs();await rm(root,{recursive:true,force:true});}
 });
 it('does not guess whether a disconnected command ran from an exit code or a path error',()=>{
