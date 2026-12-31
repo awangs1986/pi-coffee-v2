@@ -8,6 +8,7 @@ import {RunnerManager} from '../src/host/runners.js';
 import {TransferServer, type LocalSendEvent} from '../src/host/transfer.js';
 import type {ManagedProvider} from '../src/host/desktop-authority.js';
 import {CoffeeTools} from '../src/host/tool-registry/service.js';
+import {localTls} from './fixtures/local-tls.js';
 
 // The only SSH executable visible to this fixture runs the received script
 // in a separate test HOME. It does not open an SSH connection or load profiles.
@@ -55,11 +56,9 @@ with (root / "copies").open("a") as log:
     platform: 'linux' as const, port: 22, workdir: ''};
   const {rows: [saved]} = await store.save(await store.snapshot(projectIdentity), [{runner}], () => true);
   const events: LocalSendEvent[] = [];
-  const cert = await readFile('test/fixtures/tls/test-cert.pem');
-  const key = await readFile('test/fixtures/tls/test-key.pem');
   const tools = new CoffeeTools(provider);
   const transfer = new TransferServer({workdir: workspace, host: '127.0.0.1', port: 0,
-    tls: fallback ? undefined : {cert, key}, onLocalSend: event => {
+    tls: fallback ? undefined : await localTls(), onLocalSend: event => {
       events.push(event);
       if (stop) tools.end('account', 'work');
     }});

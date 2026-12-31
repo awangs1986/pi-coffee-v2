@@ -13,6 +13,7 @@ import {authorize, retireTurn} from '../src/host/desktop-authority.js';
 import type {DesktopBinding} from '../src/host/desktop-provider.js';
 import {TransferServer, type LocalSendEvent, type LocalSendTarget} from '../src/host/transfer.js';
 import {createTransferProbe, type TransferAttempt} from '../scripts/acceptance/r16-transfer-probe.js';
+import {localTls} from './fixtures/local-tls.js';
 
 async function sha256(path: string) {
   const hash = createHash('sha256');
@@ -45,8 +46,7 @@ async function fixture(size = 4096, fault?: Fault) {
   await mkdir(receiver);
   const artifact = await archive(root, size);
   const events: LocalSendEvent[] = [], attempts: TransferAttempt[] = [];
-  const cert = await readFile('test/fixtures/tls/test-cert.pem');
-  const key = await readFile('test/fixtures/tls/test-key.pem');
+  const {cert,key} = await localTls();
   const server = new TransferServer({host: '127.0.0.1', port: 0, workdir: root, tls: {cert, key},
     onLocalSend: row => { events.push(row); }});
   await server.start();

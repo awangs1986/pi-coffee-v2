@@ -268,7 +268,7 @@ it('accepts one private handoff under the live writer lock and rejects a changed
   const home = await fixture(), backup = join(home,'backup'), runtime = join(backup,'personal');
   const lock = join(runtime,'writers.lock'), marker = join(backup,'unmanaged-writer-seen');
   const warning = 'Uncoordinated native writer; reconcile before capture.\n';
-  const env = {PI_COFFEE_BACKUP_ROOT:backup, PI_COFFEE_PERSONAL_BACKUP:'1'};
+  const env = {PI_COFFEE_BACKUP_ROOT:backup, PI_COFFEE_PERSONAL_BACKUP:'1', PI_COFFEE_BACKUP_ADMIN:'fixtureadmin'};
   const custody = new NativeWriterCustody(join(runtime,'writers'), {lock});
   const prepared = await custody.prepare({executable:'/bin/true'});
   const writer = spawn(process.execPath,[prepared.cliPath],{env:{PATH:process.env.PATH,...prepared.env}});
