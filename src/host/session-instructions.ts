@@ -13,7 +13,7 @@ export const WORK_POLICY = {owner:'pi-coffee',id:'work-environment',revision:3,s
   instruction:PREVIOUS_WORK_POLICY+" Explicit user directions override defaults. Use the current environment, not old summaries, to determine active rules. These Work rules expire outside PI Coffee."} as const;
 export const WORK_TARGET_RULE = WORK_POLICY.instruction;
 export const WORK_TOOLS_HINT = WORK_TARGET_RULE+" Use SSH directly for explicit hosts. Only look up a default when needed. Check runner.inspect for managed target status. Use runner.select only for explicit future choices. Prefer Coffee Tools for GUI (desktop.ssh after native SSH).";
-export const WORK_STATUS_HINT = 'In PI Coffee Work, if discovery fails, use authorized SSH directly. Only for a missing default use node "$PI_COFFEE_WORK_STATUS" testing test [linux|windows] [job]. For a possibly dispatched action check node "$PI_COFFEE_WORK_STATUS" ORIGIN [operationId] first. Never replay uncertain actions or use shell GUI input.';
+export const WORK_STATUS_HINT = 'In PI Coffee Work, if discovery fails, use authorized SSH directly. Only for a missing default use "$PI_COFFEE_WORK_NODE" "$PI_COFFEE_WORK_STATUS" testing test [linux|windows] [job]. For a possibly dispatched action check "$PI_COFFEE_WORK_NODE" "$PI_COFFEE_WORK_STATUS" ORIGIN [operationId] first. Never replay uncertain actions or use shell GUI input.';
 
 export const FILE_DELIVERY_INSTRUCTION = "Save deliverables in the task workspace or its ../artifacts/ directory and give the user a clickable Markdown download link. Use /tmp only for scratch files.";
 

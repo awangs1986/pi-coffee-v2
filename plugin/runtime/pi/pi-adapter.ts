@@ -87,7 +87,7 @@ export const HOST_STRIPPED_ENV_KEYS = [
   "PI_COFFEE_RELAY_TOKENS",
   "SERPER_API_KEY",
   "PI_COFFEE_ASSIST_CLI","PI_COFFEE_ASSIST_TOKEN","PI_COFFEE_ASSIST_URL",
-  "PI_COFFEE_WORK_STATUS","PI_COFFEE_WORK_STATUS_URL","PI_COFFEE_WORK_STATUS_TOKEN",
+  "PI_COFFEE_WORK_NODE","PI_COFFEE_WORK_STATUS","PI_COFFEE_WORK_STATUS_URL","PI_COFFEE_WORK_STATUS_TOKEN",
   "PI_COFFEE_DESKTOP_LOGIN_CLI","COFFEE_TOOLS_URL","COFFEE_TOOLS_TOKEN","COFFEE_DESKTOP_TOKEN","COFFEE_DESKTOP_URL","COFFEE_DESKTOP_ACCESS",
   "PI_COFFEE_GITEA_CLIENT_SECRET",
   // Host-side Gitea forge token (workspace/git helper); never inherit into Agent children.
@@ -309,6 +309,7 @@ export class RpcPiSessionFactory implements PiSessionFactory {
       env: {
         ...(this.options.agentDir === undefined ? {} : { PI_CODING_AGENT_DIR: this.options.agentDir }),
         ...buildHostChildEnv(environment),
+        ...(reader||coffee&&environment.PI_COFFEE_INITIAL_MODE==='work'?{PI_COFFEE_WORK_NODE:process.execPath}:{}),
         ...statusEnvironment(reader),
         ...(coffee?.assistanceOnly?{PI_COFFEE_ASSIST_URL:coffee.url,PI_COFFEE_ASSIST_TOKEN:coffee.token,
           PI_COFFEE_ASSIST_CLI:fileURLToPath(new URL('../../../src/host/tool-registry/assist.js',import.meta.url))}:

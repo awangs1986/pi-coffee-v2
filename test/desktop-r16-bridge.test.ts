@@ -237,7 +237,7 @@ describe.skipIf(!assets)('native SSH desktop handoff',()=>{
    const hint=(await invoke('search',{query:'desktop.ssh'})).report;
    expect(hint).toMatchObject({name:'desktop.ssh',available:true,dispatch:'not_sent'});
    expect(hint.matches).toBeUndefined();
-   expect(hint.next).toContain('PI_COFFEE_DESKTOP_LOGIN_CLI');
+   expect(hint.next).toContain('"$PI_COFFEE_WORK_NODE" "$PI_COFFEE_DESKTOP_LOGIN_CLI"');
    const child=spawn(process.execPath,['dist/src/host/tool-registry/desktop-ssh.js','independent.invalid','ops','2202','--password-stdin'],
     {env:{COFFEE_TOOLS_URL:endpoint.url,COFFEE_TOOLS_TOKEN:endpoint.token}});
    const exit=once(child,'close');

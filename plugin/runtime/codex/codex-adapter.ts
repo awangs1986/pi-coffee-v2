@@ -230,6 +230,7 @@ export class CodexSessionFactory implements PiSessionFactory {
     delete env.PI_COFFEE_DESKTOP_LOGIN_CLI;
     delete env.COFFEE_TOOLS_URL;
     delete env.COFFEE_TOOLS_TOKEN;
+    delete env.PI_COFFEE_WORK_NODE;
     delete env.PI_COFFEE_WORK_STATUS;
     delete env.PI_COFFEE_WORK_STATUS_URL;
     delete env.PI_COFFEE_WORK_STATUS_TOKEN;
@@ -242,6 +243,8 @@ export class CodexSessionFactory implements PiSessionFactory {
       (!env.PI_COFFEE_INITIAL_MODE && !!this.coffee && !this.coffee.assistanceOnly));
     this.reader=this.workMode&&!this.coffee?.assistanceOnly?
       this.coffee?this.coffee.workStatus:await this.options.workStatus?.():undefined;
+    // A login shell can reset PATH even when the Host has a bundled Node.
+    if(this.workMode&&(this.reader||this.coffee))env.PI_COFFEE_WORK_NODE=process.execPath;
     Object.assign(env,statusEnvironment(this.reader));
     if(this.coffee?.assistanceOnly){
       env.PI_COFFEE_ASSIST_URL=this.coffee.url;

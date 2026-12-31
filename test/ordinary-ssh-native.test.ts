@@ -44,9 +44,9 @@ it.skipIf(!receiver).each(['pi','codex'] as const)('%s Work keeps native SSH and
  const commands=[
   ssh+' web-a read',
   ssh+' web-a pair & a=$!; '+ssh+' db-b pair; wait "$a"',
-  'node "$PI_COFFEE_WORK_STATUS" sshme',
-  'node "$PI_COFFEE_WORK_STATUS" testing test windows core',
-  'node "$PI_COFFEE_WORK_STATUS" sshme',
+  '"$PI_COFFEE_WORK_NODE" "$PI_COFFEE_WORK_STATUS" sshme',
+  '"$PI_COFFEE_WORK_NODE" "$PI_COFFEE_WORK_STATUS" testing test windows core',
+  '"$PI_COFFEE_WORK_NODE" "$PI_COFFEE_WORK_STATUS" sshme',
   ssh+' -l unavailable web-a read || '+ssh+' offline read || '+ssh+' db-b read',
   '/usr/bin/scp -F ./config web-a:/marker ./web.txt && printf "get /marker db.txt\\n" | /usr/bin/sftp -F ./config -b - db-b && echo transferred',
  ];

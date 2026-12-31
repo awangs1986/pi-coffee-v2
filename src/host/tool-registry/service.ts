@@ -1373,7 +1373,7 @@ export class CoffeeTools {
      if(!open())return decline('binding_changed');
      return json(res,200,{status:'observed',name:'desktop.ssh',available:true,dispatch:'not_sent',
       next:'Run this local login helper in the shell for the same trusted Windows SSH endpoint. It only prepares credentials for Computer Use and sends no GUI input. '+
-       'node "$PI_COFFEE_DESKTOP_LOGIN_CLI" HOST USER PORT --password-stdin < PASSWORD_FILE (omit flag and redirect for key login). '+
+       '"$PI_COFFEE_WORK_NODE" "$PI_COFFEE_DESKTOP_LOGIN_CLI" HOST USER PORT --password-stdin < PASSWORD_FILE (omit flag and redirect for key login). '+
        (testing?'This request is a project test. Pass --test. ':'Add --test for project tests. ')+
        'Keep passwords out of arguments and logs. Pass the returned search object to this tool, then observe the named window first. No registration or /sshme.'});
     }
