@@ -988,7 +988,7 @@ export class RunnerManager {
     const probe=this.purpose==='testing'?(await this.rows()).find(r=>r.id===input.id):undefined;
     const result=await this.run(String(input.id),{kind:'test'});
     if(probe)this.lastOffline=ready(result)?undefined:{revision:this.revision(probe),until:Date.now()+15000};
-    if(!ready(result))return {ok:false,code:result.code,message:'SSH 连接失败，请检查 SSH 地址、认证、工作目录和主机密钥。'};
+    if(!ready(result))return {ok:false,code:result.code,message:'SSH 连接检查未通过，请核对地址、认证和主机密钥。本次检查不依赖工作目录。'};
     const row=(await this.rows()).find(r=>r.id===input.id);
     if(row?.platform!=='windows')return {ok:true,message:'SSH 连接正常。'};
     let wslReady=false;

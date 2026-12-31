@@ -1,7 +1,7 @@
 import {it,expect} from 'vitest';
 const coffeeTools=async()=>({url:'http://127.0.0.1:1/coffee-tools',token:'synthetic'});
 const priorHint='Use Coffee Tools for remote tests and GUI. Never test on this Host.';
-import {WORK_TOOLS_HINT as hint,PREVIOUS_WORK_TOOLS_HINT,PREVIOUS_WORK_TARGET_RULE,INDEPENDENT_SSH_RULE} from '../src/host/session-instructions.js';
+import {WORK_TOOLS_HINT as hint,PREVIOUS_WORK_TOOLS_HINT,PREVIOUS_WORK_POLICY,revision3WorkHints} from '../src/host/session-instructions.js';
 const legacyWork='Use Coffee Tools for remote tests and GUI. Never test on this Host. Check runner.inspect for current dedicated test policy, independent of personal access. Honor explicit SSH targets. Authorized SSH may use multiple servers concurrently.';
 const environment='You are running on a Linux server and the user interacts with you through a Web interface; before bulk deletion, overwriting data without a backup, interrupting services, or changing system security settings, explain the impact and obtain user consent, without asking again for actions the user has already explicitly authorized.';
 import {mkdtemp,readFile,readdir,rm} from 'node:fs/promises';
@@ -41,8 +41,8 @@ it('retains Work policy on native Codex without a Registry, including resume, wi
    const f=new CodexSessionFactory({cwd:root,cliPath:process.execPath,
     commandArgs:[resolve('test/fixtures/fake-codex-app-server.mjs')],
     envForSession:async()=>({PI_COFFEE_INITIAL_MODE:mode,RUNNER_ARGS_LOG:log,
-     FAKE_DEVELOPER_INSTRUCTIONS:['Keep this personal line.',priorHint,
-      PREVIOUS_WORK_TARGET_RULE+' '+INDEPENDENT_SSH_RULE+' Use Coffee Tools for managed remote work and GUI. Check runner.inspect for managed target status.'].join('\n')})});
+     FAKE_DEVELOPER_INSTRUCTIONS:['Keep this personal line.',priorHint,...revision3WorkHints,
+      PREVIOUS_WORK_POLICY+' Use Coffee Tools for managed remote work and GUI. Check runner.inspect for managed target status.'].join('\n')})});
    try{
     for(let round=0;round<2;round++){
      const session=await f.create({sessionId:'registry-missing-'+mode});
@@ -55,6 +55,10 @@ it('retains Work policy on native Codex without a Registry, including resume, wi
       expect(instructions.includes('Only inside PI Coffee production Work')).toBe(mode==='work');
       expect(instructions.includes('current environment')).toBe(mode==='work');
       expect(instructions.includes('No saved connection or /sshme is required.')).toBe(mode==='work');
+      expect(instructions.includes('preserves its managed login')).toBe(mode==='work');
+      expect(instructions.includes('Never assume the Host username')).toBe(mode==='work');
+      expect(instructions).not.toContain('Use SSH directly for explicit hosts.');
+      expect(instructions).not.toContain('if discovery fails, use authorized SSH directly');
       expect(instructions).not.toContain('Use Coffee Tools');
      }finally{await session.stop()}
     }
@@ -152,6 +156,9 @@ it('keeps real Pi Chat zero-system across turns/resume while Work retains its gu
    expect(search).toContain('desktop.ssh');
    expect(system).toContain('Only inside PI Coffee production Work');
    expect(system).toContain('current environment');
+   expect(system).toContain('preserves its managed login');
+   expect(system).toContain('Never assume the Host username');
+   expect(system).not.toContain('Use SSH directly for explicit hosts.');
   }
   for(const request of requests.slice(0,perMode)){expect(JSON.stringify(request.messages.filter((m:any)=>m.role==='user'))).not.toContain(pointer);expect(JSON.stringify(request)).not.toContain('SSHME');}
   for(const request of requests.slice(perMode,perMode*2)){expect(request.messages.filter((m:any)=>['system','developer'].includes(m.role))).toEqual([]);expect(JSON.stringify(request)).not.toMatch(/runners\.json|Linux server/);expect(request.tools.map((t:any)=>t.function.name).sort()).toEqual(['bash','edit','read','write']);}

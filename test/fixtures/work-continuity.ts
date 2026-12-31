@@ -20,6 +20,10 @@ export async function workContinuity(base:string,conversationId:string,dir:strin
  const label={'192.0.2.51':'windows','192.0.2.54':'linux'}[address]??'unexpected';
  require('node:fs').appendFileSync(${JSON.stringify(log)},label+'\\n');
  if(command.includes('drop-reply'))process.exit(255);
+ const encoded=command.match(/-EncodedCommand ([A-Za-z0-9+/=]+)/);
+ const script=encoded?Buffer.from(encoded[1],'base64').toString('utf16le'):command;
+ const marker=script.match(/coffee-[0-9a-f]{32}:started/);
+ if(marker)console.log(marker[0]);
  console.log(label+'\\nCOFFEE_TEST_CASE_STARTED_V1');
  `,{mode:0o700});
  vi.stubEnv('PATH',bin+delimiter+process.env.PATH);

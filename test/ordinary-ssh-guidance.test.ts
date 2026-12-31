@@ -23,6 +23,32 @@ it.each(['target_changed','target_unavailable','selection_unavailable','selectio
  expect(receipt.next).toContain(reply.next);
  expect(receipt.next).toContain('independent SSH login');
  expect(receipt.next).toContain('No saved connection or /sshme is required.');
+ expect(receipt.next).toContain('Never assume the Host username');
+});
+
+it.each(['call','exec'])('%s uses the business start evidence, not SSH dispatch, stderr, exit code or test discovery',async tool=>{
+ const base={provider:'runner',origin:'testing',status:'error',operationId:'same-operation',dispatch:'sent',
+  code:1,stderr:'Set-Location: PathNotFound',testStarted:false,canReplay:false};
+ const response=(changes:object)=>modelReceipt(tool,{handle:'fixture',arguments:{}},{...base,...changes});
+ for(const phase of ['workdir','wsl']){
+  const failed=await response({phase,businessStarted:'not_started',directoryPolicy:'configured'});
+  expect(failed).toMatchObject({...base,phase,businessStarted:'not_started'});
+  expect(failed.next).toContain('Keep the same target and login');
+  expect(failed.next).toContain('workdir=login');
+  expect(failed.next).toContain('If the user did not specify a directory');
+  expect(failed.next).toContain('production Host');
+ }
+ const explicit=await response({phase:'workdir',businessStarted:'not_started',directoryPolicy:'explicit'});
+ expect(explicit.next).toContain('Ask the user before running it in a different directory');
+ expect(explicit.next).not.toContain('workdir=login');
+ const command=await response({phase:'command',businessStarted:'started'});
+ expect(command.next).toContain('The command started');
+ const unknown=await response({phase:'transport',businessStarted:'unknown',code:255,dispatch:'unknown'});
+ expect(unknown).toMatchObject({operationId:base.operationId,canReplay:false,next:expect.stringContaining('Never replay')});
+ expect((await response({status:'effect_unknown',phase:'workdir',businessStarted:'not_started',dispatch:'unknown'})).next)
+  .toContain('Never replay');
+ expect((await response({})).next).toBeUndefined();
+ expect((await response({phase:'workdir',businessStarted:'not_started',next:'Host decision'})).next).toBe('Host decision');
 });
 
 it.each([

@@ -191,7 +191,14 @@ it.each([
  try{
   const log=join(f.manager.root,'ssh-probe');
   // This executable accepts no commands and has no network implementation.
-  await writeFile(join(f.manager.root,'ssh'),'#!'+process.execPath+'\nrequire("node:fs").appendFileSync('+JSON.stringify(log)+',"probe\\n"); console.log("coffee-runner-ready");',{mode:0o700});
+  await writeFile(join(f.manager.root,'ssh'),'#!'+process.execPath+'\n'+`
+   require('node:fs').appendFileSync(${JSON.stringify(log)},'probe\\n');
+   const encoded=process.argv.at(-1).match(/-EncodedCommand ([A-Za-z0-9+/=]+)/);
+   const script=Buffer.from(encoded[1],'base64').toString('utf16le');
+   const marker=script.match(/coffee-[0-9a-f]{32}:started/);
+   if(marker)console.log(marker[0]);
+   console.log('coffee-runner-ready');
+  `,{mode:0o700});
   vi.stubEnv('PATH',f.manager.root);
   const loopback={...f.runner,host};
   if(origin==='testing'){
@@ -204,7 +211,7 @@ it.each([
    const first=await profile.handle({action:'sshme',id:runner.id,multiResource:true,request:'my computer'}) as any;
    await f.begin(first.prompt,first.requestId);
    const help=(await f.request('search',{query:'runner.exec',origin,intent:'assist'})).matches[0];
-   expect(await f.call(help.handle,{environment:'windows',command:'ordinary'})).toMatchObject({status:'verified'});
+   expect(await f.call(help.handle,{environment:'windows',command:'ordinary'})).toMatchObject({status:'verified',businessStarted:'started'});
   }
   const prior=await readFile(log,'utf8').catch(()=>'');
   const match=(await f.request('search',{query:'runner.exec',origin,intent:'test'})).matches[0];
@@ -212,6 +219,8 @@ it.each([
   const run=()=>f.call(match.handle,{environment:'windows',command:'test'});
   expect(await run()).toMatchObject({reason:'local_target',status:'refused',dispatch:'not_sent',canReplay:false});
   expect(await run()).toMatchObject({reason:'local_target',dispatch:'not_sent'});
+  expect(await f.call(match.handle,{environment:'windows',command:'alternate',workdir:'login'}))
+   .toMatchObject({reason:'local_target',dispatch:'not_sent',businessStarted:'not_started'});
   const transfer=(await f.request('search',{query:'runner.transfer',origin,intent:'test'})).matches[0];
   expect(await f.call(transfer.handle,{direction:'download',remote:'fixture.txt',local:'out.txt'}))
    .toMatchObject({reason:'local_target',status:'refused',dispatch:'not_sent'});

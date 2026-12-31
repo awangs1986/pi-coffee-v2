@@ -73,6 +73,27 @@ async function setup(root:string,scope='alice',workspace=root){
  return {work,received,manager,sshme,tools};
 }
 
+it.each(['pi','codex'] as const)('keeps the dedicated %s login when the named list is empty and the same machine is requested again',async engine=>{
+ const a=await setup(await sandbox()),client=a.work(engine);
+ const {runner}=await a.manager.handleWeb({action:'save',runner:{name:'lab',host:'192.0.2.22',port:2222,
+  platform:'windows',username:'remote-only',password:secret,workdir:'E:\\missing'}}) as any;
+ const run=vi.spyOn(a.manager,'run').mockResolvedValue({code:0,stdout:'ok',stderr:''});
+ await client.begin();
+ const list=await client.request('search',{query:'connections'});
+ expect(list).toMatchObject({connections:[],next:expect.stringContaining('excludes the dedicated test login')});
+ const [match]=(await client.request('search',{query:'runner.inspect',platform:'linux',intent:'test'})).matches;
+ const observed=await client.request(engine==='pi'?'call':'target',{handle:match.handle,arguments:{}});
+ expect(observed).toMatchObject({state:'configured',origin:'testing',login:'managed',connectivity:'unchecked'});
+ expect(JSON.stringify([observed,list])).not.toMatch(/remote-only|192\.0\.2\.22|missing/);
+ expect(run).not.toHaveBeenCalled();
+ await client.begin();
+ const [same]=(await client.search('linux',{origin:'testing'})).matches;
+ expect(await client.execute(same.handle,'wsl')).toMatchObject({origin:'testing',status:'verified',testStarted:false});
+ expect(run).toHaveBeenCalledOnce();
+ expect(run.mock.calls[0][0]).toBe(runner.id);
+ expect(a.received).toEqual([]);
+});
+
 it.each(['pi','codex'] as const)('keeps logout from renewing %s Work or redirecting a stale input to the dedicated machine',async engine=>{
  const a=await setup(await sandbox()),client=a.work(engine);
  const issue=()=>{

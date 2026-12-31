@@ -405,7 +405,7 @@ export class CoffeeTools {
      const summary=t.validLogin?undefined:await reader?.inspect({purpose:t.purpose,platform:t.platform});
      return {status:'observed',state:'configured',purpose:t.purpose,engine:ctx.engine,selectedBy:active.selectedBy,alias:t.alias,platform:t.platform,revision:t.revision.slice(0,12),
       // Only the dedicated runner reaches this point through both policy and binding checks.
-      ...(turn.origin==='testing'?{testingPolicy:'allowed',connectivity:'unchecked'}:{}),
+      ...(turn.origin==='testing'?{testingPolicy:'allowed',connectivity:'unchecked',login:'managed'}:{}),
       ...(reader?{implementation:reader.version,summary}:{})};
     }finally{reader?.release();}
    }})};
@@ -1082,7 +1082,7 @@ export class CoffeeTools {
       desktop.setCommandProbe(async command=>{
        if(!await valid())return;
        const deadline=AbortSignal.any([signal,AbortSignal.timeout(8000)]);
-       const result=await runner.run({kind:'exec',environment:'windows',command,signal:deadline});
+       const result=await runner.run({kind:'exec',workdir:'login',environment:'windows',command,signal:deadline});
        if(result.code!==0||deadline.aborted||!await valid())return;
        return JSON.parse(result.stdout);
       });
@@ -1290,7 +1290,7 @@ export class CoffeeTools {
    const address=pendingHosts.size?await independentAddress(host,pendingHosts,pinned):pinned;
    if(sameChoice&&!await sameChoice()||!await unchanged()||personal&&!personal.current())return denied('binding_changed');
    if(route.managed)return json(res,200,{status:'refused',reason:'managed_login_only',origin,intent,gui:false,canReplay:false,
-    next:'Only a managed login is known. Restore the normal entry or use a separately authorized login to this same machine. Never read settings credentials.'});
+    next:'Keep the managed login. Report the blocker unless a separate login is already authorized for this machine. Never assume the Host username, read settings credentials or ask for them again.'});
    return json(res,200,{status:'observed',origin,intent,alias:t.alias,host,username,port,address,
     login:'independent_required',gui:false,canReplay:false,
     next:'Use the normal entry when available. Only with an independent authorized login, use native SSH, SCP or SFTP on this exact target for a new or confirmed unsent operation. Never replay unknown work or use shell GUI input. '+
@@ -1446,7 +1446,9 @@ export class CoffeeTools {
        args.limit!==undefined&&(!Number.isInteger(args.limit)||Number(args.limit)<1||Number(args.limit)>5))
      return json(res,200,{...refused('invalid_query'),matches:[]});
     if(args.query==='connections'&&!args.target&&!args.resume&&!args.origin&&!args.intent)
-     return await this.savedTargets(ch,round,entries=>json(res,200,{matches:[],connections:entries.map(({scope,row})=>{
+     return await this.savedTargets(ch,round,entries=>json(res,200,{matches:[],
+      ...(!entries.length?{next:'No named logins. This list excludes the dedicated test login (origin=testing).'}:{}),
+      connections:entries.map(({scope,row})=>{
       const {target,name,platform,host,port,username}=row;
       return name?{target,name,platform,scope}:{target,host,port,username,platform};
      })}));
@@ -1739,7 +1741,7 @@ export class CoffeeTools {
      const logged=await turn.reports.record({scope:desktopScope(ch.binding.scope),task:ch.binding.task},{name,operationId:result.operationId},{
       status:['verified','delivered','observed','ok'].includes(status)?'ok':status,
       reason:typeof result.reason==='string'?result.reason:undefined,
-      phase:typeof result.stage==='string'?result.stage:undefined,
+      phase:typeof result.stage==='string'?result.stage:name==='runner.exec'&&typeof result.phase==='string'?result.phase:undefined,
       result:{dispatch:result.dispatch}
      });
      if(logged)result.eventId=logged.eventId;

@@ -116,7 +116,7 @@ async function run(endpoint:RunnerEndpoint,op:RunnerOperation){
  }finally{transfers.delete(op);}
 }
 function execute(endpoint:RunnerEndpoint,command:string,signal:AbortSignal){
- return run(endpoint,{kind:'exec',environment:endpoint.windows?'windows':undefined,command,signal});
+ return run(endpoint,{kind:'exec',workdir:'login',environment:endpoint.windows?'windows':undefined,command,signal});
 }
 
 const checksum=`coffee_sum(){
@@ -166,7 +166,7 @@ size=$(wc -c < "$p") || exit 1
 [ "$size" -le ${limit} ] || exit 1
 x=0; if [ -x "$p" ]; then x=1; fi
 printf '%s %s %s\\n' "$(coffee_sum "$p")" "$size" "$x"`;
- const result=await sourceRead(source,{kind:'exec',environment:source.windows?'windows':undefined,command:inspect,signal});
+ const result=await sourceRead(source,{kind:'exec',workdir:'login',environment:source.windows?'windows':undefined,command:inspect,signal});
  const match=/^([a-f0-9]{64})\s+(\d{1,9}) ([01])$/.exec(result);
  if(!match||Number(match[2])>limit)throw failed();
  await sourceRead(source,{kind:'download',singleFile:true,remote:path,local,signal});
@@ -248,7 +248,7 @@ async function checkCheckout(workspace:string,source:ProjectSource|undefined,fil
   const flags=['--no-optional-locks','-c','core.fsmonitor=false','-c','core.quotePath=false'];
   if(source){
    const dir=remoteDirectory(source.runner.workdir,source.windows);
-   return sourceRead(source,{kind:'exec',environment:source.windows?'windows':undefined,signal,
+   return sourceRead(source,{kind:'exec',workdir:'login',environment:source.windows?'windows':undefined,signal,
     command:"git -C '"+dir+"' "+[...flags,...args].join(' ')});
   }
   const {stdout}=await command('/usr/bin/git',[...flags,...args],{cwd:workspace,signal,timeout:10000,

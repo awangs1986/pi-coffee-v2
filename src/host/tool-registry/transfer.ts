@@ -60,7 +60,7 @@ export function transferCapability(binding:Binding):Capability{
    const files=binding.transfer?.bind({
     scope:JSON.stringify(binding.scope),task:binding.task,target:active.target,windows:target.windows,
     revision:JSON.stringify([binding.generation,binding.projectIdentity,active.owner?.projectRevision]),current,
-    execute:({command,input,signal})=>runner.run({kind:'exec',environment:target.windows?'windows':undefined,
+    execute:({command,input,signal})=>runner.run({kind:'exec',workdir:'login',environment:target.windows?'windows':undefined,
      requireKnownHost:true,command,localSendInput:input,signal})
    });
    const stageBytes=async(local:string,remote:string,expected:{bytes:number;sha256:string})=>{
@@ -81,7 +81,7 @@ export function transferCapability(binding:Binding):Capability{
    const exec=async(command:string)=>{
     await guard();
     started=true;
-    const result=await runner.run({kind:'exec',environment:target.windows?'windows':undefined,signal,command});
+    const result=await runner.run({kind:'exec',workdir:'login',environment:target.windows?'windows':undefined,signal,command});
     if(result.code!==0)throw Error('transfer_failed');
     if(target.windows)return JSON.parse(result.stdout.trim());
     const [root,sha256,bytes]=result.stdout.trim().split('\n');

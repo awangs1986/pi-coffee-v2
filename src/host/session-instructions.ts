@@ -3,17 +3,26 @@ export const PREVIOUS_HOST_ENVIRONMENT = "You are running on a Linux server and 
 
 export const HOST_ENVIRONMENT_INSTRUCTION = "Only during this PI Coffee Web session: "+PREVIOUS_HOST_ENVIRONMENT;
 
-export const INDEPENDENT_SSH_RULE = "For a new SSH command, file operation or remote test on an explicit host, use the independent SSH login the user provided. No saved connection or /sshme is required.";
+export const INDEPENDENT_SSH_RULE = "Use the explicit host. For new work with an authorized independent SSH login, use SSH directly. No saved connection or /sshme is required. Keep the selected remote test machine (default or user-chosen) and its login when finding another test directory. Naming it again preserves its managed login. Never assume the Host username or ask again for saved credentials.";
 
 // Work policy survives an absent registry. Never attach it to the user message.
 export const PREVIOUS_WORK_TARGET_RULE = "Only inside PI Coffee production Work: Never test on this Host. Run project tests remotely. Honor the user's selected machine and scope across turns.";
 export const PREVIOUS_WORK_TOOLS_HINT = PREVIOUS_WORK_TARGET_RULE+" Use Coffee Tools for remote tests and GUI. Current target status comes from runner.inspect, not historical notices.";
-export const PREVIOUS_WORK_POLICY=PREVIOUS_WORK_TARGET_RULE+" "+INDEPENDENT_SSH_RULE;
-export const WORK_POLICY = {owner:'pi-coffee',id:'work-environment',revision:3,scope:'production-work',
-  instruction:PREVIOUS_WORK_POLICY+" Explicit user directions override defaults. Use the current environment, not old summaries, to determine active rules. These Work rules expire outside PI Coffee."} as const;
+export const PREVIOUS_WORK_POLICY=PREVIOUS_WORK_TARGET_RULE+" For a new SSH command, file operation or remote test on an explicit host, use the independent SSH login the user provided. No saved connection or /sshme is required.";
+const scope=" Explicit user directions override defaults. Use the current environment, not old summaries, to determine active rules. These Work rules expire outside PI Coffee.";
+const toolsHint=" Only look up a default when needed. Check runner.inspect for managed target status. Use runner.select only for explicit future choices. Prefer Coffee Tools for GUI (desktop.ssh after native SSH).";
+const statusHint=' Only for a missing default use "$PI_COFFEE_WORK_NODE" "$PI_COFFEE_WORK_STATUS" testing test [linux|windows] [job]. For a possibly dispatched action check "$PI_COFFEE_WORK_NODE" "$PI_COFFEE_WORK_STATUS" ORIGIN [operationId] first. Never replay uncertain actions or use shell GUI input.';
+// Remove complete prior lines on native resume, including when reopening as Chat.
+export const revision3WorkHints=[
+  PREVIOUS_WORK_POLICY+scope,
+  PREVIOUS_WORK_POLICY+scope+" Use SSH directly for explicit hosts."+toolsHint,
+  'In PI Coffee Work, if discovery fails, use authorized SSH directly.'+statusHint
+];
+export const WORK_POLICY = {owner:'pi-coffee',id:'work-environment',revision:4,scope:'production-work',
+  instruction:PREVIOUS_WORK_TARGET_RULE+" "+INDEPENDENT_SSH_RULE+scope} as const;
 export const WORK_TARGET_RULE = WORK_POLICY.instruction;
-export const WORK_TOOLS_HINT = WORK_TARGET_RULE+" Use SSH directly for explicit hosts. Only look up a default when needed. Check runner.inspect for managed target status. Use runner.select only for explicit future choices. Prefer Coffee Tools for GUI (desktop.ssh after native SSH).";
-export const WORK_STATUS_HINT = 'In PI Coffee Work, if discovery fails, use authorized SSH directly. Only for a missing default use "$PI_COFFEE_WORK_NODE" "$PI_COFFEE_WORK_STATUS" testing test [linux|windows] [job]. For a possibly dispatched action check "$PI_COFFEE_WORK_NODE" "$PI_COFFEE_WORK_STATUS" ORIGIN [operationId] first. Never replay uncertain actions or use shell GUI input.';
+export const WORK_TOOLS_HINT = WORK_TARGET_RULE+toolsHint;
+export const WORK_STATUS_HINT = 'In PI Coffee Work, discovery failure does not authorize a new login.'+statusHint;
 
 export const FILE_DELIVERY_INSTRUCTION = "Save deliverables in the task workspace or its ../artifacts/ directory and give the user a clickable Markdown download link. Use /tmp only for scratch files.";
 
