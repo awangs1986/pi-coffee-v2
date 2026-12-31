@@ -1,3 +1,4 @@
+import { t } from './i18n.js';
 // A compact chibi version of the original cat maid; the workbench stays interactive.
 export const LOGIN_COFFEE_ART='/login-coffee-maid-chibi.webp';
 
@@ -19,8 +20,8 @@ export function createLoginCoffee({document:doc=globalThis.document,matchMedia=q
       const scene=doc.createElement('div');scene.className='login-coffee-scene';
       const picture=doc.createElement('div');picture.className='login-coffee-picture';
       const art=doc.createElement('img');art.className='coffee-offer';art.src=LOGIN_COFFEE_ART;art.alt='';art.setAttribute('aria-hidden','true');art.decoding='async';art.fetchPriority='low';art.onerror=dismiss;picture.append(art);scene.append(picture);
-      const caption=doc.createElement('p');caption.className='login-coffee-dialogue';caption.textContent='咖啡好了，欢迎回来。';scene.append(caption);
-      const skip=doc.createElement('button');skip.type='button';skip.className='login-coffee-skip';skip.textContent='×';skip.setAttribute('aria-label','关闭欢迎提示');skip.onclick=dismiss;
+      const caption=doc.createElement('p');caption.className='login-coffee-dialogue';caption.textContent=t("login.welcome","咖啡好了，欢迎回来。");scene.append(caption);
+      const skip=doc.createElement('button');skip.type='button';skip.className='login-coffee-skip';skip.textContent='×';skip.setAttribute('aria-label',t("login.dismiss","关闭欢迎提示"));skip.onclick=dismiss;
       overlay.append(scene,skip);overlay.addEventListener('click',event=>{event.stopPropagation();dismiss();});doc.body.append(overlay);
       // The compact greeting does not focus or block the workbench.
       doc.addEventListener('keydown',escape,true);

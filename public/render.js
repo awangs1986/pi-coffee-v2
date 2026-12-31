@@ -1,3 +1,4 @@
+import { t as translateUI } from './i18n.js';
 import {setAnswerDeliveryKey} from './answer-deliveries.js';
 import {inlineFileImage,markdownFilePath,previewKind} from './task-file-reference.js';
 import {answerFileReferences} from './answer-file-references.js';
@@ -86,7 +87,7 @@ export function renderBoundedText(container, raw, { maxBytes = TEXT_CHUNK_BYTES,
     const label = doc.createElement('span'); label.className = 'bounded-text-range';
     const buttons = {};
     state = { text, content, pages, label, buttons, start: 0, end: 0, tail: true, maxBytes, isCurrent };
-    for (const [action, title] of [['first', '回到开头'], ['previous', '上一段'], ['next', '下一段'], ['latest', '最新内容']]) {
+    for (const [action, title] of [['first', translateUI("paging.first","回到开头")], ['previous', translateUI("paging.previous","上一段")], ['next', translateUI("paging.next","下一段")], ['latest', translateUI("paging.latest","最新内容")]]) {
       const button = doc.createElement('button'); button.type = 'button'; button.className = 'msg-tool';
       button.dataset.textPage = action; button.textContent = title; buttons[action] = button;
       button.addEventListener('click', () => {
@@ -126,7 +127,7 @@ function paintTextPage(state, options) {
   state.buttons.first.disabled = state.buttons.previous.disabled = slice.start === 0;
   state.buttons.next.disabled = slice.end === state.text.length;
   state.buttons.latest.disabled = slice.end === state.text.length;
-  state.label.textContent = `第 ${slice.start + 1}–${slice.end} / ${state.text.length} 字符 · 纯文本分页`;
+  state.label.textContent = translateUI("paging.range","第 {start}–{end} / {total} 字符 · 纯文本分页", {start:slice.start+1,end:slice.end,total:state.text.length});
   state.onPage?.(slice);
 }
 
@@ -246,7 +247,7 @@ export async function copyText(text) {
 }
 
 const flashes=new WeakMap();
-export function flashButton(button, label = '已复制') {
+export function flashButton(button, label = translateUI("message.copied","已复制")) {
   const prior=flashes.get(button);
   if(prior)clearTimeout(prior.timer);
   const original = prior && button.textContent===prior.label ? prior.original : button.textContent;
@@ -273,10 +274,17 @@ export function installCopyHandlers(container) {
 }
 
 // ---------- tool calls ----------
-const TOOL_LABEL = { bash: '运行命令', read: '读取文件', edit: '修改文件', write: '写入文件', grep: '搜索内容', find: '查找文件', ls: '列出目录', powershell: '运行命令' };
-
 export function toolLabel(name) {
-  return TOOL_LABEL[name] || name || 'tool';
+  switch(name){
+    case 'bash': case 'powershell': return translateUI("tool.command","运行命令");
+    case 'read': return translateUI("tool.read","读取文件");
+    case 'edit': return translateUI("tool.edit","修改文件");
+    case 'write': return translateUI("tool.write","写入文件");
+    case 'grep': return translateUI("tool.grep","搜索内容");
+    case 'find': return translateUI("tool.find","查找文件");
+    case 'ls': return translateUI("tool.list","列出目录");
+    default: return name || 'tool';
+  }
 }
 
 export function toolSummary(name, args) {
@@ -286,7 +294,7 @@ export function toolSummary(name, args) {
     case 'powershell':
       return '$ ' + String(args.command || '');
     case 'read': {
-      const range = args.offset || args.limit ? ` · 第 ${args.offset || 1}${args.limit ? '–' + ((args.offset || 1) + args.limit - 1) : ''} 行` : '';
+      const range = args.offset || args.limit ? translateUI("tool.lineRange"," · 第 {range} 行", {range:String(args.offset||1)+(args.limit?'–'+((args.offset||1)+args.limit-1):'')}) : '';
       return String(args.path || args.file_path || '') + range;
     }
     case 'edit':
@@ -299,7 +307,7 @@ export function toolSummary(name, args) {
     case 'ls':
       return String(args.path || '.');
     default: {
-      const text = args.command || args.path || args.file_path || args.pattern || args.query || '参数';
+      const text = args.command || args.path || args.file_path || args.pattern || args.query || translateUI("tool.parameters","参数");
       return String(text);
     }
   }
@@ -393,7 +401,7 @@ export function fileChips(files) {
     const chip = el(file.href ? 'a' : 'span', 'file-chip');
     const uploadPath = file.uploadPath || file.path;
     if (uploadPath) chip.dataset.uploadPath = uploadPath;
-    if (file.href) { chip.href = file.href; chip.target = '_blank'; chip.rel = 'noopener'; chip.title = '下载 ' + file.name; }
+    if (file.href) { chip.href = file.href; chip.target = '_blank'; chip.rel = 'noopener'; chip.title = translateUI("message.downloadFile","下载 {file}", {file:file.name}); }
     else if (uploadPath) { chip.title = uploadPath; }
     chip.innerHTML = '<span class="file-ico">📄</span><span class="file-name"></span><span class="file-size"></span>';
     chip.querySelector('.file-name').textContent = file.name;
@@ -423,7 +431,7 @@ export function userBubble(entry) {
     for (const image of entry.images) {
       const img = document.createElement('img');
       img.src = 'data:' + image.mimeType + ';base64,' + image.data;
-      img.alt = '附图';
+      img.alt = translateUI("message.attachedImage","附图");
       strip.appendChild(img);
     }
     bubble.appendChild(strip);
@@ -436,13 +444,13 @@ export function userBubble(entry) {
     }
   }
   if (!entry.images?.length && entry.imageCount) {
-    bubble.appendChild(el('div', 'thumbs-note', `[${entry.imageCount} 张图片]`));
+    bubble.appendChild(el('div', 'thumbs-note', translateUI("message.imageCount","[{count} 张图片]", {count:entry.imageCount})));
   }
   node.appendChild(bubble);
   const tools = el('div', 'msg-tools');
-  const copy = el('button', 'msg-tool', '复制');
+  const copy = el('button', 'msg-tool', translateUI("message.copy","复制"));
   copy.type = 'button';
-  copy.title = '复制这条消息';
+  copy.title = translateUI("message.copyUser","复制这条消息");
   copy.addEventListener('click', async () => { if (await copyText(parsed.text)) flashButton(copy); });
   tools.appendChild(copy);
   node.appendChild(tools);
@@ -487,9 +495,9 @@ export function assistantNode(entry, { done = true, controls = true } = {}) {
   if(entry.fileReferences?.length)showAnswerReferences(node,entry.fileReferences);
   if (!controls) return node;
   const tools = el('div', 'msg-tools');
-  const copy = el('button', 'msg-tool', '复制');
+  const copy = el('button', 'msg-tool', translateUI("message.copy","复制"));
   copy.type = 'button';
-  copy.title = '复制回复';
+  copy.title = translateUI("message.copyReply","复制回复");
   copy.addEventListener('click', async () => { if (await copyText(entry.text || '')) flashButton(copy); });
   tools.appendChild(copy);
   node.appendChild(tools);
@@ -530,11 +538,23 @@ export function fillToolCard(node, entry) {
   node.querySelector('.name').textContent = boundedTextSlice(toolLabel(entry.name), { maxBytes: 256 }).text;
   node.querySelector('.arg').textContent = boundedTextSlice(toolSummary(entry.name, entry.args), { maxBytes: 512 }).text;
   const length = typeof entry.result === 'string' ? entry.result.length : 0;
-  node.querySelector('.state').textContent = (entry.done ? (entry.error ? '失败' : '完成') : '运行中') + (length ? ` · ${length} 字符` : '');
+  node.querySelector('.state').textContent = (entry.done ? (entry.error ? translateUI("tool.failed","失败") : translateUI("tool.done","完成")) : translateUI("tool.running","运行中")) + (length ? translateUI("tool.chars"," · {count} 字符", {count:length}) : '');
   // A closed card must not parse, stringify, highlight or diff its body.
   if (node.open) renderToolBody(node, entry);
 }
 
+function toolSourceCaption(label){
+  switch(label){
+    case "输出": return translateUI("tool.resultOutput","输出");
+    case "修改": return translateUI("tool.resultEdit","修改");
+    case "写入内容": return translateUI("tool.resultWrite","写入内容");
+    case "修改前": return translateUI("tool.resultBefore","修改前");
+    case "修改后": return translateUI("tool.resultAfter","修改后");
+    case "命令": return translateUI("tool.resultCommand","命令");
+    case "参数摘要": return translateUI("tool.resultParameters","参数摘要");
+    default: return label;
+  }
+}
 function toolSources(entry, editIndex = 0) {
   const sources = [];
   const add = (label, text) => { if (typeof text === 'string' && text.length) sources.push({ label, text }); };
@@ -574,21 +594,21 @@ function renderToolBody(node, entry) {
   let select = body.querySelector('.tool-source-select');
   const selected = select?.value;
   if (!content) {
-    select = el('select', 'tool-source-select'); select.setAttribute('aria-label', '工具内容');
+    select = el('select', 'tool-source-select'); select.setAttribute('aria-label', translateUI("tool.content","工具内容"));
     content = el('div', 'tool-bounded-content'); body.replaceChildren(select, content);
     select.addEventListener('change', () => {
       if (!node.isConnected || !node.open) return;
       const current = toolViews.get(node);
       const source = current && toolSources(current.entry, current.editIndex).find(item => item.label === select.value);
       boundedViews.delete(content);
-      renderBoundedText(content, source?.text || '（无输出）');
+      renderBoundedText(content, source?.text || translateUI("tool.empty","（无输出）"));
     });
   }
   let editPages = body.querySelector('.tool-edit-pages');
   if (editCount > 1) {
     if (!editPages) {
       editPages = el('div', 'tool-edit-pages bounded-text-pages');
-      for (const [direction, title] of [[-1, '上一项修改'], [1, '下一项修改']]) {
+      for (const [direction, title] of [[-1, translateUI("tool.previousEdit","上一项修改")], [1, translateUI("tool.nextEdit","下一项修改")]]) {
         const button = el('button', 'msg-tool', title); button.type = 'button'; button.dataset.editStep = String(direction);
         button.addEventListener('click', () => {
           if (!node.isConnected || !node.open) return;
@@ -602,16 +622,17 @@ function renderToolBody(node, entry) {
     }
     editPages.querySelector('[data-edit-step="-1"]').disabled = state.editIndex === 0;
     editPages.querySelector('[data-edit-step="1"]').disabled = state.editIndex >= editCount - 1;
-    editPages.querySelector('.tool-edit-index').textContent = `第 ${state.editIndex + 1} / ${editCount} 项修改`;
+    editPages.querySelector('.tool-edit-index').textContent = translateUI("tool.editIndex","第 {current} / {count} 项修改", {current:state.editIndex+1,count:editCount});
   } else editPages?.remove();
   const labels = sources.map(source => source.label);
   if (Array.from(select.options, option => option.value).join('|') !== labels.join('|')) {
-    select.replaceChildren(...labels.map(label => { const option = el('option', '', label); option.value = label; return option; }));
+    select.replaceChildren(...labels.map(label => { const option = el('option', '', toolSourceCaption(label)); option.value = label; return option; }));
     if (labels.includes(selected)) select.value = selected;
   }
+  for(const option of select.options)option.textContent=toolSourceCaption(option.value);
   select.hidden = labels.length < 2;
   const source = sources.find(item => item.label === select.value) || sources[0];
-  renderBoundedText(content, source?.text || (entry.done ? '（无输出）' : '运行中…'));
+  renderBoundedText(content, source?.text || (entry.done ? translateUI('tool.empty','（无输出）') : translateUI("tool.runningEllipsis","运行中…")));
 }
 
 export function toolResultDetails(result) {
@@ -622,11 +643,12 @@ export function toolResultDetails(result) {
 export function activityGroup() {
   const node = el('details', 'activity');
   node.innerHTML = '<summary><span class="chev">▸</span><span class="label">工作过程</span><span class="count"></span><span class="spinner"></span></summary><div class="activity-body"></div>';
+  node.querySelector('.label').textContent = translateUI("activity.label","工作过程");
   return node;
 }
 
 export function updateActivity(node, count, running) {
-  node.querySelector('.count').textContent = count + ' 步';
+  node.querySelector('.count').textContent = translateUI("activity.steps","{count} 步", {count});
   node.classList.toggle('running', running);
   if (running) node.open = true;
 }
@@ -643,12 +665,12 @@ export function relativeTime(iso) {
   if (!Number.isFinite(t)) return '';
   const diff = Date.now() - t;
   const m = Math.round(diff / 60000);
-  if (m < 1) return '刚刚';
-  if (m < 60) return m + ' 分钟前';
+  if (m < 1) return translateUI("time.now","刚刚");
+  if (m < 60) return translateUI("time.minutesAgo","{count} 分钟前", {count:m});
   const h = Math.round(m / 60);
-  if (h < 24) return h + ' 小时前';
+  if (h < 24) return translateUI("time.hoursAgo","{count} 小时前", {count:h});
   const d = Math.round(h / 24);
-  if (d < 7) return d + ' 天前';
+  if (d < 7) return translateUI("time.daysAgo","{count} 天前", {count:d});
   return new Date(t).toLocaleDateString();
 }
 

@@ -13,7 +13,7 @@
 **🔑 支持单个账号，多人安全分享使用 — 绝对不采用任何反代技术**<br>
 **Share one account safely across your whole team — absolutely no reverse-proxy technology**
 
-[Quick Start](#quick-start) · [Team Deployment](docs/deployment.md) · [English](#english) · [简体中文](#简体中文) · [Coffee Cats](#meet-the-coffee-cats)
+[Quick Start](#quick-start) · [Web language packs / 界面语言包](docs/web-language-packs.md) · [Team Deployment](docs/deployment.md) · [English](#english) · [简体中文](#简体中文) · [Coffee Cats](#meet-the-coffee-cats)
 
 ![Version](https://img.shields.io/badge/snapshot-v2.0.9-795548?style=flat-square)
 ![Pi](https://img.shields.io/badge/Agent-Pi-4668b0?style=flat-square)

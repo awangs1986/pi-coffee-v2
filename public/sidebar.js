@@ -1,3 +1,4 @@
+import { t as translateUI } from './i18n.js';
 // Pure sidebar / usage logic for the browser shell (no DOM). Kept separate so
 // it can be unit-tested; app.js renders whatever these functions decide.
 // Time buckets for the sidebar; lives here (not render.js) so this module stays DOM-free.
@@ -119,8 +120,8 @@ export function usageBadge(limits) {
   if (!limits) return null;
   const parts = [];
   let worst = 100;
-  if (limits.fiveHour) { const r = remaining(limits.fiveHour); parts.push('5h 余 ' + r + '%'); worst = Math.min(worst, r); }
-  if (limits.weekly) { const r = remaining(limits.weekly); parts.push('周 余 ' + r + '%'); worst = Math.min(worst, r); }
+  if (limits.fiveHour) { const r = remaining(limits.fiveHour); parts.push(translateUI("usage.fiveHourRemaining","5h 余 {percent}%", {percent:r})); worst = Math.min(worst, r); }
+  if (limits.weekly) { const r = remaining(limits.weekly); parts.push(translateUI("usage.weekRemaining","周 余 {percent}%", {percent:r})); worst = Math.min(worst, r); }
   if (parts.length === 0) return null;
   return { text: parts.join(' · '), level: worst <= 10 ? 'danger' : worst <= 25 ? 'warn' : 'ok' };
 }
@@ -130,17 +131,17 @@ export function formatReset(iso, now = Date.now()) {
   if (!iso) return '';
   const ms = new Date(iso).getTime() - now;
   if (!Number.isFinite(ms)) return '';
-  if (ms <= 0) return '即将重置';
+  if (ms <= 0) return translateUI("usage.resetSoon","即将重置");
   const totalMin = Math.round(ms / 60000);
   const days = Math.floor(totalMin / 1440);
   const hours = Math.floor((totalMin % 1440) / 60);
   const mins = totalMin % 60;
   const parts = [];
-  if (days) parts.push(days + ' 天');
-  if (hours) parts.push(hours + ' 小时');
-  if (!days && mins) parts.push(mins + ' 分');
-  if (parts.length === 0) parts.push('1 分');
-  return parts.join(' ') + '后重置';
+  if (days) parts.push(translateUI("usage.days","{count} 天", {count:days}));
+  if (hours) parts.push(translateUI("usage.hours","{count} 小时", {count:hours}));
+  if (!days && mins) parts.push(translateUI("usage.minutes","{count} 分", {count:mins}));
+  if (parts.length === 0) parts.push(translateUI('usage.minutes','{count} 分',{count:1}));
+  return translateUI("usage.resetAfter","{duration}后重置", {duration:parts.join(' ')});
 }
 
 // ---------- docked diff review (P2) ----------
