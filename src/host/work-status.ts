@@ -25,7 +25,7 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
  status().then(value=>console.log(JSON.stringify(value))).catch(()=>{
   console.error(process.argv[3]&&process.argv[3]!=='test'
    ?'Original receipt unavailable. Never replay uncertain actions.'
-   :'Lookup unavailable. No remote operation sent. Use independent SSH for a new authorized explicit target.');
+   :'Lookup unavailable. No remote operation sent. Use native SSH only with an independently authorized login for the requested host. Never assume the Host username.');
   process.exitCode=1;
  });
 }

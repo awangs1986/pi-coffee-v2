@@ -6,10 +6,10 @@ import {isIP} from 'node:net';
 import {resolve} from 'node:path';
 import type {Writable} from 'node:stream';
 import type {Runner} from './runners.js';
-export type RunnerOperation=({kind:'test';environment?:'windows'|'wsl';requireKnownHost?:true}|{kind:'exec';command:string;requireKnownHost?:true;localSendInput?:Buffer;desktopSetup?:boolean;desktopInput?:Buffer;desktopTimeoutMs?:number;checkDesktop?:boolean;environment?:'windows'|'wsl'}|{kind:'upload';local:string;requireKnownHost?:true;desktopSetup?:boolean;desktopTimeoutMs?:number;remote:string}|{kind:'download';local:string;remote:string})&{signal?:AbortSignal;singleFile?:boolean};
-export interface RunnerResult {code:number;stdout:string;stderr:string;}
+import {runnerStart,type StartEvidence} from './runner-start.js';
+export type RunnerOperation=({kind:'test';environment?:'windows'|'wsl';requireKnownHost?:true}|{kind:'exec';command:string;workdir?:'login'|'configured';reportStart?:true;inputPrefix?:number;requireKnownHost?:true;localSendInput?:Buffer;desktopSetup?:boolean;desktopInput?:Buffer;desktopTimeoutMs?:number;checkDesktop?:boolean;environment?:'windows'|'wsl'}|{kind:'upload';local:string;requireKnownHost?:true;desktopSetup?:boolean;desktopTimeoutMs?:number;remote:string}|{kind:'download';local:string;remote:string})&{signal?:AbortSignal;singleFile?:boolean};
+export interface RunnerResult {code:number;stdout:string;stderr:string;execution?:StartEvidence;}
 const sh=(s:string)=>"'"+s.replaceAll("'","'\\''")+"'";
-const ps=(s:string)=>"'"+s.replaceAll("'","''")+"'";
 // The outer cmd resolves a PATH entry or an absolute fallback, never a bare
 // executable from the working directory. Probe before sending the payload.
 // An exit from the payload (even nonzero) is final, not a reason to try again.
@@ -33,13 +33,41 @@ export function runnerInvocation(runner:Runner,knownHosts:string,operation:Runne
  if(useWsl&&runner.platform!=='windows')throw new Error('WSL execution requires a Windows SSH computer');
  const command=operation.kind==='test' ? (runner.platform==='windows'&&!useWsl?"Write-Output 'coffee-runner-ready'":"printf '%s\\n' coffee-runner-ready") : operation.command;
  if(!command||command.length>65536||command.includes('\0'))throw new Error('Invalid remote command');
- // Stream UTF-8 directly to wsl.exe: avoid PowerShell's legacy native quoting and ASCII pipeline.
- const wslScript=`$p=New-Object System.Diagnostics.Process; $p.StartInfo.FileName='wsl.exe'; $p.StartInfo.Arguments='--exec sh'; $p.StartInfo.UseShellExecute=$false; $p.StartInfo.WorkingDirectory=(Get-Location).ProviderPath; $p.StartInfo.RedirectStandardInput=$true; if (-not $p.Start()) { throw 'Unable to start WSL' }; $bytes=[Convert]::FromBase64String('${Buffer.from(command+'\n','utf8').toString('base64')}'); $p.StandardInput.BaseStream.Write($bytes,0,$bytes.Length); $p.StandardInput.BaseStream.Close(); $p.WaitForExit(); exit $p.ExitCode`;
- const script=runner.platform==='windows'
-  ? "$ErrorActionPreference='Stop'; "+(runner.workdir&&!(operation.kind==='exec'&&operation.desktopSetup)?`Set-Location -LiteralPath ${ps(runner.workdir)}; `:'')+(useWsl?wslScript:`& { ${command}\n}; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }; if (-not $?) { exit 1 }`)
-  : (runner.workdir?`cd -- ${sh(runner.workdir)} && `:'')+`sh -lc ${sh(command)}`;
- const remote=runner.platform==='windows'?windowsLauncher(script):script;
- return {program:'ssh',args:[...options,'-p',String(runner.port),'-l',runner.username,'--',runner.host,remote]};
+ // Probes, file transport and staged inputs own their location. A Work
+ // command can also explicitly choose the same account's login directory.
+ const op=operation.kind==='exec'?operation:undefined;
+ const offset=op?.inputPrefix??0;
+ const dir=op&&!offset&&!op.desktopSetup&&!op.localSendInput&&op.workdir!=='login'?runner.workdir:'';
+ const launch=op&&(dir||offset||useWsl||op.reportStart)
+  ?runnerStart(dir,!!offset):undefined;
+ const guard=command.slice(0,offset),body=command.slice(offset);
+ const args=[...options,'-p',String(runner.port),'-l',runner.username,'--',runner.host];
+ if(runner.platform!=='windows'){
+  const start=launch?launch.posix()+(guard?`trap ${sh(launch.shellInputsFailed)} 0\n${guard}\ntrap - 0\n`:'')+launch.shellStarted+'\n':'';
+  args.push('sh -lc '+sh(start+body));
+  return {program:'ssh',args,launch};
+ }
+ let script="$ErrorActionPreference='Stop'; "+(launch?.powershell()??'');
+ if(useWsl){
+  // The launch marker belongs inside the selected distribution, after
+  // validating its real cwd. A successful wsl.exe spawn is not enough.
+  const prefix=launch?launch.wsl()+launch.shellStarted+'\n':'';
+  const bytes=Buffer.from(prefix+body+'\n','utf8').toString('base64');
+  script+=`$p=New-Object System.Diagnostics.Process; $p.StartInfo.FileName='wsl.exe'; $p.StartInfo.Arguments='--exec sh'; $p.StartInfo.UseShellExecute=$false; $p.StartInfo.WorkingDirectory=(Get-Location).ProviderPath; $p.StartInfo.RedirectStandardInput=$true; try { if (-not $p.Start()) { throw 'Unable to start WSL' } } catch { ${launch?.wslFailed??'throw'}; exit 73 }; $bytes=[Convert]::FromBase64String('${bytes}'); $p.StandardInput.BaseStream.Write($bytes,0,$bytes.Length); $p.StandardInput.BaseStream.Close(); $p.WaitForExit(); exit $p.ExitCode`;
+ }else{
+  if(guard&&launch)script+=`try {\n${guard}\n} catch { ${launch.inputsFailed}; exit 73 }\n`;
+  script+=`${launch?launch.started+'; ':''}& { ${body}\n}; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }; if (-not $?) { exit 1 }`;
+ }
+ let remote=windowsLauncher(script);
+ // cmd.exe truncates long encoded commands. For ordinary commands only,
+ // send the complete script as UTF-8 on the otherwise unused input pipe.
+ let scriptInput:Buffer|undefined;
+ if(remote.length>8000&&op&&!op.localSendInput&&!op.desktopInput&&!op.desktopSetup){
+  scriptInput=Buffer.from(script,'utf8');
+  remote=windowsLauncher(`$ErrorActionPreference='Stop'; $r=[IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.Encoding]::UTF8); $s=$r.ReadToEnd(); if($s.Length -ne ${script.length}){throw 'Incomplete runner input'}; & ([ScriptBlock]::Create($s))`);
+ }
+ args.push(remote);
+ return {program:'ssh',args,launch,scriptInput};
 }
 // Resolve at dispatch and use the checked number for SSH/SCP, including
 // every staging step. Inventory and tool discovery perform no DNS lookup.
@@ -134,8 +162,9 @@ export async function runRunner(runner:Runner,password:string|undefined,knownHos
  const grant=operation.kind==='exec'?operation.localSendInput:undefined;
  if(grant&&(operation.kind!=='exec'||!operation.requireKnownHost||operation.desktopInput||operation.desktopSetup||
     operation.environment==='wsl'||grant.length>16384))throw Error('Invalid LocalSend grant');
- const input=operation.kind==='exec'?grant??operation.desktopInput:undefined;
- if(input&&!grant&&(operation.kind!=='exec'||!operation.desktopSetup||runner.platform!=='windows'||operation.environment!=='windows'||
+ const scriptInput='scriptInput' in invocation?invocation.scriptInput:undefined;
+ const input=operation.kind==='exec'?grant??operation.desktopInput??scriptInput:undefined;
+ if(input&&!scriptInput&&!grant&&(operation.kind!=='exec'||!operation.desktopSetup||runner.platform!=='windows'||operation.environment!=='windows'||
     input.length>4*1024*1024))throw Error('Invalid desktop package stream');
  const setupTimeout='desktopSetup' in operation&&operation.desktopSetup
    ? Math.min(45000,Math.max(1,operation.desktopTimeoutMs??45000)):600000;
@@ -150,10 +179,17 @@ export async function runRunner(runner:Runner,password:string|undefined,knownHos
   const collect=(chunk:Buffer,out:boolean)=>{size+=chunk.length;if(size>1024*1024){fail('Remote output exceeded 1 MiB');return;}if(out)stdout+=chunk.toString();else stderr+=chunk.toString();};
   child.stdout!.on('data',c=>collect(c,true));child.stderr!.on('data',c=>collect(c,false));
   child.on('error',()=>{clearTimeout(timer);reject(new Error('SSH could not start; install openssh-client and sshpass on the Host for password authentication'));});
-  child.on('close',code=>{clearTimeout(timer);if(failure)reject(new Error(failure));else resolve({code:code??1,stdout,stderr});});
+  child.on('close',code=>{
+   clearTimeout(timer);
+   if(failure)return reject(new Error(failure));
+   const result={code:code??255,stdout,stderr};
+   if('launch' in invocation&&invocation.launch)
+    return resolve({...result,...invocation.launch.read(stdout,result.code,stderr)});
+   resolve(result);
+  });
   if(input){
    // Private grant or package bytes on stdin. sshpass uses only its dedicated fd 3.
-   child.stdin!.on('error',()=>fail(grant?'LocalSend interrupted':'Desktop package stream interrupted'));
+   child.stdin!.on('error',()=>fail(grant?'LocalSend interrupted':scriptInput?'Runner input interrupted':'Desktop package stream interrupted'));
    child.stdin!.end(input);
   }
   if(password){const pipe=child.stdio[3] as Writable;pipe.on('error',()=>undefined);pipe.end(password+'\n');}

@@ -3,6 +3,8 @@ import hmac
 import json
 import logging
 import os
+import re
+import shlex
 import socket
 import sys
 import threading
@@ -58,14 +60,20 @@ class Receiver(paramiko.ServerInterface):
     def check_channel_exec_request(self, channel, command):
         # Match the OpenSSH invocation exactly. No request value becomes a
         # command, path, error message or audit payload.
-        allowed = (
-            {b"sh -lc 'printf alpha'": "alpha"},
-            {b"sh -lc 'printf beta'": "beta", b"sh -lc 'printf gamma'": "gamma"},
-        )[self.index]
-        if command not in allowed or self.marker is not None:
+        # Accept only the launcher marker and the original fixed command.
+        # No shell evaluation, even for a malformed or extra command.
+        try:
+            argv = shlex.split(command.decode("ascii"))
+        except (UnicodeError, ValueError):
+            return False
+        if len(argv) != 3 or argv[:2] != ["sh", "-lc"]:
+            return False
+        launch = re.fullmatch(r"printf '%s\\n' '(coffee-[0-9a-f]{32}:started)'\nprintf (alpha|beta|gamma)", argv[2])
+        if not launch or launch[2] not in ({"alpha"}, {"beta","gamma"})[self.index] or self.marker is not None:
             emit(self.target, "unexpected")
             return False
-        self.marker = allowed[command]
+        self.launch = launch[1]
+        self.marker = launch[2]
         emit(self.target, "started-" + self.marker)
         self.request.set()
         return True
@@ -110,7 +118,7 @@ def serve(listener, index, host_key):
                     emit(endpoint.target, "timeout")
                     continue
                 with channel:
-                    channel.sendall(endpoint.marker.encode("ascii"))
+                    channel.sendall((endpoint.launch + "\n" + endpoint.marker).encode("ascii"))
                     channel.send_exit_status(0)
                     channel.shutdown_write()
                     emit(endpoint.target, "completed-" + endpoint.marker)

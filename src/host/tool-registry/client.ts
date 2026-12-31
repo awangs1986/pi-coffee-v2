@@ -1,9 +1,9 @@
 import {createHash} from 'node:crypto';
-import {WORK_TARGET_RULE,INDEPENDENT_SSH_RULE,PREVIOUS_HOST_ENVIRONMENT,PREVIOUS_WORK_POLICY,PREVIOUS_WORK_TARGET_RULE,PREVIOUS_WORK_TOOLS_HINT} from '../session-instructions.js';
+import {INDEPENDENT_SSH_RULE,PREVIOUS_HOST_ENVIRONMENT,PREVIOUS_WORK_POLICY,PREVIOUS_WORK_TARGET_RULE,PREVIOUS_WORK_TOOLS_HINT,revision3WorkHints} from '../session-instructions.js';
 export interface DesktopEndpoint {registry:true;url:string;token:string;access:'session'}
 const object={type:'object',additionalProperties:false} as const;
 export const fixedTools=[
- {name:'search',annotations:{readOnlyHint:true,openWorldHint:false},description:'Use exact queries, one name per query. GUI after native Windows SSH: {"query":"desktop.ssh"}. Save future test choice: {"query":"runner.select"} (native for unregistered SSH). Defaults: runner.inspect, intent=test and platform. Dedicated: origin=testing. Personal: origin=sshme. Saved logins: query=connections then target. Put target in its own field. Commands: runner.exec. Files: runner.transfer. Logs/status/files: target + intent=maintain. Continue: resume=auto or workRef. Never redirect pending work.',
+ {name:'search',annotations:{readOnlyHint:true,openWorldHint:false},description:'Use exact queries, one name per query. GUI after native Windows SSH: {"query":"desktop.ssh"}. Save future test choice: {"query":"runner.select"} (native for unregistered SSH). Defaults: runner.inspect, intent=test and platform. Dedicated managed login: origin=testing. Personal: origin=sshme. Named logins only: query=connections then target. Put target in its own field. Commands: runner.exec. Files: runner.transfer. Logs/status/files: target + intent=maintain. Continue: resume=auto or workRef. Never redirect pending work.',
   inputSchema:{...object,properties:{query:{type:'string',minLength:1,maxLength:256},limit:{type:'integer',minimum:1,maximum:5},
     origin:{type:'string',enum:['testing','sshme']},intent:{type:'string',enum:['test','assist','maintain']},
     job:{type:'string',pattern:'^[a-zA-Z0-9_.-]{1,48}$',description:'Stable non-secret work label for the same suite across turns.'},
@@ -82,6 +82,16 @@ export async function requestTool(endpoint:DesktopEndpoint,tool:string,args:unkn
   body={status:'refused',reason:'expired_session',dispatch:'not_sent',canReplay:false,matches:[]};
  }
  const {image,...report}=body;
+ // Both adapters receive the same Host evidence. Never infer business
+ // startup from localized command output, the SSH exit code or testStarted.
+ if((tool==='call'||tool==='exec')&&report.provider==='runner'&&(report.status==='error'||report.status==='effect_unknown')){
+  if(report.status==='effect_unknown'||report.dispatch==='unknown'||report.businessStarted==='unknown')
+   report.next??='Check the original operation on the same machine. Never replay an uncertain command.';
+  else if(report.businessStarted==='not_started'&&(report.phase==='workdir'||report.phase==='wsl'))
+   report.next??='The command did not start. Keep the same target and login (the selected remote test machine, whether default or explicitly changed). Use workdir=login to find and verify a suitable remote test directory, then explicitly enter it before running. Do not change defaults, ask for saved credentials, or run on the production Host.';
+  else if(report.businessStarted==='started')
+   report.next??='The command started. Check its result. Do not repeat it as a login or directory fix.';
+ }
  if(report.status==='refused'&&report.dispatch==='not_sent'&&typeof report.reason==='string'&&Object.hasOwn(recoverySteps,report.reason)){
   const [phase,next]=recoverySteps[report.reason as keyof typeof recoverySteps];
   report.phase??=phase;report.next??=next;
@@ -139,7 +149,8 @@ const originalWorkHint='Use Coffee Tools for testing, files and remote GUI. Run 
 const desktopHint='For authorized GUI work use desktop.inspect with window read-only first, then its returned ID with requestControl=true for edits. Use desktop.run with the latest control view. Verify results. Never use shell GUI input, switch machines or replay uncertain actions.';
 const targetGuard='Verify purpose=sshme with inspect before acting. Never read runner configuration, use a test machine or substitute another connection. If unavailable, stop and request /sshme again.';
 export const legacyAssistanceHints=[
- WORK_TARGET_RULE+' Use Coffee Tools for managed remote work and GUI. Check runner.inspect for managed target status. Use runner.select for explicit future test choices only.',
+ ...revision3WorkHints,
+ revision3WorkHints[0]+' Use Coffee Tools for managed remote work and GUI. Check runner.inspect for managed target status. Use runner.select for explicit future test choices only.',
  'Within PI Coffee Work only, if tools fail check the same target with node "$PI_COFFEE_WORK_STATUS" ORIGIN [operationId] or ORIGIN test [linux|windows] [job]. Never replay uncertain actions or use shell GUI input.',
  PREVIOUS_HOST_ENVIRONMENT,PREVIOUS_WORK_TARGET_RULE,PREVIOUS_WORK_TOOLS_HINT,PREVIOUS_WORK_POLICY,
  PREVIOUS_WORK_POLICY+' Use Coffee Tools for managed remote work and GUI. Check runner.inspect for managed target status.',

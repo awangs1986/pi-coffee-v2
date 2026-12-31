@@ -21,6 +21,7 @@ async function capture(page,step){
  await page.screenshot({path:join(process.env.EVIDENCE_DIR,step+'.png'),mask:[page.locator('input[type=password]')]});
 }
 const once=secret(),saved=secret(),override=secret(),deliveries=[],receivers=[],errors=[];
+const plain='请通过 SSH 在 ops@independent.test 上查看主机名。';
 const clean=text=>![once,saved,override].some(s=>text.includes(s));
 let host,web,browser;
 async function stop(){await web?.close();await host?.close();}
@@ -44,8 +45,15 @@ async function service(task){
    const raw=await response.text();assert(clean(raw),'secret in registry');return JSON.parse(raw);
   };
   session.prompt=async(text,...args)=>{
-   const index=deliveries.length;
    assert(clean(text),'secret in prompt');
+   // Check verbatim delivery to the native adapter before any login exists.
+   // This fixture cannot establish autonomous model behavior or real SSH.
+   if(!deliveries.length){
+    assert(text===plain,'ordinary SSH request was rewritten');
+    deliveries.push(text);
+    return prompt(text,...args);
+   }
+   const index=deliveries.length-1;
    const {connections}=await call('search',{query:'connections'});
    assert(connections?.length===1&&connections[0].name==='Saved'&&connections[0].scope==='conversation'&&!('host' in connections[0]),'wrong retained login');
    if(index===2){
@@ -78,6 +86,10 @@ async function service(task){
  page.setDefaultTimeout(8000);
  page.on('pageerror',()=>errors.push('pageerror'));
  page.on('console',message=>{if(!clean(message.text()))errors.push('private text in console');});
+ page.on('request',r=>{
+  if(new URL(r.url()).pathname==='/api/runners'&&!['list','temporary'].includes(r.postDataJSON()?.action))
+   errors.push('unexpected connection management request');
+ });
  page.on('response',r=>{
   if(new URL(r.url()).pathname==='/api/runners'&&!r.ok())errors.push('runner HTTP '+r.status());
  });
@@ -99,41 +111,58 @@ async function send(page){
  assert(clean(await page.evaluate(()=>JSON.stringify([document.body.innerText,localStorage,sessionStorage]))),'secret in browser storage');
 }
 try{
- browser=await chromium.launch({headless:true});
+ browser=await chromium.launch({headless:true,...(process.env.BROWSER_EXECUTABLE?{executablePath:process.env.BROWSER_EXECUTABLE}:{})});
  const {task,page}=await service();
  const {hostBackendCommit,webBackendCommit,frontendCommit}=await (await page.request.get(new URL('/api/release',page.url()).href)).json();
  const editor=page.locator('#prompt'),notice=page.locator('#work-ssh-retention');
- async function privateLogin(scope,host,password){
-  await page.waitForFunction(()=>!document.querySelector('#work-ssh-btn')?.hidden);
-  const response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/runners'&&
-   r.request().postDataJSON()?.action==='connection_settings');
-  await page.locator('#work-ssh-btn').evaluate(button=>button.click());
-  const reply=await response;
-  assert(reply.ok(),'settings HTTP '+reply.status());
-  await page.locator('#work-ssh-scope').selectOption(scope);
-  if(scope!=='once')await page.locator('#work-ssh-name').fill('Saved');
-  await page.locator('#work-ssh-host').fill(host);
-  await page.locator('#work-ssh-username').fill('ops');
-  await page.locator('#work-ssh-password').fill(password);
-  await page.locator('#work-ssh-save').click();
-  if(scope==='conversation'){
-   await page.locator('#work-ssh-list [data-forget]').waitFor();
-   await page.locator('#work-ssh-tests summary').click();
-   await page.locator('#work-ssh-test-platform').selectOption('linux');
-   await page.locator('#work-ssh-test-target').selectOption({index:1});
-   await page.locator('#work-ssh-test-save').click();
-   await page.locator('#work-ssh-test-list').getByText(/本对话.*Linux.*Saved/).waitFor();
-   assert(receivers.length===0&&deliveries.length===0,'saving choice started a test or sent a prompt');
-   await capture(page,'01-selection');
-   await page.locator('#work-ssh-close').click();
-  }
-  await page.locator('#work-ssh-dialog').waitFor({state:'hidden'});
-  await page.waitForFunction(()=>document.querySelector('#work-ssh-form')?.hidden);
+ await page.setViewportSize({width:1380,height:860});
+ await page.locator('#once-login-btn').waitFor();
+ await page.locator('#brand-menu-btn').click();
+ await page.locator('#brand-menu').waitFor();
+ assert(!await page.locator('#work-ssh-btn,#work-ssh-dialog,#work-ssh-form,#work-ssh-tests').count()&&
+  !(await page.locator('body').textContent()).includes('Work 的 SSH 连接'),'legacy Work SSH management UI remains');
+ await capture(page,'01-work-menu');
+ await page.locator('#runners-btn').click();
+ await page.locator('#runners-dialog #runner-workdir').waitFor();
+ await page.locator('#runners-close').click();
+ await editor.fill('/sshme');
+ await page.locator('#send').click();
+ await page.locator('#sshme-dialog #sshme-password').waitFor();
+ await page.locator('#sshme-close').click();
+ assert(!receivers.length&&!deliveries.length,'opening settings started work');
+ await editor.fill(plain);
+ await send(page);
+ assert(deliveries[0]===plain&&!receivers.length,'ordinary request needed login registration');
+
+ // Seed prior-version state through the existing API outside the page.
+ // The new Browser must neither require the old editors nor delete this login.
+ const {origin}=new URL(page.url());
+ const seed=async(action,args={})=>{
+  const response=await page.request.post(origin+'/api/runners',{headers:{origin,'x-coffee-expected-scope':user},
+   data:{action,conversationId:task,...args}});
+  assert(response.ok(),'fixture '+action+' returned '+response.status());
+  return response.json();
+ };
+ const scope='conversation';
+ await seed('add_connection',{scope,editToken:(await seed('connection_settings')).editToken,
+  connection:{host:'saved.test',port:22,platform:'linux',username:'ops',password:saved,name:'Saved'}});
+ const {connections,editToken,testChoices}=await seed('connection_settings');
+ const selected=await seed('select_target',{editToken,version:testChoices.version,
+  choice:{scope,action:'set',platform:'linux',target:connections[0].target}});
+ assert(selected.status==='verified'&&selected.dispatch==='not_sent','fixture selection failed');
+
+ async function privateLogin(host,password){
+  await page.locator('#once-login-btn').click();
+  await page.locator('#once-login-host').fill(host);
+  await page.locator('#once-login-username').fill('ops');
+  await page.locator('#once-login-password').fill(password);
+  await page.locator('#once-login-attach').click();
+  await page.locator('#once-login-form').waitFor({state:'hidden'});
+  assert(!await page.locator('#once-login-password').inputValue(),'password retained in private form');
  }
  const initial='请在这两台机器查看状态。';
  await editor.fill(initial);
- await privateLogin('conversation','saved.test',saved);
- await privateLogin('once','once.test',once);
+ await privateLogin('once.test',once);
  assert(await editor.inputValue()===initial,'private login changed original text');
  await page.setViewportSize({width:420,height:815});
  assert(await notice.evaluate(e=>e.scrollWidth<=e.clientWidth),'retention overflows narrow screen');
@@ -143,7 +172,7 @@ try{
  }
  await capture(page,'02-once');
  await send(page);
- await privateLogin('once','saved.test',override);
+ await privateLogin('saved.test',override);
  await editor.fill('只用一次查看状态');
  assert((await notice.innerText()).includes('不保存登录'),'single-use override promoted');
  await capture(page,'03-override');
@@ -153,9 +182,9 @@ try{
  await next.page.locator('#prompt').fill('继续刚才那个。');
  await send(next.page);
  await capture(next.page,'04-restored');
- assert(deliveries.length===3&&deliveries[0]===initial,'unexpected message');
+ assert(deliveries.length===4&&deliveries[1]===initial,'unexpected message');
  assert(receivers.join(',')==='once.test:once,saved.test:saved,saved.test:override,saved.test:saved','wrong login after restart');
  assert(!errors.length,'browser error');
  console.log('REMOTE_WORK '+JSON.stringify({browser:browser.version(),hostBackendCommit,webBackendCommit,frontendCommit,messages:deliveries.length,receivers:receivers.length,
-  retained:1,choiceAfterRestart:'linux',oldCredentialAfterRestart:true,plaintextInPrompt:false,errors:errors.length}));
+  workMenuRemoved:true,plainTextUnchanged:true,retained:1,choiceAfterRestart:'linux',oldCredentialAfterRestart:true,plaintextInPrompt:false,errors:errors.length}));
 }finally{await browser?.close();await stop();await rm(root,{recursive:true,force:true});}

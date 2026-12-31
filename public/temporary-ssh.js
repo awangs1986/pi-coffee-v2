@@ -1,6 +1,61 @@
 // The editor owns secrets until the Host prepares a single operation. Neither
 // a masked draft nor a previously rendered turn can supply a password by itself.
 import {randomId} from './ids.js';
+
+// An optional message attachment. Opening or cancelling this form never
+// reads or changes the user's saved connections, personal session or target.
+export function bindOnceLogin({scope,attach,notify}){
+ const field=name=>document.getElementById('once-login-'+name);
+ const button=field('btn'),form=field('form'),password=field('password'),method=field('method');
+ if(!button||!form)return;
+ let owner;
+ function reset(){
+  owner=undefined;
+  form.hidden=true;
+  button.setAttribute('aria-expanded','false');
+  form.reset();password.value='';password.disabled=false;password.required=true;
+ }
+ function refresh(){
+  const current=scope();
+  button.hidden=!current;
+  if(owner&&current!==owner)reset();
+ }
+ function cancel(){
+  reset();
+  button.focus();
+ }
+ button.onclick=()=>{
+  if(owner){cancel();return;}
+  owner=scope();
+  if(!owner)return;
+  form.reset();password.value='';
+  form.hidden=false;
+  button.setAttribute('aria-expanded','true');
+  field('host').focus();
+ };
+ field('cancel').onclick=cancel;
+ method.onchange=()=>{
+  password.disabled=method.value==='key';
+  password.required=!password.disabled;
+  if(password.disabled)password.value='';
+ };
+ form.onsubmit=event=>{
+  event.preventDefault();
+  if(!owner||owner!==scope()){reset();return;}
+  const login={host:field('host').value.trim(),username:field('username').value.trim(),
+   port:Number(field('port').value),platform:field('platform').value,
+   ...(password.disabled?{keyOnly:true}:{password:password.value})};
+  password.value='';
+  if(!login.host||!login.username||!attach(login)){
+   notify('无法附加本次登录，请核对目标是否重复及当前对话状态。');
+   return;
+  }
+  reset();
+  document.getElementById('prompt').focus();
+ };
+ return {refresh,reset,cancel,editing:()=>!form.hidden};
+}
+
 const marker=/〔SSH·([a-f0-9-]{36})〕/g;
 const leading=/^〔SSH·([a-f0-9-]{36})〕/;
 const endpoint=/(?<![\w.-])(?:ssh:\/\/)?(?:([a-z0-9_][\w.-]{0,63})@([a-z0-9][\w.-]{0,252}|\[[a-f0-9:]+\])|(\[[a-f0-9:]+\]|(?:\d{1,3}\.){3}\d{1,3}|[a-z0-9][a-z0-9.-]{0,252}\.[a-z]{2,63}))(?::(\d{1,5}))?/ig;

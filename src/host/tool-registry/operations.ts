@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {openReceiptStore} from '../receipt-store.js';
+import type {DatabaseSync} from 'node:sqlite';
 import type {Active,Params} from './registry.js';
 
 export type WorkRoute={
@@ -95,6 +96,16 @@ export async function findWork(ctx:WorkContext,resume:string,filter:Partial<Work
  }finally{db.close();}
 }
 
+// Keep dispatch compatible with older Hosts. Only bounded launch facts
+// belong in the original receipt store, never a path, command or stderr.
+function startFacts(db:DatabaseSync,id:string){
+ if(!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='runner_start'").get())return;
+ const row=db.prepare("SELECT phase,businessStarted,directory,reason,testStarted FROM runner_start WHERE operationId=?").get(id);
+ if(!row)return;
+ return {phase:row.phase,businessStarted:row.businessStarted,...(row.directory?{directory:row.directory}:{}),
+  ...(row.reason?{reason:row.reason}:{}),...(row.testStarted===null?{}:{testStarted:row.testStarted===1})};
+}
+
 // The request survives transport replacement. Native/RPC identifiers alone
 // do not. Persist only hashes, the Host operation ID and a minimal outcome.
 export async function reserveOperation(owner:OperationOwner,active:Active,name:string,args:Params,operationId:string){
@@ -144,7 +155,7 @@ export async function reserveOperation(owner:OperationOwner,active:Active,name:s
    if(prior.turn===turn&&(!rpc||rpc!==prior.rpc))
     return {operationId:prior.operationId,status:'refused',dispatch:'not_sent',reason:'effect_unknown',canReplay:false};
    return {operationId:prior.operationId,status:prior.status,dispatch:prior.dispatch,replay:true,canReplay:false,
-    ...(prior.ref?{workRef:prior.ref}:{})};
+    ...(prior.ref?{workRef:prior.ref}:{}),...startFacts(db,String(prior.operationId))};
   }
   // Different origins can coexist only in a single live Work chain.
   // A changed configuration, a restored round or a legacy dispatch
@@ -186,6 +197,13 @@ export async function settleOperation(owner:OperationOwner,operationId:string,re
   db.exec('BEGIN IMMEDIATE');
   const changed=db.prepare("UPDATE dispatch SET status=?,dispatch=? WHERE operationId=? AND request=? AND status='effect_unknown'")
    .run(status,dispatch,operationId,digest(owner.scope,owner.task,owner.requestId)).changes;
+  if(changed&&typeof result.businessStarted==='string'&&['started','not_started'].includes(result.businessStarted)){
+   db.exec(`CREATE TABLE IF NOT EXISTS runner_start(operationId TEXT PRIMARY KEY,phase TEXT,
+     businessStarted TEXT,directory TEXT,reason TEXT,testStarted INTEGER)`);
+   const label=(value:unknown)=>typeof value==='string'&&/^[a-z_]{1,40}$/.test(value)?value:null;
+   db.prepare('INSERT INTO runner_start VALUES (?,?,?,?,?,?)').run(operationId,label(result.phase),
+    result.businessStarted,label(result.directory),label(result.reason),typeof result.testStarted==='boolean'?Number(result.testStarted):null);
+  }
   if(changed&&dispatch==='sent'&&(result.testStarted===true||status==='verified'))
    // Preserve evidence for an explicit loan without making the personal
    // computer the test default after the job ends. Unknowns remain visible.
@@ -206,7 +224,7 @@ export async function readOperation(root:string,scope:string,task:string,request
   if(row){
    const routed=db.prepare("SELECT 1 FROM sqlite_schema WHERE name='operation_route'").get();
    const route=routed&&db.prepare('SELECT origin,intent FROM operation_route WHERE operationId=?').get(operationId);
-   return {...row,...route,canReplay:false};
+   return {...row,...route,...startFacts(db,operationId),canReplay:false};
   }
  }finally{db.close();}
 }

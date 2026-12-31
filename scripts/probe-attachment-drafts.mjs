@@ -31,9 +31,6 @@ const server=createServer(async(req,res)=>{
   if(photoMode&&path==='/api/runners'&&req.method==='POST'){
     const chunks=[];for await(const c of req)chunks.push(c);
     const data=Buffer.concat(chunks),body=JSON.parse(data.toString());
-    if(body.action==='connection_settings'&&body.conversationId==='a'){
-      reply(res,{connections:[],editToken:'fixture-edit',scopes:['conversation','project','account']});return;
-    }
     if(body.action!=='temporary'||body.conversationId!=='a'){res.writeHead(400);res.end('{}');return;}
     const requestId='web-temporary-00000000-0000-4000-8000-000000000001';
     temporaryRequests.push({requestId,body,bytes:data.length});
@@ -141,13 +138,12 @@ async function photoBatch(base,scenario,photos,errors){
     let text=['temporary','plain-endpoint'].includes(scenario)?'在 tester@sample.invalid 运行测试并检查图片':'检查多张图片 '+scenario;
     await prompt.fill(text);
     if(scenario==='temporary'){
-      await page.locator('#work-ssh-btn').evaluate(button=>button.click());
-      await page.locator('#work-ssh-scope').selectOption('once');
-      await page.locator('#work-ssh-host').fill('sample.invalid');
-      await page.locator('#work-ssh-username').fill('tester');
-      await page.locator('#work-ssh-password').fill(marker);
-      await page.locator('#work-ssh-save').click();
-      await page.locator('#work-ssh-dialog').waitFor({state:'hidden'});
+      await page.locator('#once-login-btn').click();
+      await page.locator('#once-login-host').fill('sample.invalid');
+      await page.locator('#once-login-username').fill('tester');
+      await page.locator('#once-login-password').fill(marker);
+      await page.locator('#once-login-attach').click();
+      await page.locator('#once-login-form').waitFor({state:'hidden'});
       if(await prompt.inputValue()!==text)throw Error('Private login changed the draft');
     }
     if(scenario==='ordinary'){

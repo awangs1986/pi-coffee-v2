@@ -247,3 +247,29 @@ it('settles an unknown desktop effect in the original tool receipt and drain gat
   expect(accepted).toHaveLength(1);
  }finally{await f.close();journal.close();await rm(storage,{recursive:true,force:true});}
 });
+
+it.each(['pi','codex'] as const)('keeps the selected remote login for %s cwd fallback and preserves the original receipt',async engine=>{
+ const f=await fixture();
+ try{
+  const seen:string[]=[];
+  f.manager.run=async(id,op)=>{
+   if(op.kind!=='exec'||id!==f.runner.id)throw Error('unexpected route');
+   seen.push(op.workdir??'configured');
+   return op.workdir==='login'
+    ?{code:0,stdout:'isolated folder',stderr:'',execution:{phase:'command',businessStarted:'started',directory:'login'}}
+    :{code:73,stdout:'',stderr:'',execution:{phase:'workdir',businessStarted:'not_started',directory:'failed',reason:'access_denied'}};
+  };
+  const invoke=await f.open(engine);
+  const first=await invoke('runner.exec',command,1);
+  expect(first).toMatchObject({status:'error',dispatch:'sent',phase:'workdir',businessStarted:'not_started',testStarted:false});
+  expect(first.next).toContain('workdir=login');
+  const discover=await invoke('runner.exec',{...command,command:'Get-Location',workdir:'login'},2);
+  expect(discover).toMatchObject({status:'verified',phase:'command',businessStarted:'started',testStarted:false});
+  expect(seen).toEqual(['configured','login']);
+  await f.restart();await f.open(engine);
+  expect(await f.read('a',first.operationId)).toMatchObject({operationId:first.operationId,phase:'workdir',reason:'access_denied',
+   businessStarted:'not_started',dispatch:'sent',testStarted:false,canReplay:false});
+  expect(await f.read('a',discover.operationId)).toMatchObject({directory:'login',businessStarted:'started',testStarted:false});
+  expect(seen).toHaveLength(2);
+ }finally{await f.close();}
+});

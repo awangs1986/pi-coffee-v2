@@ -244,6 +244,8 @@ export class ToolRegistry {
    refused('inspect_first'):await this.attempt(d,input.arguments,signal,valid,{...active,operationId});
   if(owner)await settleOperation(owner,operationId,first).catch(()=>{});
   if(receipt)receipt.summary={operationId:first.operationId??operationId,status:first.status,dispatch:first.dispatch,
+   ...(d.name==='runner.exec'?{phase:first.phase,businessStarted:first.businessStarted,directory:first.directory,
+     testStarted:first.testStarted,reason:first.reason}:{}),
    ...(d.name==='desktop.run'?{id:first.id,progress:first.progress,verifiedThrough:first.verifiedThrough}:{} )};
   const result={provider:d.providerId,operationId,...first,
    ...(owner?.work&&first.dispatch!=='not_sent'&&!first.replay?{workRef:previous.workRef??operationId}:{})};

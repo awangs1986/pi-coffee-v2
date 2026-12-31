@@ -158,7 +158,8 @@ read. Changing machines does not repeat an operation with an unknown result.
 In Work, ordinary SSH text is passed unchanged to the native Agent. It may
 appear in its model requests and history. The composer does not infer a login,
 convert it to a managed setting or require SSHME. A user who wants the password
-kept out of that thread supplies it in the private Work connection dialog.
+kept out of that thread uses the key button in the Work composer to attach
+a one-use login privately. The private form does not manage saved connections.
 
 The one-use option attaches the selected login to the next Work request in
 memory only. The Host binds it to that request and its attachments. Navigating
