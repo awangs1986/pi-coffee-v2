@@ -8,8 +8,8 @@ const handoffReasons=new Set([
  'invalid_temporary_target','temporary_target_limit','testing_paused','testing_policy_unknown',
  'permission_revoked','coffee_client_incomplete','coffee_entry_unavailable',
 ]);
-function fail(reason:string,dispatch:'not_sent'|'unknown'='not_sent'){
- console.error(JSON.stringify({status:'refused',reason,dispatch,canReplay:false}));
+function fail(reason:string){
+ console.error(JSON.stringify({status:'refused',reason,dispatch:'not_sent',canReplay:false}));
  process.exitCode=1;
 }
 
@@ -36,10 +36,9 @@ async function handoff(){
  if(first.type!=='text')throw Error();
  const reply=JSON.parse(first.text);
  if(reply.status!=='prepared'||!/^T[1-8]$/.test(reply.target))
-  return fail(handoffReasons.has(reply.reason)?reply.reason:'desktop_login_unavailable',
-   reply.dispatch==='not_sent'?'not_sent':'unknown');
+  return fail(handoffReasons.has(reply.reason)?reply.reason:'desktop_login_unavailable');
  console.log(JSON.stringify({target:reply.target,dispatch:'not_sent',
   search:{query:'desktop.inspect',target:reply.target},
   next:'Use this exact search object. Keep target separate from query on every desktop search.'}));
 }
-handoff().catch(()=>fail('desktop_login_unavailable','unknown'));
+handoff().catch(()=>fail('desktop_login_unavailable'));
