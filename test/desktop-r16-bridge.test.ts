@@ -243,7 +243,8 @@ describe.skipIf(!assets)('native SSH desktop handoff',()=>{
    child.stdin.end(secret+'\n');
    expect((await exit)[0]).toBe(0);
    expect(log).not.toContain(secret);
-   const {target}=JSON.parse(log);
+   const {target,search:nextSearch}=JSON.parse(log);
+   expect(nextSearch).toEqual({query:'desktop.inspect',target});
    expect(target).toMatch(/^T[1-8]$/);
    const find=async(query:string)=>(await invoke('search',{query,target})).report;
    expect((await find('runner.exec')).matches).toEqual([]);

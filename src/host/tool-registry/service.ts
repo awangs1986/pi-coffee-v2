@@ -1372,9 +1372,9 @@ export class CoffeeTools {
      if(issue)return decline(issue);
      if(!open())return decline('binding_changed');
      return json(res,200,{status:'observed',matches:[],dispatch:'not_sent',
-      next:'For a requested Windows GUI action use node "$PI_COFFEE_DESKTOP_LOGIN_CLI" HOST USER PORT on the same authorized SSH endpoint, with its existing trusted host key. '+
+      next:'For the same trusted Windows SSH endpoint run node "$PI_COFFEE_DESKTOP_LOGIN_CLI" HOST USER PORT --password-stdin < PASSWORD_FILE (omit flag and redirect for key login). '+
        (testing?'This request is a project test. Pass --test. ':'Add --test for project tests. ')+
-       'With a password add --password-stdin and supply it privately, never in arguments or logs. Search desktop.inspect with the returned target, then use its control path. No registration or /sshme.'});
+       'Keep passwords out of arguments and logs. Pass the returned search object to this tool, then observe the named window first. No registration or /sshme.'});
     }
     // Private, loopback-only stdin handoff. It cannot send GUI input, read
     // saved credentials, change the test target or mint a runner.exec handle.
@@ -1417,7 +1417,12 @@ export class CoffeeTools {
      current:async()=>open()&&!!round.connectionEpoch&&await ch.binding.current()&&open()&&!!round.connectionEpoch};
     const invoke=invocation(engine,selectTestTarget.name,selectTestTarget.inputSchema.required);
     if(tool==='search'){
-     const result=ch.registry.search(args,active);
+     // Discovery can include test filters. Only the subsequent select call
+     // may set the platform and destination of a future preference.
+     if(!object(args)||Object.keys(args).some(k=>!['query','intent','platform','limit'].includes(k))||
+        args.intent!==undefined&&args.intent!=='test'||args.platform!==undefined&&args.platform!=='windows'&&args.platform!=='linux')
+      return json(res,200,{...refused('invalid_query'),matches:[]});
+     const result=ch.registry.search({query:args.query,limit:args.limit},active);
      for(const match of result.matches)Object.assign(match,{invoke});
      return json(res,200,result);
     }

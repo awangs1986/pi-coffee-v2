@@ -38,6 +38,8 @@ async function handoff(){
  if(reply.status!=='prepared'||!/^T[1-8]$/.test(reply.target))
   return fail(handoffReasons.has(reply.reason)?reply.reason:'desktop_login_unavailable',
    reply.dispatch==='not_sent'?'not_sent':'unknown');
- console.log(JSON.stringify({target:reply.target,dispatch:'not_sent'}));
+ console.log(JSON.stringify({target:reply.target,dispatch:'not_sent',
+  search:{query:'desktop.inspect',target:reply.target},
+  next:'Use this exact search object. Keep target separate from query on every desktop search.'}));
 }
 handoff().catch(()=>fail('desktop_login_unavailable','unknown'));

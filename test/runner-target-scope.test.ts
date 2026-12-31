@@ -169,6 +169,7 @@ it('remembers an independent conversation destination without saving credentials
  const native={host:'linux.test',port:2202,username:'ops'};
  const choice={action:'set',scope:'conversation',platform:'linux',native};
  await pi.begin();
+ expect((await pi.request('search',{query:'runner.select',intent:'test',platform:'linux'})).matches[0]).toMatchObject({name:'runner.select'});
  await pi.choose({...choice,native:undefined,scope:'project',target:project});
  await pi.choose({action:'set',scope:'conversation',platform:'windows',target:windows});
  for(const bad of [{scope:'project'},{scope:'account'},{target:'testing'},{action:'restore'},
