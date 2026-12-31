@@ -98,6 +98,46 @@ it('removes the Work SSH manager and help, keeping the dedicated test and SSHME 
  expect(document.querySelector('#sshme-dialog #sshme-password')).not.toBeNull();
 });
 
+it('updates or revokes only existing SSH credentials in the current Work scope',async()=>{
+ document.documentElement.innerHTML=readFileSync('public/index.html','utf8');
+ HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};
+ const login={scope:'project',target:'saved',name:'Builder',username:'ops',host:'build.invalid',port:22,hasPassword:true};
+ let entries=[login],work={id:'task-a',owner:'alice',epoch:1},revision=0;
+ const writes:object[]=[];
+ vi.stubGlobal('confirm',()=>true);
+ vi.stubGlobal('fetch',vi.fn(async(_url,init)=>{
+  const body=JSON.parse(init.body);
+  if(body.action==='list')return Response.json({runners:[]});
+  expect(init.headers['x-coffee-expected-scope']).toBe('alice');
+  expect(body.conversationId).toBe('task-a');
+  if(body.action==='connection_settings')return Response.json({connections:entries,editToken:'edit-'+(++revision)});
+  writes.push(body);
+  if(body.action==='forget_connection')entries=[];
+  return Response.json({ok:true});
+ }));
+ initRunners({onOpen:vi.fn(),workContext:()=>work});
+ document.getElementById('runners-btn')!.click();await tick();
+ const section=document.getElementById('runner-saved-logins')!;
+ const button=(action:string)=>section.querySelector<HTMLButtonElement>('[data-saved-login="'+action+'"]')!;
+ expect(section.hidden).toBe(false);
+ expect(section.textContent).toContain('本项目');
+ expect(section.querySelector('input')!.value).toBe('');
+ section.querySelector('input')!.value='replacement-fixture';
+ button('change_connection').click();await tick();
+ expect(writes).toEqual([{action:'change_connection',conversationId:'task-a',scope:'project',
+  target:'saved',editToken:'edit-1',password:'replacement-fixture'}]);
+ expect(section.querySelector('input')!.value).toBe('');
+ work={...work,epoch:2};
+ button('forget_connection').click();await tick();
+ expect(writes).toHaveLength(1);
+ work={...work,epoch:1};
+ button('forget_connection').click();await tick();
+ expect(writes[1]).toEqual({action:'forget_connection',conversationId:'task-a',scope:'project',
+  target:'saved',editToken:'edit-2'});
+ expect(section.hidden).toBe(true);
+ expect(document.querySelector('#work-ssh-btn,#work-ssh-dialog')).toBeNull();
+});
+
 function privateInput(){
  document.documentElement.innerHTML=readFileSync('public/index.html','utf8');
  const attach=vi.fn(()=>true),notify=vi.fn(),fetch=vi.fn();

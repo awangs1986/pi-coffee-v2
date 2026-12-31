@@ -23,7 +23,7 @@ async function capture(page,step){
 const once=secret(),saved=secret(),override=secret(),deliveries=[],receivers=[],errors=[];
 const plain='请通过 SSH 在 ops@independent.test 上查看主机名。';
 const clean=text=>![once,saved,override].some(s=>text.includes(s));
-let host,web,browser;
+let host,web,browser,managingSaved=false;
 async function stop(){await web?.close();await host?.close();}
 async function service(task){
  const workspaces=new Workspaces(join(root,'store'));
@@ -87,7 +87,10 @@ async function service(task){
  page.on('pageerror',()=>errors.push('pageerror'));
  page.on('console',message=>{if(!clean(message.text()))errors.push('private text in console');});
  page.on('request',r=>{
-  if(new URL(r.url()).pathname==='/api/runners'&&!['list','temporary'].includes(r.postDataJSON()?.action))
+  if(new URL(r.url()).pathname!=='/api/runners')return;
+  const action=r.postDataJSON()?.action;
+  if(!['list','temporary'].includes(action)&&
+     !(managingSaved&&['connection_settings','change_connection','forget_connection'].includes(action)))
    errors.push('unexpected connection management request');
  });
  page.on('response',r=>{
@@ -110,6 +113,8 @@ async function send(page){
  await page.waitForFunction(()=>!document.querySelector('#stop')?.offsetWidth);
  assert(clean(await page.evaluate(()=>JSON.stringify([document.body.innerText,localStorage,sessionStorage]))),'secret in browser storage');
 }
+const runnerResponse=(page,action)=>page.waitForResponse(r=>r.request().method()==='POST'&&
+ new URL(r.url()).pathname==='/api/runners'&&r.request().postDataJSON()?.action===action);
 try{
  browser=await chromium.launch({headless:true,...(process.env.BROWSER_EXECUTABLE?{executablePath:process.env.BROWSER_EXECUTABLE}:{})});
  const {task,page}=await service();
@@ -122,9 +127,13 @@ try{
  assert(!await page.locator('#work-ssh-btn,#work-ssh-dialog,#work-ssh-form,#work-ssh-tests').count()&&
   !(await page.locator('body').textContent()).includes('Work 的 SSH 连接'),'legacy Work SSH management UI remains');
  await capture(page,'01-work-menu');
+ managingSaved=true;
+ const settings=runnerResponse(page,'connection_settings');
  await page.locator('#runners-btn').click();
  await page.locator('#runners-dialog #runner-workdir').waitFor();
+ assert((await settings).ok(),'saved credential settings unavailable');
  await page.locator('#runners-close').click();
+ managingSaved=false;
  await editor.fill('/sshme');
  await page.locator('#send').click();
  await page.locator('#sshme-dialog #sshme-password').waitFor();
@@ -136,18 +145,18 @@ try{
 
  // Seed prior-version state through the existing API outside the page.
  // The new Browser must neither require the old editors nor delete this login.
- const {origin}=new URL(page.url());
- const seed=async(action,args={})=>{
-  const response=await page.request.post(origin+'/api/runners',{headers:{origin,'x-coffee-expected-scope':user},
+ const projectSettings=async(action,args={},current=page)=>{
+  const {origin}=new URL(current.url());
+  const response=await current.request.post(origin+'/api/runners',{headers:{origin,'x-coffee-expected-scope':user},
    data:{action,conversationId:task,...args}});
   assert(response.ok(),'fixture '+action+' returned '+response.status());
   return response.json();
  };
  const scope='conversation';
- await seed('add_connection',{scope,editToken:(await seed('connection_settings')).editToken,
+ await projectSettings('add_connection',{scope,editToken:(await projectSettings('connection_settings')).editToken,
   connection:{host:'saved.test',port:22,platform:'linux',username:'ops',password:saved,name:'Saved'}});
- const {connections,editToken,testChoices}=await seed('connection_settings');
- const selected=await seed('select_target',{editToken,version:testChoices.version,
+ const {connections,editToken,testChoices}=await projectSettings('connection_settings');
+ const selected=await projectSettings('select_target',{editToken,version:testChoices.version,
   choice:{scope,action:'set',platform:'linux',target:connections[0].target}});
  assert(selected.status==='verified'&&selected.dispatch==='not_sent','fixture selection failed');
 
@@ -184,7 +193,25 @@ try{
  await capture(next.page,'04-restored');
  assert(deliveries.length===4&&deliveries[1]===initial,'unexpected message');
  assert(receivers.join(',')==='once.test:once,saved.test:saved,saved.test:override,saved.test:saved','wrong login after restart');
- assert(!errors.length,'browser error');
+ managingSaved=true;
+ await next.page.locator('#brand-menu-btn').click();
+ await next.page.locator('#runners-btn').click();
+ const logins=next.page.locator('#runner-saved-logins');
+ await logins.locator('summary').click();
+ await logins.locator('input[type=password]').fill(override);
+ const update=runnerResponse(next.page,'change_connection');
+ await logins.locator('[data-saved-login=change_connection]').click();
+ assert((await update).ok(),'existing credential update failed');
+ await next.page.waitForFunction(()=>document.querySelector('#runner-saved-status')?.textContent==='已更新。');
+ next.page.once('dialog',dialog=>dialog.accept());
+ const revoke=runnerResponse(next.page,'forget_connection');
+ await logins.locator('[data-saved-login=forget_connection]').click();
+ assert((await revoke).ok(),'existing credential revoke failed');
+ await logins.waitFor({state:'hidden'});
+ assert(!(await projectSettings('connection_settings',{},next.page)).connections.length,'revoked login still listed');
+ managingSaved=false;
+ assert(receivers.length===4&&deliveries.length===4,'credential control dispatched work');
+ assert(!errors.length,'browser error: '+errors.join(', '));
  console.log('REMOTE_WORK '+JSON.stringify({browser:browser.version(),hostBackendCommit,webBackendCommit,frontendCommit,messages:deliveries.length,receivers:receivers.length,
-  workMenuRemoved:true,plainTextUnchanged:true,retained:1,choiceAfterRestart:'linux',oldCredentialAfterRestart:true,plaintextInPrompt:false,errors:errors.length}));
+  workMenuRemoved:true,plainTextUnchanged:true,retained:1,choiceAfterRestart:'linux',oldCredentialAfterRestart:true,credentialUpdatedAndRevoked:true,plaintextInPrompt:false,errors:errors.length}));
 }finally{await browser?.close();await stop();await rm(root,{recursive:true,force:true});}

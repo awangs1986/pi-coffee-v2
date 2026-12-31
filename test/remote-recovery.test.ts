@@ -280,12 +280,15 @@ it.each(['registered','absent in Pi','absent in Codex'])('reports only a live Wo
   expect((await query({...testing,...linux})).status).toBe('refused');
   await settleOperation(owner,gui,{status:'verified',dispatch:'sent'});
   let delivered=0;
-  runners.run=async()=>{delivered++;return {code:255,stdout:'',stderr:''};};
+  runners.run=async()=>{delivered++;return {code:255,stdout:'COFFEE_TEST_CASE_STARTED_V1\n',stderr:'',
+   execution:{phase:'command',businessStarted:'started',directory:'existing'}};};
   const {handle}=(await registry('search',{query:'runner.exec',origin:'testing',intent:'test'})).matches[0];
   const {operationId,workRef,dispatch}=await registry('call',{handle,arguments:{command:'synthetic-operation',environment:'windows'}});
   expect(dispatch).toBe('unknown');expect(operationId).toBeTruthy();
   expect(await query(testing)).toMatchObject({status:'refused',reason:'reconcile_required',operationId,workRef,dispatch:'unknown'});
-  expect(await query({...testing,operationId})).toMatchObject({reason:'reconcile_required',operationId,workRef});
+  expect(await query({...testing,operationId})).toMatchObject({status:'refused',reason:'reconcile_required',operationId,workRef,
+   dispatch:'unknown',canReplay:false,phase:'command',businessStarted:'started',directory:'existing',testStarted:true});
+  expect(await query({origin:replacement,operationId})).not.toHaveProperty('businessStarted');
   expect(await query({origin:replacement})).toMatchObject({status:'observed',intent:'maintain'});
   await stop();
   await runners.handleWeb({action:'save',runner:{...runner,host:'192.0.2.78',clearPassword:true}});
