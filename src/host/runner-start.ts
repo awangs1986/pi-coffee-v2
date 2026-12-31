@@ -84,8 +84,10 @@ unset expected
   let evidence:StartEvidence|undefined;
   const first=stdout.indexOf(tag);
   if(first>=0){
-   let at=first;
-   for(let n=0;n<2&&stdout.startsWith(tag,at);n++){
+   let at=first, kept=stdout.slice(0,first), consumed=0;
+   // WSL can print its startup notices between the Windows directory
+   // marker and the marker from inside the distribution.
+   for(let n=0;n<2&&at>=0;n++){
     const end=stdout.indexOf('\n',at);if(end<0)break;
     const value=stdout.slice(at+tag.length,end).replace(/\r$/,'');
     if(value==='existing'||value==='prepared')directory=value;
@@ -94,10 +96,12 @@ unset expected
      const phase=value.startsWith('wsl_')?'wsl':value==='inputs_failed'?'inputs':'workdir';
      evidence={phase,businessStarted:'not_started',reason:value,directory:phase==='workdir'?'failed':directory};
     }else break;
-    at=end+1;
+    kept+=stdout.slice(consumed||first,at);
+    consumed=end+1;
     if(evidence)break;
+    at=stdout.indexOf(tag,consumed);
    }
-   stdout=stdout.slice(0,first)+stdout.slice(at);
+   if(consumed)stdout=kept+stdout.slice(consumed);
   }
   if(!evidence){
    // Only SSH's own pre-session failures qualify. Exit 255 can also

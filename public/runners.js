@@ -1,5 +1,5 @@
 // User-scoped metadata only; Host owns SSH, credentials and native instructions.
-export function initRunners({onOpen}) {
+export function initRunners({onOpen,workContext}) {
  const $=id=>document.getElementById(id),dialog=$('runners-dialog'),form=$('runner-form');
  const fields=['name','host','port','username','workdir'];
  let rows=[],editing=null,busy=false,epoch=0,available=false,serviceReady=true;
@@ -7,6 +7,74 @@ export function initRunners({onOpen}) {
  const status=(message,error=false)=>{$('runners-status').textContent=message;$('runners-status').classList.toggle('error',error);};
  const controls=()=>{for(const node of dialog.querySelectorAll('input,select,button'))if(node.id!=='runners-close')node.disabled=busy||!available;};
  const request=async (body,signal)=>{const response=await fetch('/api/runners',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal});const data=await response.json();if(!response.ok)throw new Error(response.status===404?'此 VM 尚未启用测试服务器配置，请更新 Host。':data.error||'操作失败');return data;};
+ const saved=$('runner-saved-logins'),savedList=$('runner-saved-list'),savedStatus=$('runner-saved-status');
+ let savedView;
+ function clearSaved(){
+  savedView?.controller.abort();savedView=undefined;
+  saved.hidden=true;saved.open=false;savedList.replaceChildren();savedStatus.textContent='';
+ }
+ function currentSaved(view){
+  const live=workContext?.();
+  return dialog.open&&view===savedView&&live&&live.id===view.id&&live.owner===view.owner&&live.epoch===view.epoch;
+ }
+ async function savedRequest(view,action,params={}){
+  if(!currentSaved(view))throw Error();
+  const response=await fetch('/api/runners',{method:'POST',cache:'no-store',signal:view.controller.signal,
+   headers:{'content-type':'application/json','x-coffee-expected-scope':encodeURIComponent(view.owner??'')},
+   body:JSON.stringify({action,conversationId:view.id,...params})});
+  if(!response.ok||!currentSaved(view))throw Error();
+  return response.json();
+ }
+ async function loadSaved(view){
+  const {connections,cleanup=[],editToken}=await savedRequest(view,'connection_settings');
+  if(!currentSaved(view))return;
+  savedList.replaceChildren();
+  saved.hidden=!(connections.length||cleanup.length);
+  const labels={conversation:'本对话',project:'本项目',account:'本账号'};
+  function row({name,username,host,port,scope,target,hasPassword},retired=false){
+   const item=document.createElement('div'),info=document.createElement('div'),actions=document.createElement('div');
+   item.className='runner-row';actions.className='runner-actions';
+   const title=document.createElement('strong'),detail=document.createElement('span');
+   title.textContent=retired?'旧登录已撤销':name||username+'@'+host;
+   detail.textContent=retired?labels[scope]+' · 凭据待清理':
+    labels[scope]+' · '+username+'@'+host+':'+port+' · '+(hasPassword?'密码':'SSH 密钥');
+   info.append(title,detail);
+   const password=document.createElement('input');
+   password.type='password';password.autocomplete='new-password';password.maxLength=4096;
+   password.placeholder='新密码';password.setAttribute('aria-label',title.textContent+' 新密码');
+   function button(label,action,confirmAction=false){
+    const node=document.createElement('button');node.type='button';node.className='btn small';node.textContent=label;
+    node.dataset.savedLogin=action;
+    node.onclick=()=>{
+     if(busy||!currentSaved(view)||confirmAction&&!confirm('撤销'+labels[scope]+'的登录「'+title.textContent+'」？'))return;
+     const secret=password.value;password.value='';
+     if(action==='change_connection'&&!secret){password.focus();return;}
+     void perform(async()=>{
+      savedStatus.textContent='正在更新…';
+      let updated=false;
+      try{
+       await savedRequest(view,action,{scope,target,editToken,...(action==='change_connection'?{password:secret}:{})});
+       updated=true;
+      }catch{}
+      if(!currentSaved(view))return;
+      savedList.replaceChildren();
+      try{await loadSaved(view);}catch{
+       if(!currentSaved(view))return;
+       savedStatus.textContent=updated?'已更新。请重新打开设置查看最新状态。':'未能确认更新。请重新打开设置核对。';return;
+      }
+      if(currentSaved(view))savedStatus.textContent=updated?'已更新。':'未能确认更新，请核对当前列表。';
+     });
+    };
+    return node;
+   }
+   if(!retired)actions.append(password,button('更新密码','change_connection'));
+   actions.append(button(retired?'清理旧凭据':'撤销登录','forget_connection',!retired));
+   item.append(info,actions);savedList.append(item);
+  }
+  for(const entry of connections)row(entry);
+  for(const entry of cleanup)row(entry,true);
+  controls();
+ }
  const reportForm=$('runner-report-form'),reportId=$('runner-report-id'),reportOut=$('runner-report-result');
  let reportController;
  function clearReport(){
@@ -63,14 +131,21 @@ export function initRunners({onOpen}) {
   finally{busy=false;controls();}
  }
  async function open(){
-  if(busy)return;onOpen();epoch++;reset();rows=[];render();available=false;
+  if(busy)return;onOpen();epoch++;reset();rows=[];render();available=false;clearSaved();
   if(!dialog.open)dialog.showModal();
+  const context=workContext?.();
+  if(context){
+   const view=savedView={...context,controller:new AbortController()};
+   void loadSaved(view).catch(()=>{
+    if(currentSaved(view)){saved.hidden=false;savedStatus.textContent='暂时无法读取已保存的凭据。';}
+   });
+  }
   await perform(async()=>{const data=await request({action:'list'});return ()=>{rows=data.runners;serviceReady=data.deviceDesktopReady!==false;available=true;render();status(!serviceReady?unavailable:editing?'已配置专用测试机。':'填写连接信息并保存。');};});
  }
  $('runners-btn').addEventListener('click',()=>void open());
  $('runners-close').addEventListener('click',()=>dialog.close());
  dialog.addEventListener('close',()=>{
-  epoch++;reset();clearReport();
+  epoch++;reset();clearReport();clearSaved();
   if(reportForm){reportForm.reset();$('runner-report').open=false;}
   $('brand-menu-btn').focus();
  });

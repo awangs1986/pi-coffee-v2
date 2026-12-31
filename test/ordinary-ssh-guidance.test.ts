@@ -31,13 +31,16 @@ it.each(['call','exec'])('%s uses the business start evidence, not SSH dispatch,
   code:1,stderr:'Set-Location: PathNotFound',testStarted:false,canReplay:false};
  const response=(changes:object)=>modelReceipt(tool,{handle:'fixture',arguments:{}},{...base,...changes});
  for(const phase of ['workdir','wsl']){
-  const failed=await response({phase,businessStarted:'not_started'});
+  const failed=await response({phase,businessStarted:'not_started',directoryPolicy:'configured'});
   expect(failed).toMatchObject({...base,phase,businessStarted:'not_started'});
   expect(failed.next).toContain('Keep the same target and login');
   expect(failed.next).toContain('workdir=login');
-  expect(failed.next).toContain('selected remote test machine');
+  expect(failed.next).toContain('If the user did not specify a directory');
   expect(failed.next).toContain('production Host');
  }
+ const explicit=await response({phase:'workdir',businessStarted:'not_started',directoryPolicy:'explicit'});
+ expect(explicit.next).toContain('Ask the user before running it in a different directory');
+ expect(explicit.next).not.toContain('workdir=login');
  const command=await response({phase:'command',businessStarted:'started'});
  expect(command.next).toContain('The command started');
  const unknown=await response({phase:'transport',businessStarted:'unknown',code:255,dispatch:'unknown'});

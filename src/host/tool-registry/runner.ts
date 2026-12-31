@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 import {mkdir,writeFile,unlink,readdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {stageProjectInputs,ProjectSourceUnavailable,UnverifiedEnvironment} from './project-inputs.js';
-import type {RunnerOperation} from '../runner-ssh.js';
+import {validRunnerDirectory,type RunnerOperation} from '../runner-ssh.js';
 import type {Binding} from './service.js';
 import {refused,type Definition,type Loader,type Active} from './registry.js';
 export type Capability={definition:Definition;load:Loader};
@@ -57,10 +57,10 @@ export function runnerCapabilities(binding:Binding):Capability[]{
  return [{
   definition:{name:'runner.exec',version:1,scopes:['work'],effect:'write',priority:1,providerId:'runner',entrypointId:'runner.exec',
    aliases:['日志','logs','运行测试','运行单测','跑测试','项目测试','测试项目','run tests','run a test','远程命令','构建','编译'],tags:['test','测试','命令','build','command','wsl','powershell'],
-   description:'Run a project command on the bound remote machine. Use workdir=login for directory-independent commands or to find an alternative test folder on the selected remote test machine (default or user-chosen), preserving its login. Never test on the production Host. No GUI input or replay of unknown actions.',
+   description:'Run a project command on the bound remote machine. Pass an explicit user-specified directory in workdir. Use workdir=login for directory-independent commands or to find an alternative to the configured default on the same machine and login. Never test on the production Host. No GUI input or replay of unknown actions.',
    timeoutMs:330000,inputSchema:{type:'object',additionalProperties:false,required:['environment','command'],properties:{
     environment:{type:'string',enum:['windows','wsl','posix']},command:{type:'string',minLength:1,maxLength:16384},
-    workdir:{type:'string',enum:['configured','login'],description:'Default: prepare the configured folder. login: start from the same remote login without requiring that folder. Check any alternative project folder before testing. Does not change preferences. Staged inputs use their own verified directory.'},
+    workdir:{type:'string',minLength:1,maxLength:1024,description:'Omit for the configured default folder. login: start in the same account login folder. If the user names a directory, pass its absolute remote path. A failed explicit directory stops the command. Staged inputs use their own verified directory.'},
     inputs:{type:'array',minItems:1,maxItems:32,items:{type:'string',minLength:1,maxLength:220},
      description:'Relative project source files to copy with local edits and run in an isolated directory. Required across personal project machines. No credentials.'},
     timeoutMs:{type:'integer',minimum:100,maximum:320000}
@@ -78,12 +78,16 @@ export function runnerCapabilities(binding:Binding):Capability[]{
    if(active.equivalent&&!inputs)return refused('project_inputs_required');
    const maintenance=active.route?.intent==='maintain';
    if(maintenance&&(inputs||!maintenanceCommand(environment,command)))return refused('maintenance_command_required');
+   const workdir=typeof args.workdir==='string'?args.workdir:'configured';
+   const explicit=workdir!=='configured'&&workdir!=='login';
+   if(explicit&&(inputs||maintenance||!validRunnerDirectory(workdir,environment)))return refused('invalid_arguments');
+   const directoryPolicy=inputs?'staged':maintenance||workdir==='login'?'login':explicit?'explicit':'configured';
    const source=maintenance?undefined:await binding.projectInput(active.turn);
    if(typeof source==='string')return refused(source);
    if(source===null)return refused('project_connection_unavailable');
    if(source&&!inputs)return {...refused('project_inputs_required'),next:'List the required relative project files in inputs. Do not run a stale checkout.'};
    if(inputs&&(environment==='wsl'||target.purpose==='sshme'))return refused('unsupported_project_copy');
-   const info={operationId,purpose:target.purpose,alias:target.alias,revision:target.revision.slice(0,12),environment,canReplay:false};
+   const info={operationId,purpose:target.purpose,alias:target.alias,revision:target.revision.slice(0,12),environment,directoryPolicy,canReplay:false};
    // Refuse the same command while the original may still be running.
    // Store no invocation text or credential. Do not include the client id,
    // transport timeout, or turn in this key: they can change on reconnect.
@@ -121,7 +125,7 @@ export function runnerCapabilities(binding:Binding):Capability[]{
     const run=staged?.run??target.runner.run;
     const payload=staged?staged.command(command):command;
     const result=await run({kind:'exec',command:payload,reportStart:true,environment:environment==='posix'?undefined:environment,signal:deadline,
-     ...(maintenance||args.workdir==='login'?{workdir:'login' as const}:{}),
+     ...(maintenance?{workdir:'login'}:workdir!=='configured'?{workdir}:{}),
      ...(staged?{inputPrefix:payload.length-command.length}:{})});
     const start=result.execution;
     if(start?.phase==='authentication'||start?.phase==='connection'){
