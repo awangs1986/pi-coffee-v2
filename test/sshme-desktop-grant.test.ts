@@ -318,3 +318,34 @@ it('cannot use another conversation or restored login to redeem a pending Work a
  f.manager.revokeAssistance();
  await expect(f.manager.assistance('task-a','summarize',next.requestId)).rejects.toThrow();
 });
+
+it.each(['created','absent','wrong-kind'])('binds the initial /sshme request only on actual Work creation (%s)',async kind=>{
+ const f=await fixture('linux');
+ const id=randomUUID();
+ let context:null|{work:boolean;workspace:string;generation:string}=null;
+ const page=f.manager.forConversation(id,async()=>context);
+ vi.spyOn(page,'run').mockResolvedValue(ready);
+ const {runner,sessionRevision}=await page.handle({action:'save',continuous:true,runner:{
+  name:'Home',host:'home.invalid',port:22,username:'owner',platform:'linux',workdir:'/source'
+ }}) as any;
+ expect(await page.handle({action:'list'})).toMatchObject({supportsResume:true,pendingTask:true});
+ const first=await page.handle({action:'sshme',id:runner.id,sessionRevision,resumable:true,multiResource:true,
+  projectDirectory:runner.workdir,request:'run here'}) as any;
+ expect(await page.handle({action:'resume_sshme'})).toEqual({active:false});
+ expect(await f.manager.projectSource(id,first.requestId)).toBeUndefined();
+ if(kind!=='absent')context={work:kind==='created',workspace:'b'.repeat(64),generation:'d'.repeat(64)};
+ const request=f.manager.assistance(id,'run here',first.requestId);
+ if(kind!=='created'){
+  await expect(request).rejects.toThrow();
+  expect(await page.handle({action:'resume_sshme'})).toEqual({active:false});
+  return;
+ }
+ const access=await request;
+ expect(await access?.valid()).toBe(true);
+ expect(await f.manager.projectSource(id,first.requestId)).toMatchObject({available:true,workdir:runner.workdir});
+ expect(await page.handle({action:'resume_sshme'})).toMatchObject({active:true,relation:first.relation});
+ context={work:true,workspace:'b'.repeat(64),generation:'c'.repeat(64)};
+ expect(await page.handle({action:'resume_sshme'})).toEqual({active:false});
+ expect(await f.manager.projectSource(id,first.requestId)).toBeUndefined();
+ expect(await access?.valid()).toBe(false);
+});

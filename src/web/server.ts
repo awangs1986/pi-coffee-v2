@@ -4,7 +4,7 @@ import {PluginPolicy,policyState} from '../shared/plugin-policy.js';
 import {maintenanceStatus} from './maintenance-status.js';
 import {rollbackId,rollbackRequest} from '../shared/release-rollback.js';
 import {supervisorIntent,type SupervisorEndpoint} from './supervisor.js';
-import {readReleaseCenter} from './release-center.js';
+import {readReleaseCenter,maintenanceKey,maintenanceConfirmation,publicMaintenancePreview,publicMaintenanceResult} from './release-center.js';
 import {RollbackError,Rollbacks,type RollbackOptions} from './release-rollback.js';
 import {MaintenanceGate} from '../shared/maintenance.js';
 import {TransferRoutes,transferAuthority} from './transfer-routes.js';
@@ -23,6 +23,7 @@ import {GitHubOAuth,type GitHubOAuthOptions} from './github-oauth.js';
 import { USER_HEADER,ACTOR_HEADER } from "../shared/identity.js";
 import {clientAddress} from './client-address.js';
 import type { GiteaAuth } from "./auth.js";
+import {isWorkConnectionAction,readRunnerInput} from '../shared/runner-input.js';
 import { readJson, json, parseRequestTarget } from "../shared/http.js";
 import { Identity, IdentityUnavailableError, type IdentityOptions, type UserRoute } from "./identity.js";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -424,14 +425,20 @@ export class WebServer {
         if(change){
           if(this.rejectMaintenance(response))return;
           if(!managed){json(response,409,{error:'unconfirmed_plugin_state'});return;}
-          if(this.supervisor){
-            // The Host alone owns its private policy on split installations.
+          if(this.supervisor||input?.plugin==='desktop-runner'){
+            // Only the Host can revoke live desktop bindings and observe
+            // cleanup. Shared-file installations use the same route.
             // Selection has no path, user or operator fields from the browser.
             const result=await this.hostApi(route,path,'POST',{owner:actor,selection:input},session?.login??principal?.user,5000);
             if(!await authorized()){await result.body?.cancel();json(response,401,{error:'Login required'});return;}
             if(result.status===403){await result.body?.cancel();json(response,403,{error:'plugin_selection_forbidden'});return;}
             const state=result.ok?policyState((await result.json() as {policy:unknown}).policy):undefined;
-            if(!result.ok)await result.body?.cancel();
+            if(!result.ok){
+              const detail=await result.json().catch(()=>null) as {error?:string}|null;
+              if(detail?.error==='desktop_stop_unconfirmed'){
+                json(response,409,{error:detail.error});return;
+              }
+            }
             if(!state||state.instance!==managed.instance||state.generation!==managed.generation+1){
               json(response,409,{error:'plugin_selection_changed'});return;
             }
@@ -445,7 +452,7 @@ export class WebServer {
       }catch{json(response,503,{error:'plugin_inventory_unavailable'});}
       return;
     }
-    if(path==='/api/release-center'||path==='/api/release-center/rollback'||path==='/api/release-center/deploy'){
+    if(path==='/api/release-center/maintenance'||path==='/api/release-center'||path==='/api/release-center/rollback'||path==='/api/release-center/deploy'){
       const session=await this.identity?.authorize(request),principal=this.auth?.principalOf(request);
       const owner=session?'id:'+session.id:principal?'login:'+principal.user:undefined;
       if(!owner){json(response,401,{error:'Login required'});return;}
@@ -464,6 +471,49 @@ export class WebServer {
       if(request.headers['x-coffee-expected-scope']!==undefined&&
         request.headers['x-coffee-expected-scope']!==encodeURIComponent(userScope)){
         json(response,409,{error:'account_changed'});return;
+      }
+      if(path.endsWith('/maintenance')){
+        if(!this.supervisor){json(response,403,{error:'maintenance_forbidden'});return;}
+        try{
+          if(request.headers['x-coffee-expected-scope']!==encodeURIComponent(userScope))throw new RollbackError(409);
+          let intent;
+          if(request.method==='GET'){
+            const fields=[...target.searchParams.keys()].join(',');
+            const operationId=target.searchParams.get('operationId'),key=target.searchParams.get('key');
+            if(fields==='key'&&maintenanceKey(key))intent={action:'maintenance-preview',key,...(!this.rollbackOperators.has(owner)?{noRollback:true}:{})};
+            else if(fields==='operationId'&&rollbackId(operationId))intent={action:'result',operationId};
+            else throw new RollbackError(400);
+          }else if(request.method==='POST'){
+            if(!(this.identity?this.identity.originAllowed(request):this.auth!.originAllowed(request)))throw new RollbackError(403);
+            const body=await readJson(request,2048,5000).catch(()=>{throw new RollbackError(400);});
+            if(target.search||!maintenanceConfirmation(body)||!rollbackId(body.operationId))throw new RollbackError(400);
+            if(!await authorized())throw new RollbackError(403);
+            if(body.action==='force'){
+              // Only an already admitted waiting job can request an upgrade.
+              // The supervisor rechecks ownership, current work and permissions.
+              const job=this.maintenance.read();
+              if(job?.phase!=='draining'||job.operationId!==body.operationId||job.deadline<=Date.now())throw new RollbackError(403);
+              intent=body;
+            }else{
+              if(this.maintenance.blocked())throw new RollbackError(403);
+              intent={action:'maintenance',...body,...(!this.rollbackOperators.has(owner)?{noRollback:true}:{})};
+            }
+          }else throw new RollbackError(405);
+          const answer=await supervisorIntent(this.supervisor,owner,intent);
+          if(!await authorized())throw new RollbackError(401);
+          if(!answer.ok)throw new RollbackError(answer.error==='forbidden'?403:answer.error==='not_found'?404:
+            ['busy','conflict'].includes(answer.error)?409:503);
+          if(intent.action==='maintenance-preview'){
+            const preview=publicMaintenancePreview(answer.preview,intent.key);
+            if(!preview)throw new RollbackError(409);
+            json(response,200,{userScope,preview});
+          }else{
+            const status=publicMaintenanceResult(answer.operation,intent.operationId);
+            if(!status)throw new RollbackError(404);
+            json(response,request.method==='POST'&&status.state==='submitted'?202:200,{userScope,...status});
+          }
+        }catch(error){json(response,error instanceof RollbackError?error.status:503,{error:'maintenance_unavailable'});}
+        return;
       }
       const reverse=path.endsWith('/rollback');
       if(path.endsWith('/deploy')||reverse&&this.supervisor){
@@ -521,6 +571,10 @@ export class WebServer {
           json(response,request.method==='POST'&&state==='submitted'?202:200,
             {userScope,operationId:intent.operationId,state,...(verified?{commit:op.commit,generation:op.generation}:{}),
              ...(verified&&reverse?{version:op.version}:{}),
+             ...(verified&&(op.channel==='cli'||op.channel==='web')?{channel:op.channel}:{}),
+             ...(verified&&typeof op.member?.digest==='string'&&/^[a-f0-9]{64}$/.test(op.member.digest)?
+               {memberDigest:op.member.digest}:{}),
+             ...(verified&&reverse&&rollbackId(op.originalOperationId)?{originalOperationId:op.originalOperationId}:{}),
              ...(verified&&plugin?{plugin:op.member.id,memberVersion:op.member.version}:{})});
         }catch(error){json(response,error instanceof RollbackError?error.status:503,{error:action+'_unavailable'});}
         return;
@@ -767,8 +821,23 @@ export class WebServer {
         if(method === "POST" && (this.identity ? !this.identity.originAllowed(request) : this.auth ? !this.auth.originAllowed(request) : request.headers.origin !== `${this.scheme}://${request.headers.host}`)) {json(response,403,{error:"Invalid origin"});return;}
         const write=method!=='GET'||path.endsWith('/retry');
         if(write&&this.rejectMaintenance(response))return;
-        const input=method==='POST'?await readJson(request,path==='/api/sshme'?1024*1024:65536):undefined;
+        const input=method!=='POST'?undefined:path==='/api/runners'?await readRunnerInput(request):
+          await readJson(request,path==='/api/sshme'?1024*1024:65536);
         const expected=request.headers['x-coffee-expected-scope'];
+        if((path==='/api/mishu'||path==='/api/backup')&&(session||principal)){
+          // Compare only with the authenticated Web identity, including on
+          // legacy Host routes. The header cannot choose an actor or target.
+          const bound=path==='/api/mishu'?['submitGoal','dispatchGoal','goalStatus'].includes(input?.action):
+            input?.action==='plugin-run';
+          if((bound||expected!==undefined)&&expected!==encodeURIComponent(session?'gitea-'+session.id:principal!.user)){
+            json(response,409,{error:path==='/api/mishu'?'账号已改变，请重新打开 MISHU。':'账号已改变，请重新打开备份面板。'});
+            return;
+          }
+        }
+        if(path==='/api/runners'&&isWorkConnectionAction(input?.action)&&(session||principal)&&
+           expected!==encodeURIComponent(session?'gitea-'+session.id:principal!.user)){
+          json(response,409,{error:'temporary_target_scope_changed'});return;
+        }
         if(path==='/api/workspace'&&typeof input?.action==='string'&&input.action.startsWith('github_')&&
           expected!==undefined&&expected!==encodeURIComponent(session?'gitea-'+session.id:principal?.user??this.defaultUser??'')){
           json(response,409,{error:'账号已改变，请重新打开 GitHub 仓库选择器。'});return;
@@ -779,8 +848,12 @@ export class WebServer {
         if(!decision.forward){json(response,decision.status,{error:decision.error});return;}
         // Reading the body or consulting the handler may outlive a logout,
         // expiry or route change. Never fall back to the default Host on loss.
-        if ((session && !(await this.identity!.authorize(request))) ||
-            (principal && this.auth!.principalOf(request)?.user !== principal.user)) {
+        const current=session ? await this.identity!.authorize(request) : undefined;
+        const live=principal ? this.auth!.principalOf(request) : undefined;
+        if (session && (!current || current.id!==session.id || current.login!==session.login ||
+              current.route.user!==session.route.user || current.route.hostUrl!==session.route.hostUrl ||
+              current.route.hostToken!==session.route.hostToken) ||
+            principal && (!live || live.user!==principal.user || live.session!==principal.session)) {
           json(response,401,{error:"Login required"});return;
         }
         const route=session?.route ?? {hostUrl:this.hostUrl,hostToken:this.hostToken ?? "",user:principal?.user ?? this.defaultUser};
@@ -979,7 +1052,13 @@ export class WebServer {
     const allowedActions=observed&&Array.isArray(reply.webPermissions)?
       ['deploy','upgrade-plugin','upgrade-web','upgrade-host','upgrade-pair','rollback','rollback-plugin','rollback-web','rollback-host','rollback-pair']
        .filter(action=>reply.webPermissions.includes(action)&&(!action.startsWith('rollback')||this.rollbackOperators.has(owner))):[];
-    return {...report,supervised:!!this.supervisor,allowedActions,webDeploymentEnabled:allowedActions.includes('upgrade-web'),
+    const maintenanceVisible=observed&&Array.isArray(reply.webPermissions)&&reply.webPermissions.includes('maintenance-preview');
+    const maintenanceKeys=maintenanceVisible&&Array.isArray(reply.observation.maintenanceKeys)?
+      reply.observation.maintenanceKeys.slice(0,16).filter(maintenanceKey):[];
+    return {...report,supervised:!!this.supervisor,allowedActions,maintenanceKeys,
+      maintenanceEnabled:Boolean(maintenanceVisible&&reply.webPermissions.includes('maintenance')),
+      lastMaintenance:maintenanceVisible&&rollbackId(reply.observation.lastMaintenance)?reply.observation.lastMaintenance:undefined,
+      webDeploymentEnabled:allowedActions.includes('upgrade-web'),
       hostDeploymentEnabled:allowedActions.includes('upgrade-host'),hostRollbackEnabled:allowedActions.includes('rollback-host'),
       pairDeploymentEnabled:allowedActions.includes('upgrade-pair'),pairRollbackEnabled:allowedActions.includes('rollback-pair'),
       webRollbackEnabled:allowedActions.includes('rollback-web'),deploymentEnabled:Boolean(observed&&

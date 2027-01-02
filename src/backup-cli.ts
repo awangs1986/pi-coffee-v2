@@ -7,9 +7,18 @@ import {BackupRepositoryClient} from './host/backup-repository-client.js';
 import {verifyStateArchive} from './host/state-archive.js';
 import {GiteaBackupJob} from './host/gitea-backup.js';
 import {BackupJobRunner,inventoryDisposition} from './host/backup-job-runner.js';
+import {admitLegacyWriter} from './host/backup-owner.js';
+import {configuredBackupPlugin} from './host/backup-plugin.js';
 
 const args=process.argv.slice(2),command=args.shift(),options=new Map<string,string>();
+let admission:Awaited<ReturnType<typeof admitLegacyWriter>>|undefined;
 try{
+ const writer=[
+  'schedule-daemon','schedule-tick','schedule-configure','run','gitea-backup','gitea-confirm',
+  'retention-execute','configure','rotate','recover','verify','gitea-preview','retention-preview',
+ ].includes(command??'');
+ if(writer&&configuredBackupPlugin())
+  throw new BackupError('external_scheduler_selected','The independent plugin owns these writes');
  if(args.length%2)throw Error('Use --name value pairs');
  for(let i=0;i<args.length;i+=2){if(!args[i].startsWith('--')||options.has(args[i]))throw Error('Invalid option');options.set(args[i],args[i+1]);}
  const required=(key:string)=>{const value=options.get('--'+key);if(!value)throw Error('Missing --'+key);return value;};
@@ -21,6 +30,7 @@ try{
   process.exit(0);
  }
  const root=required('root');if(!isAbsolute(root))throw Error('--root must be absolute');
+ if(writer)admission=await admitLegacyWriter(root);
  const coordinator=new BackupCoordinator({root:join(root,'checkpoints')});
  const broker=options.has('--broker-profile')?await BackupRepositoryClient.fromConfig(required('broker-profile')):undefined;
  const repository=broker??new BackupRepository({root:join(root,'repository-runtime'),coordinator});
@@ -82,3 +92,4 @@ try{
   default:throw Error('Use offline-{open,list,import,extract,gitea-profile}, gitea-{backup,status,preview,confirm}, configure, export, verify, run, recover, status, schedule-{configure,tick,status,daemon} or retention-{preview,status,execute}');
  }
 }catch(error){console.error(JSON.stringify({error:error instanceof BackupError?error.code:error&&typeof error==='object'&&'code' in error&&typeof error.code==='string'&&/^[a-z_]{1,64}$/.test(error.code)?error.code:'invalid_cli_request'}));process.exitCode=1;}
+finally{admission?.release();}

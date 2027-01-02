@@ -1,5 +1,5 @@
 import {checkedReleaseVersion} from './lib/release-version.mjs';
-import { cp, mkdir } from "node:fs/promises";
+import { cp, mkdir, lstat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -11,7 +11,7 @@ await mkdir(resolve(root, "dist/src/host"), { recursive: true });
 await cp(resolve(root, "src/host/import-zip.py"), resolve(root, "dist/src/host/import-zip.py"));
 await cp(resolve(root, 'src/host/native-custody-supervisor.py'), resolve(root, 'dist/src/host/native-custody-supervisor.py'));
 await cp(resolve(root, 'src/host/native-custody-launcher.mjs'), resolve(root, 'dist/src/host/native-custody-launcher.mjs'));
-for(const name of ['managed-native-profile.py','managed-runtime-init.py'])await cp(resolve(root,'src/host',name),resolve(root,'dist/src/host',name));
+for(const name of ['managed-native-profile.py','managed-runtime-init.py','administrator-test-run.py'])await cp(resolve(root,'src/host',name),resolve(root,'dist/src/host',name));
 
 await cp(resolve(root, 'src/host/github-tools.mjs'), resolve(root, 'dist/src/host/github-tools.mjs'));
 
@@ -42,6 +42,11 @@ await cp(resolve(root, 'src/host/git-email-privacy.mjs'), resolve(root, 'dist/sr
 
 
 // Authenticate the packed source and installed tree before a release can be staged.
-const {verifyDesktopInstall,verifyDesktopSource}=await import('../dist/src/host/desktop-artifacts.js');
-await verifyDesktopSource(root);
-await verifyDesktopInstall();
+const {verifyDesktopBuild}=await import('../dist/src/host/desktop-artifacts.js');
+await verifyDesktopBuild(root,process.env.PI_COFFEE_BUILD_DESKTOP);
+
+// A signed release may carry its own content-addressed CU selection. Never
+// include machine-specific paths, credentials or the device archives in it.
+const desktopIndex='src/host/desktop-rust.pin.json';
+if(await lstat(resolve(root,desktopIndex)).catch(error=>{if(error.code!=='ENOENT')throw error;}))
+ await cp(resolve(root,desktopIndex),resolve(root,'dist',desktopIndex));

@@ -11,7 +11,7 @@ import {dirname,isAbsolute,join,resolve} from 'node:path';
 import {acquireFileLease} from '../../dist/src/host/linux-file-lease.js';
 import {readPrivate,replacePrivate} from '../../dist/src/shared/maintenance.js';
 import {privateDir} from '../../dist/src/host/restore-files.js';
-import {releasePlans,releasesAction} from './supervisor-releases.mjs';
+import {checkReleaseWindow,releasePlans,releasesAction} from './supervisor-releases.mjs';
 import {summarize} from './supervisor-summary.mjs';
 import {restartAction} from './supervisor-recovery.mjs';
 import {systemdRecovery} from './supervisor-systemd.mjs';
@@ -51,7 +51,7 @@ function policy(file,actions){
   if(!uid(operator.uid)||agentUids.includes(operator.uid)||typeof operator.actor!=='string'||
     !actorPattern.test(operator.actor)||!Array.isArray(operator.permissions)||
     operator.webPermissions!==undefined&&(!Array.isArray(operator.webPermissions)||
-      !operator.webPermissions.every(action=>actions[action]?.web===true&&operator.permissions.includes(action)))||
+      !operator.webPermissions.every(action=>(actions[action]?.web===true||action==='force'&&operator.webPermissions.includes('maintenance')&&operator.webPermissions.includes('maintenance-preview'))&&operator.permissions.includes(action)))||
     !operator.permissions.every(action=>action==='status'||action==='backup-status'||action==='force'||Object.hasOwn(actions,action)))
    throw Error('unsafe_operator');
  }
@@ -119,7 +119,10 @@ export async function openSupervisor({configPath,service=systemdRecovery(),actio
   const server=await listen(initial.socketPath,queue.dispatch);
   const stopWatch=watchBootstrap(configuration,queue,service);
   function refresh(){
-   if(!queue.busy())void Promise.resolve().then(()=>actions.releases.refresh(configuration())).catch(()=>{});
+   if(!queue.busy())void Promise.resolve().then(()=>{
+    const site=configuration();
+    return Promise.all([actions.releases.refresh(site),actions['maintenance-preview'].refresh(site)]);
+   }).catch(()=>{});
   }
   if(!initial.bootstrap?.enabled)refresh();
   const timer=setInterval(refresh,60000);
@@ -188,6 +191,8 @@ function jobs(root,configuration,actions,service){
    if(!current.operators.some(o=>o.uid===uid&&o.actor===actor&&o.permissions.includes(action)&&
      o.permissions.includes('status'))||JSON.stringify(config)!==JSON.stringify(current))
     throw Error('revoked');
+   if(/^(?:deploy|rollback|(?:upgrade|rollback)-(?:plugin|web|host|pair))$/.test(action))
+    checkReleaseWindow(current,action,request);
    if(recovery){
     if(Date.now()>=recovery.until||performance.now()-recovery.start>=60000)throw Error('deadline');
    }else if(Date.now()>=deadline||performance.now()-start>=config.deadlineMs)throw Error('deadline');
@@ -241,7 +246,13 @@ function jobs(root,configuration,actions,service){
    const outcome=await handler.reconcile({request:{...request,operationId,action},config,actor,
     operation:structuredClone(operation),privateLink:structuredClone(privateLink),deadline});
    if(active!==row||Date.now()>deadline||JSON.stringify(configuration())!==JSON.stringify(config)||
-     !outcome||!['succeeded','failed'].includes(outcome.phase))return;
+     !outcome)return;
+   if(action==='maintenance'&&outcome.phase==='unknown'&&outcome.cancelStatus==='reconciled'){
+    save({...row,operation:{...operation,cancelStatus:'reconciled',saved:outcome.saved,
+     exitConfirmed:false,updatedAt:Date.now()}});
+    return;
+   }
+   if(!['succeeded','failed'].includes(outcome.phase))return;
    save({...row,operation:{...operation,reason:undefined,...outcome,operationId,action,
     intent:null,reconciled:true,updatedAt:Date.now()}});
   }).catch(()=>{/* Missing evidence retains the original safe stage and fence. */})
@@ -292,19 +303,27 @@ function jobs(root,configuration,actions,service){
    return {ok:true,busy:busy()||control(config)!=='managed',operation:op};
   }
   if(delegated&&action==='restart'&&input.scope!=='both')return error('forbidden');
-  if(delegated&&!['releases','result'].includes(action)&&
+  if(delegated&&!['releases','result','force'].includes(action)&&
     !(Object.hasOwn(actions,action)&&actions[action].web===true&&operator.webPermissions?.includes(action)))
    return error('forbidden');
 
+  if(action==='maintenance'&&input.mode==='force'&&(!operator.permissions.includes('force')||
+    !operator.permissions.includes('maintenance-preview')||delegated&&!operator.webPermissions?.includes('force')))return error('forbidden');
   if(action==='recover-local'&&internal!==true)return error('forbidden');
   if(action==='force'){
-   if(delegated||!operator.permissions.includes('force')||!exact(input,'action,confirmed,operationId')||
-      input.confirmed!==true||active?.uid!==uid||active.actor!==actor||active.operation.operationId!==operationId||
-      !guard||active.operation.phase!=='running'||active.operation.step!=='task-wait'||
-      !['restart','maintenance'].includes(active.operation.action))return error('forbidden');
+   if(!operator.permissions.includes('force')||input.confirmed!==true||
+      active?.uid!==operator.uid||active.actor!==actor||active.operation.operationId!==operationId||
+      !guard||active.operation.phase!=='running'||active.operation.step!=='task-wait')return error('forbidden');
+   const maintenance=active.operation.action==='maintenance';
+   if(maintenance){
+    if(!active.operation.forceAvailable||!operator.permissions.includes('maintenance')||
+       delegated&&(!operator.webPermissions?.includes('force')||!operator.webPermissions.includes('maintenance')||
+         !exact(input,'action,confirmed,fingerprint,operationId')||input.fingerprint!==active.operation.fingerprint)||
+       !delegated&&!exact(input,'action,confirmed,operationId'))return error('forbidden');
+   }else if(delegated||active.operation.action!=='restart'||!exact(input,'action,confirmed,operationId'))return error('forbidden');
    guard();
    if(!active.operation.forceAuthorized)save({...active,operation:{...active.operation,
-     forceAuthorized:true,forceAuthorizedAt:Date.now()}});
+     ...(maintenance?{mode:'force'}:{}),forceAuthorized:true,forceAuthorizedAt:Date.now(),forceChannel:delegated?'web':'cli'}});
    return {ok:true,operation:active.operation};
   }
   if(action==='status'&&exact(input,'action')){
@@ -330,7 +349,7 @@ function jobs(root,configuration,actions,service){
   if(!operator.permissions.includes(action))return error('forbidden');
   const handler=actions[action];
   let request;
-  try{request=handler.parse(input,{config,actor});}catch{return error('invalid_request');}
+  try{request=handler.parse(input,{config,actor,delegated});}catch{return error('invalid_request');}
   if(handler.read){
    const view=await handler.read({request,config,actor,busy:busy()||control(config)!=='managed',operation:visible(active)?active.operation:null});
    if(JSON.stringify(configuration())!==JSON.stringify(config))return error('forbidden');
@@ -348,7 +367,7 @@ function jobs(root,configuration,actions,service){
   if(delegated&&action==='restart'&&active?.operation.action==='restart'&&
     Date.now()-active.operation.updatedAt<60000)return error('cooldown');
   if(active)replacePrivate(receipt(active.operation.operationId),JSON.stringify(active));
-  const createdAt=Date.now(),operation={operationId,action,scope:request.scope,phase:'accepted',step:'admission',
+  const createdAt=Date.now(),operation={operationId,action,channel:internal===true?'local':delegated?'web':'cli',scope:request.scope,phase:'accepted',step:'admission',
    createdAt,updatedAt:createdAt,deadline:createdAt+config.deadlineMs,elapsedMs:null,
    downtimeMs:null,rollback:null,duplicateWork:null,modelCalls:null,fullBackups:null};
   const row={uid:operator.uid,actor,source:delegated?'web':'cli',request,operation};

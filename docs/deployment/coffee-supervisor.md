@@ -229,13 +229,19 @@ status 的 patchRequired 表示仍在生效的补丁要求，端口恢复不撤�
 
 在私有 `maintenance.plans` 目录登记已完成 READY 的冷切计划。其 active、target 都应给出明确数据读写范围。当前版须来自该计划验证过的归档，目标版须来自已暂存包。系统单元工作目录及 release.json 必须匹配原件。在 `maintenance.candidates` 登记 `key`、目标 `unit` 和 `commit`、冷切组合 `planSha256`、目标常驻业务组合 `hostCombination` 及布尔 `automaticRollback`。目标 Host 的私有 `bootstrap.coldCommit`、`bootstrap.coldCombination` 和 `initial` 对应受控启动的 READY 角色计划。只有本次受管切换窗口可首次载入该目标，常规开机仍验证已签收的本机组合。
 
-仅同一账号具备 `maintenance-preview`、`maintenance` 及适用的 `rollback` 权限时使用完整流程。预览只显示受影响角色、提交、组合摘要、保护要求和可用退路。需要中断时另按同一作业的 `force` 流程办理。
+维护预览需要 `status` 和 `maintenance-preview` 权限，确认还需要 `maintenance`。站点可另为候选登记 `notBefore`、`expiresAt` 毫秒时间窗。Web 发布中心还需要原维护操作员名单、`releases` 及明确的 `webPermissions` 委托。自动回退同时受原回退委托和 Web 回退名单约束。Web 预览只消费 Supervisor 后台核实的候选和实时 Host 活动，未完成核实时不允许确认。
+
+预览只显示变更角色、版本提交、授权范围计数、活动和排队状态、等待上限、保护要求和退路。预览摘要绑定操作员、站点计划、原始签收、实例、维护代次、原生所有者、轮次和队列，最多有效两分钟。按确认开始冻结新准入，默认等已有任务自然结束。任务、写入者、未决设备或队列不明时保持阻断，只查原号。等待、从旧进程确认退出到新进程健康的可观测停机区间、核验、回退分开记录。未知时间留空。需要改变模式时仍按同一作业的授权流程办理。
+
+冻结会暂停 Host 队列投递。Web 和 CLI 都由 Supervisor 在冻结前向原 Host 复核队列。出现 `pending_queue` 时，先让原 Host 处理待投递项，再重新预览。主动中断也不能跳过这一步。若待投递项在冻结后、尚未派发中断或停机时才出现，控制器取消本次切换，核实仍为原 Host 后解除冻结。已保留的未发项仍按原摘要核对。出现 `unknown_delivery` 时按原请求号对账，不得重发。
 
 ```sh
 node scripts/coffee-ctl.mjs maintenance-preview "$PLAN_KEY"
-node scripts/coffee-ctl.mjs maintenance "$PLAN_KEY" "$PLAN_SHA256" "$OPERATION_ID" --confirm
+node scripts/coffee-ctl.mjs maintenance "$PLAN_KEY" "$PLAN_SHA256" "$OPERATION_ID" "$FINGERPRINT" "$EXPIRES_AT" --confirm
 node scripts/coffee-ctl.mjs result "$OPERATION_ID"
 ```
+
+原 CLI 仅传计划摘要和操作号的普通等待格式继续有效。Web 请求必须携带预览摘要。换终端或页面重开后按原操作号读回，避免重复提交。
 
 不兼容的读写范围转为独立迁移。兼容的写入格式变化还需要登记 `recoveryFile`，文件由独立恢复保障流程提供，按作业绑定 `operationId`、`planSha256`、`before`、`target`、`format`、`expiresAt`（毫秒）、`checkpoint` 和 `exercise` 摘要，以及 `passed` 和 `protected`。证据变化或失效时停止。维护作业不创建全量快照，不会以恢复快照替代程序回退。
 
@@ -266,3 +272,28 @@ node scripts/coffee-ctl.mjs upgrade-pair "$KEY" "$HOST_GENERATION" "$WEB_GENERAT
 Supervisor 的系统单元保持仅回环联网和禁止访问家目录。启用 L4 之前另行安装 [只读核验服务](../../deploy/supervisor/pi-coffee-forge-witness.service)，使用独立低权限账号。该账号的 0600 私有配置提供 supervisorUid、socketPath、repo 和 forge，分别指管理服务 UID、专用 Unix 套接字、含目标提交的只读干净检出和固定 Gitea 仓库地址。仓库源和凭据助手由管理员预置，不能使用 Agent 可写的检出或用户家目录里的凭据。网络访问限站点 Gitea 及其名称解析。
 
 在 Supervisor 的 maintenance.forgeWitness 登记核验服务 uid、socketPath 和同一 forge。核对资料及制品放在受信服务目录，不能放在系统保护的家目录。只有管理服务能请求登记仓库的当前主线、树和所需 CI 状态。制品、原始记录和清单仍由管理器自己核对。缺失、超时、版本变化或核验失败阻止新冷切。已签收组合的离线开机不依赖该服务。
+
+### 跨入口核对同一发布
+
+发布中心和 coffee-ctl 使用同一站点的 Supervisor。操作员的 CLI 身份和 Web 委托由受保护的 operators 记录绑定。先在一个入口确认一次，另一个使用 `result OPERATION_ID` 或发布中心的操作号查询框。只有原有同账号和对应操作权限可以查看 Web 回执。查询未决作业只走原号对账，不重复发送切换指令。浏览器资源、业务或插件核验通过后可对照部件摘要及发起入口。回退使用独立操作号，原发布对当前操作者可见时回执附原号。原发布结论保留。
+
+releasePlans 的单向登记可带毫秒时间戳 notBefore 和 expiresAt，前者包含、后者不包含。沿用未限定时间的旧登记。预览过滤窗口外计划，派发和生效前再核对。不改变 READY、站点接管、身份、排他锁、数据保护或当前代次的既有检查。
+
+### 维护时明确中断
+
+先运行 `coffee-ctl maintenance-preview KEY`。默认等待排空。只有本次预览的 forceAvailable 为真时，具备维护、预览及 force 权限的操作者可以在首次确认中选择主动中断。
+
+```sh
+coffee-ctl maintenance KEY PLAN_SHA256 OP_ID FINGERPRINT EXPIRES_AT --interrupt --confirm
+coffee-ctl result OP_ID
+```
+
+发布中心采用相同预览和原号。Web 委托还需站点为该操作者明确配置 maintenance-preview、maintenance 和 force 的 webPermissions。只读预览不触发取消。操作员未配置 forceScopes 时仅覆盖本人对应的 Host 账号。共享站点必须由现有管理员为该操作者显式登记所覆盖的账号名列表，空列表不授予任何范围。只有已识别的受管实例全部在授权内、目标回合、队列和代次均未变化时才可以中断。用户任务、机器名、会话正文和进程号不在网页展示。
+
+由等待改为中断时，在原作业等待阶段使用 `coffee-ctl force OP_ID --confirm` 或在发布中心同号明确确认。无有效范围预览的旧式等待命令保持等待。权限撤销、实例或回合变化时停止，不能扩大确认范围。取消前先冻结和核对持久状态，由 Host 通过原适配器请求取消，Supervisor 必须确认原受管单元已经退出。核对 cancelMs、exitMs 和 exitConfirmed，失联或超时只查原作业。cancelStatus 为 unknown 时，cancelMs 表示观测截止前的等待长度，不能据此宣称 CLI 已退出。
+
+### 中断途中断线
+
+在原站点的发布中心或 `coffee-ctl result OP_ID` 查看原作业。Host 只为当前作业保留最后一次中断的私有确认。Supervisor 对照操作号、原 Host 实例、维护代次、原生写者、任务及队列摘要。若只是取消应答丢失，能在原期限内确认已取消并验证静默时，原作业可继续。没有再次取消的路径。
+
+控制器重启后可以从仍在运行的原 Host 核对迟到回执。此时 cancelStatus=reconciled 仅证明原取消已确认。不能证明确已退出时保留原号、维护门和未决状态，不能另起一次切换。成功切换及合法回退前均核对实际任务目录、原生身份、未派发队列和原来的写者静默。无证据不自动补发，未完成回答保持中断。

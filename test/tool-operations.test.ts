@@ -67,6 +67,8 @@ it('does not issue another write handle for an uncertain command after restart',
   await f.restart();
   expect(await f.resume(result.workRef)).toMatchObject({reason:'reconcile_required',matches:[],canReplay:false});
   expect(await f.resume('auto')).toMatchObject({reason:'reconcile_required',matches:[]});
+  await f.manager.handle({action:'save',runner:{...f.runner,host:'replacement.invalid'}});
+  expect(await f.resume(result.workRef)).toMatchObject({reason:'reconcile_required',workRef:result.workRef,matches:[],dispatch:'not_sent'});
   expect(f.sent).toEqual(['accepted']);
  }finally{await f.close();}
 });
@@ -244,4 +246,71 @@ it('settles an unknown desktop effect in the original tool receipt and drain gat
   expect(await f.activity()).toMatchObject({unresolved:0});
   expect(accepted).toHaveLength(1);
  }finally{await f.close();journal.close();await rm(storage,{recursive:true,force:true});}
+});
+
+it.each(['pi','codex'] as const)('keeps the selected remote login for %s cwd fallback and preserves the original receipt',async engine=>{
+ const f=await fixture();
+ try{
+  const seen:string[]=[];
+  f.manager.run=async(id,op)=>{
+   if(op.kind!=='exec'||id!==f.runner.id)throw Error('unexpected route');
+   seen.push(op.workdir??'configured');
+   return op.workdir==='login'
+    ?{code:0,stdout:'isolated folder',stderr:'',execution:{phase:'command',businessStarted:'started',directory:'login'}}
+    :{code:73,stdout:'',stderr:'',execution:{phase:'workdir',businessStarted:'not_started',directory:'failed',reason:'access_denied'}};
+  };
+  const invoke=await f.open(engine);
+  const first=await invoke('runner.exec',command,1);
+  expect(first).toMatchObject({status:'error',dispatch:'sent',phase:'workdir',businessStarted:'not_started',testStarted:false});
+  expect(first.next).toContain('workdir=login');
+  await f.restart();
+  const resumed=await f.open(engine);
+  const discover=await resumed('runner.exec',{...command,workdir:'login'},2);
+  expect(discover).toMatchObject({status:'verified',phase:'command',businessStarted:'started',testStarted:false});
+  expect(seen).toEqual(['configured','login']);
+  await f.restart();await f.open(engine);
+  expect(await f.read('a',first.operationId)).toMatchObject({operationId:first.operationId,phase:'workdir',reason:'access_denied',
+   businessStarted:'not_started',dispatch:'sent',testStarted:false,canReplay:false});
+  expect(await f.read('a',discover.operationId)).toMatchObject({directory:'login',businessStarted:'started',testStarted:false});
+  expect(seen).toHaveLength(2);
+ }finally{await f.close();}
+});
+
+it('keeps a confirmed launch on the original unknown receipt across restart and blocks a cwd retry',async()=>{
+ const f=await fixture();
+ try{
+  f.manager.run=async()=>{
+   f.sent.push('exec');
+   return {code:255,stdout:'',stderr:'',execution:{phase:'command',businessStarted:'started',directory:'prepared'}};
+  };
+  const first=await (await f.open('pi'))('runner.exec',command,1);
+  expect(first).toMatchObject({businessStarted:'started',dispatch:'unknown',canReplay:false});
+  await f.restart();
+  const invoke=await f.open('pi');
+  expect(await f.read('a',first.operationId)).toMatchObject({status:'effect_unknown',dispatch:'unknown',
+   businessStarted:'started',phase:'command',directory:'prepared',canReplay:false});
+  expect(await invoke('runner.exec',{...command,workdir:'login'},2)).toMatchObject({status:'refused',canReplay:false});
+  expect(await f.activity()).toMatchObject({unresolved:1});
+  expect(f.sent).toEqual(['exec']);
+ }finally{await f.close();}
+});
+
+it('forwards an explicit directory and only reports its failure',async()=>{
+ const f=await fixture();
+ try{
+  const seen:(string|undefined)[]=[];
+  f.manager.run=async(_,op)=>{
+   if(op.kind!=='exec')throw Error('unexpected route');
+   seen.push(op.workdir);
+   return {code:73,stdout:'',stderr:'',execution:{phase:'workdir',businessStarted:'not_started',
+    directory:'failed',reason:'access_denied'}};
+  };
+  const invoke=await f.open('codex');
+  expect(await invoke('runner.exec',{...command,workdir:'relative'},1)).toMatchObject({status:'refused',reason:'invalid_arguments'});
+  const failed=await invoke('runner.exec',{...command,workdir:'D:/requested'},2);
+  expect(failed).toMatchObject({status:'error',directoryPolicy:'explicit',businessStarted:'not_started',
+   next:expect.stringContaining('requested directory')});
+  expect(failed.next).not.toContain('workdir=login');
+  expect(seen).toEqual(['D:/requested']);
+ }finally{await f.close();}
 });

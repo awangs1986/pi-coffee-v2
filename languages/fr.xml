@@ -421,7 +421,7 @@
   <message id="ui.next-page">Page suivante</message>
   <message id="ui.no">Non</message>
   <message id="ui.ok">OK</message>
-  <message id="ui.ongoing-assistance-the-current-conversation-in-this-page-unt">Assistance en cours · La conversation actuelle de cette page, jusqu’à la fin de l’assistance</message>
+  <message id="ui.ongoing-assistance-the-current-conversation-in-this-page-unt">Assistance continue · Cette conversation uniquement, jusqu’à la fin de l’assistance</message>
   <message id="ui.ongoing-goal">Objectif en cours ·</message>
   <message id="ui.ongoing-goal-2">Objectif en cours</message>
   <message id="ui.ongoing-remote-assistance">Assistance à distance en cours</message>
@@ -543,9 +543,9 @@
   <message id="ui.view-repository-changes">Voir les modifications du dépôt</message>
   <message id="ui.what-should-i-do-on-this-computer">Que dois-je faire sur cet ordinateur ?</message>
   <message id="ui.windows-computer">Ordinateur Windows</message>
-  <message id="ui.windows-working-directory-optional">Dossier de travail Windows (facultatif)</message>
+  <message id="ui.windows-working-directory-optional">Dossier de travail (facultatif)</message>
   <message id="ui.work-gitea-project">Work · Projet Gitea</message>
-  <message id="ui.work-tasks-under-this-account-share-this-windows-computer-us">Les tâches Work de ce compte partagent cet ordinateur Windows ; utilisez son WSL si Linux est requis. L’Agent invoque les outils distants au besoin. Les questions-réponses ordinaires ne se connectent pas à cette machine, et Chat n’utilise pas cette configuration.</message>
+  <message id="ui.work-tasks-under-this-account-share-this-windows-computer-us">Cet ordinateur est réservé aux tests de ce compte. Sous Windows, vous pouvez aussi utiliser WSL. Dans Work, vous pouvez indiquer un autre ordinateur pour les tests. Une simple question ne déclenche aucune connexion. Chat ignore ce réglage.</message>
   <message id="ui.workbench">Espace de travail</message>
   <message id="ui.workbench-settings">Paramètres de l’espace de travail</message>
   <message id="ui.workbench-settings-and-shortcuts">Paramètres et raccourcis de l’espace de travail</message>

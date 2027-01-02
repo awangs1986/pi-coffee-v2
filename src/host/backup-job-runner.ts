@@ -1,3 +1,5 @@
+import {lstatSync} from 'node:fs';
+import type {ScheduledProtection} from './release-data.js';
 import {backupTimestamp} from '../shared/disk-backup-status.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {mkdir,open,lstat,realpath,readFile,rename} from 'node:fs/promises';
@@ -258,4 +260,90 @@ export async function readNativeScheduleHealth(root:string,scope:string):Promise
     latest!=='succeeded'||!lastBackupAt?'warning':now-Date.parse(lastBackupAt)>86400000?'stale':'healthy';
   return {state,lastBackupAt,observedAt:at};
  }catch{return unavailable;}
+}
+
+type ReleaseRepository=Pick<BackupRepository,'recoveryJob'|'status'>&Partial<Pick<BackupRepository,'releasePoint'>>;
+
+/** Read the scheduler's authenticated inventory and its exact verified job.
+ * The scheduler keeps running. A concurrent update invalidates this short
+ * window instead of taking its lock or requesting a new backup. */
+export async function scheduledBackupWindow(root:string,requiredScopes:string[],
+ repositoryFor:(scope:string)=>ReleaseRepository,now=Date.now):Promise<ScheduledProtection>{
+ let reason='backup_schedule';
+ const refused=(releaseCode=reason)=>Object.assign(Error('Scheduled backup protection unavailable'),{releaseCode});
+ const checkedAt=now();
+ let validUntil=Infinity;
+ const fresh=(value:unknown,limit:number)=>{
+  const at=Date.parse(backupTimestamp(value)??'');
+  if(!Number.isFinite(at)||at>checkedAt||checkedAt-at>limit){reason='backup_expired';throw refused();}
+  validUntil=Math.min(validUntil,at+limit);
+ };
+ const watched=new Map<string,string>();
+ const stamp=(path:string)=>{
+  const s=lstatSync(path,{bigint:true});
+  return [s.dev,s.ino,s.ctimeNs,s.size].join(':');
+ };
+ const watch=(path:string)=>{if(!watched.has(path))watched.set(path,stamp(path));};
+ const assertHeld=()=>{
+  try{
+   const at=now();
+   if(at>validUntil||at<checkedAt)throw refused();
+   for(const [path,value] of watched)if(stamp(path)!==value)throw refused();
+  }catch{throw refused('backup_changed');}
+ };
+ try{
+  await checkedDirectory(root);
+  const read=(path:string)=>{watch(path);return json(path);};
+  const policy:Policy=await read(join(root,'policy.json'));
+  const journal:Journal=await read(join(root,'state.json'));
+  const run=journal.runs.at(-1),attempt=run?.attempts.at(-1);
+  if(policy.schema!==1||journal.schema!==1||!policy.host||!Array.isArray(policy.scopes)||!policy.scopes.length)throw refused();
+  if(requiredScopes.some(scope=>!policy.scopes.includes(scope))){reason='backup_scope';throw refused();}
+  if(!run||run.revision!==policy.revision||
+     JSON.stringify(run.scopes)!==JSON.stringify(policy.scopes)||(run.nativeState??run.state)!=='succeeded'||
+     attempt?.state!=='succeeded'||attempt.id!==operationId(run.id+':'+attempt.number)||!attempt.selection?.length||
+     journal.alerts.some(alert=>!alert.resolvedAt&&policy.scopes.includes(alert.scope)))throw refused();
+  fresh(journal.lastCheckedAt,120000);
+  fresh(run.finishedAt,86400000);
+  const digest=createHash('sha256').update(JSON.stringify([policy.revision,run.id,attempt.id]));
+  const inventory=join(root,'inventory');
+  await checkedDirectory(inventory);
+  let count=0;
+  for(const scope of policy.scopes){
+   reason='backup_coverage';
+   if(!validScope(scope)||run.scopeStates?.[scope]!=='succeeded')throw refused();
+   const list=await read(join(inventory,inventoryName(scope)));
+   if(list.schema!==1||list.scope!==scope||list.available!==true||list.source!=='authenticated-host'||!Array.isArray(list.tasks))
+    throw refused();
+   fresh(list.observedAt,120000);
+   if(list.tasks.some((task:BackupInventoryTask)=>!taskId.test(task.taskId)||inventoryDisposition(task.engine)==='invalid'))throw refused();
+   const tasks:BackupInventoryTask[]=list.tasks.filter((task:BackupInventoryTask)=>inventoryDisposition(task.engine)==='eligible');
+   if(!tasks.length)continue;
+   reason='backup_repository';
+   const repository=repositoryFor(scope);
+   // A scoped broker owns its storage. Never read its files from the Host.
+   if(!repository.releasePoint){
+    const status=await repository.status(scope);
+    if(!status.configured||!status.enabled)throw refused();
+   }
+   const job=repository.releasePoint?await repository.releasePoint(attempt.id,scope,watch):await repository.recoveryJob(attempt.id,scope);
+   if(job?.id!==attempt.id||job.kind==='service'||job.state!=='succeeded'||job.verification!=='repository-read'||job.retiredAt||
+      !job.snapshotId||!/^[a-f0-9]{64}$/.test(job.snapshotId))throw refused();
+   reason='backup_coverage';
+   const selected=new Map(attempt.selection.filter(p=>p.scope===scope).map(p=>[p.taskId,p.expectedCheckpointId]));
+   const points=new Map(job.points.filter(p=>p.scope===scope&&selected.get(p.taskId)===p.checkpointId).map(p=>[p.taskId,p]));
+   digest.update(JSON.stringify([scope,job.snapshotId]));
+   for(const task of tasks){
+    const point=points.get(task.taskId);
+    if(!point?.checkpointId||point.engine!==task.engine||!/^[0-9a-f]{64}$/.test(point.manifestSha256))throw refused();
+    fresh(point.captureAt,86400000);
+    digest.update(JSON.stringify([point.taskId,point.checkpointId,point.manifestSha256]));
+    count++;
+   }
+  }
+  if(!count)throw refused();
+  reason='backup_changed';
+  assertHeld();
+  return {assertHeld,evidence:{kind:'scheduled',job:attempt.id,digest:digest.digest('hex')}};
+ }catch{throw refused();}
 }

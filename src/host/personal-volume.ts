@@ -20,7 +20,10 @@ export async function assertPersonalVolume(uuid:string, dev:number, paths:string
       source:unescapePath(fields[sep+2]),rw:fields[5].split(',').includes('rw')};
   });
   const roots=mounts.filter(row=>row.path==='/'), root=roots[0];
-  if (roots.length!==1 || !/^\d+:\d+$/.test(root.device) || root.root!=='/' || !root.rw || root.fs!=='ext4' ||
+  // Linux new_encode_dev places the 12 major bits between minor bits 0–7
+  // and 8–19. Compare only live witnesses, never a previous boot's number.
+  const major=(dev>>>8)&0xfff, minor=(dev&0xff)|((dev>>>12)&0xfff00);
+  if (roots.length!==1 || dev>0xffffffff || root.device!==major+':'+minor || root.root!=='/' || !root.rw || root.fs!=='ext4' ||
       !root.source.startsWith('/dev/') || (await stat('/')).dev!==dev) throw refused();
   for (const directory of ['/dev','/dev/disk','/dev/disk/by-uuid']) {
     const info=await lstat(directory);
@@ -68,9 +71,12 @@ export async function registeredAsset(backup:string,volume:string,original:strin
   const devices:Block[]=JSON.parse(output).blockdevices;
   if(!Array.isArray(devices)||devices.some(x=>!x.path||!x.type||x.fstype==='ext4'&&!x.uuid))throw refused();
   const partitions=devices.filter(x=>x.uuid?.toLowerCase()===volume||x.partuuid?.toLowerCase()===asset.partition);
-  const disks=devices.filter(x=>x.type==='disk'&&x.wwn?.toLowerCase()===asset.wwn.toLowerCase());
+  // Count both permitted WWN spellings when excluding clones. Keep the
+  // registered spelling requirement for the device admitted below.
+  const wwn=asset.wwn.toLowerCase();
+  const disks=devices.filter(x=>x.type==='disk'&&x.wwn?.toLowerCase().replace(/^0x/,'')===wwn.replace(/^0x/,''));
   const p=partitions[0];
-  if(partitions.length!==1||disks.length!==1||p.type!=='part'||p.fstype!=='ext4'||p.uuid!==volume||
+  if(partitions.length!==1||disks.length!==1||disks[0].wwn?.toLowerCase()!==wwn||p.type!=='part'||p.fstype!=='ext4'||p.uuid!==volume||
      p.partuuid!==asset.partition||!p.pkname||disks[0].path!==resolve('/dev',p.pkname)||
      p.path!==await realpath('/dev/disk/by-uuid/'+volume))throw refused();
   return {digest:hash(raw),epoch:asset.epoch as string};

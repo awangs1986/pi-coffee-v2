@@ -187,6 +187,7 @@
         </button>
 
         <div class="composer-wrap">
+          <div id="work-ssh-retention" role="status" hidden></div>
           <div class="goal-status" id="sshme-session" hidden aria-label="连续远程协助" data-i18n-aria-label="ui.ongoing-remote-assistance">
             <span class="goal-label" id="sshme-session-state" role="status"></span>
             <button id="sshme-end" class="context-action" type="button" data-i18n="ui.end-assistance">结束协助</button>
@@ -224,6 +225,21 @@
           <div class="queue hidden" id="queue"></div>
           <div class="slash hidden" id="slash" role="listbox"></div>
           <div class="composer-card" id="composer-card">
+          <form id="once-login-form" hidden autocomplete="off" aria-label="仅下一条消息的 SSH 登录">
+            <div class="runner-fields">
+              <label data-i18n-text="ui.ssh-address">SSH 地址<input id="once-login-host" required maxlength="253" placeholder="IP 或主机名" data-i18n-placeholder="ui.ip-or-hostname" /></label>
+              <label data-i18n-text="ui.port">端口<input id="once-login-port" type="number" min="1" max="65535" value="22" required /></label>
+              <label>系统<select id="once-login-platform"><option value="linux">Linux</option><option value="windows">Windows</option><option value="macos">macOS</option></select></label>
+              <label data-i18n-text="ui.username">用户名<input id="once-login-username" required maxlength="64" autocomplete="off" /></label>
+              <label>登录方式<select id="once-login-method"><option value="password">密码</option><option value="key">使用已有 SSH 密钥</option></select></label>
+              <label data-i18n-text="ui.password">密码<input id="once-login-password" type="password" required maxlength="4096" autocomplete="new-password" /></label>
+            </div>
+            <div class="runner-form-foot">
+              <span class="runner-help">仅用于下一条消息，不保存登录。这里填写的密码不会发送给模型，消息正文会原样发送。</span>
+              <button id="once-login-cancel" class="btn small" type="button" data-i18n="ui.cancel">取消</button>
+              <button id="once-login-attach" class="btn small primary" type="submit">附加到消息</button>
+            </div>
+          </form>
           <form class="composer" id="composer" aria-label="消息输入" data-i18n-aria-label="ui.message-input">
             <div class="attachments hidden" id="attachments" aria-label="附件" aria-live="polite" data-i18n-aria-label="ui.attachments"></div>
             <textarea id="prompt" rows="2" placeholder="描述一个任务，或者问一个问题…" aria-label="输入" data-i18n-placeholder="ui.describe-a-task-or-ask-a-question" data-i18n-aria-label="ui.input"></textarea>
@@ -231,6 +247,9 @@
               <div class="composer-left">
                 <button class="icon-btn small composer-tool" id="attach" type="button" title="上传附件" aria-label="上传附件" data-i18n-title="ui.upload-attachments" data-i18n-aria-label="ui.upload-attachments">
                   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m20 11-9 9a6 6 0 0 1-8-8l9-9a4 4 0 0 1 6 6l-9 9a2 2 0 0 1-3-3l8-8"/></svg>
+                </button>
+                <button class="icon-btn small composer-tool" id="once-login-btn" type="button" hidden aria-expanded="false" aria-controls="once-login-form" title="仅为下一条消息附加 SSH 登录" aria-label="仅为下一条消息附加 SSH 登录">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 13a5.5 5.5 0 1 1 2 2l-3 3H7v3H3v-4z"/><circle cx="16.5" cy="7.5" r="1"/></svg>
                 </button>
                 <div class="agent-menu-wrap">
                   <button class="agent-trigger" id="agent-menu-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="agent-menu" title="Agent 设置" data-i18n-title="ui.agent-settings">
@@ -436,6 +455,7 @@
           <span aria-live="polite"></span>
           <button type="button" class="btn" id="mishu-next" data-i18n="ui.next-page">下一页</button>
         </nav>
+        <div class="mishu-projects" hidden></div>
         <div class="mishu-wechat"></div>
         <div class="mishu-setup-footer">
           <button type="button" class="btn" id="mishu-roster-cancel" data-i18n="ui.cancel">取消</button>
@@ -590,10 +610,13 @@
         <div class="runner-fields">
           <label class="runner-wide" data-i18n-text="ui.assistance-request">协助要求<textarea id="sshme-request" rows="2" required maxlength="65536" placeholder="想让我在这台电脑上做什么？" data-i18n-placeholder="ui.what-should-i-do-on-this-computer"></textarea></label>
           <label class="runner-wide" id="sshme-duration-field" hidden data-i18n-text="ui.assistance-scope">协助范围<select id="sshme-duration">
-            <option value="session" data-i18n="ui.ongoing-assistance-the-current-conversation-in-this-page-unt">连续协助 · 本页当前对话，直到结束协助</option>
+            <option value="session" data-i18n="ui.ongoing-assistance-the-current-conversation-in-this-page-unt">连续协助 · 仅当前对话，直到结束协助</option>
             <option value="once" data-i18n="ui.this-request-only">仅本次请求</option>
           </select></label>
           <label class="runner-wide" id="sshme-borrow-field" hidden data-i18n-text="ui.borrow-my-computer-for-this-project-test-only-do-not-change"><input type="checkbox" id="sshme-borrow" />仅本次项目测试借用我的电脑，不更改默认测试机</label>
+          <label class="runner-wide" id="sshme-project-field" hidden>个人工程目录（可选）
+            <input id="sshme-project" maxlength="1024" autocomplete="off" placeholder="如 D:\project 或 /home/user/project，仅查看文件时留空" />
+          </label>
           <label class="runner-wide" data-i18n-text="ui.your-computers-operating-system">你的电脑系统<select id="sshme-platform"><option value="linux">Linux</option><option value="macos">macOS</option><option value="windows">Windows</option></select></label>
           <label data-i18n-text="ui.ssh-address">SSH 地址<input id="sshme-host" required maxlength="253" placeholder="确认你的电脑 IP"  data-i18n-placeholder="ui.verify-your-computers-ip-address"/></label>
           <label data-i18n-text="ui.port">端口<input id="sshme-port" type="number" min="1" max="65535" value="22" required /></label>
@@ -615,7 +638,7 @@
     </dialog>
     <dialog id="runners-dialog" class="runners-dialog" aria-labelledby="runners-title">
       <div class="runner-heading"><h2 id="runners-title" data-i18n="ui.configure-test-server">配置测试服务器</h2><button id="runners-close" type="button" class="icon-btn" aria-label="关闭测试服务器配置" data-i18n-aria-label="ui.close-test-server-configuration">✕</button></div>
-      <p class="runner-help" data-i18n="ui.work-tasks-under-this-account-share-this-windows-computer-us">当前账号的 Work 任务共用这台 Windows 电脑，需要 Linux 时可使用其 WSL。Agent 按需调用远程工具，普通问答不会连接，Chat 不使用此配置。</p>
+      <p class="runner-help" data-i18n="ui.work-tasks-under-this-account-share-this-windows-computer-us">这是本账号的专用测试机。Windows 电脑也可使用 WSL。在 Work 中可直接说明要在哪台电脑上测试。普通问答不会连接，Chat 不使用此配置。</p>
       <div id="runners-list" class="runners-list"></div>
       <form id="runner-form" autocomplete="off">
         <h3 id="runner-form-title" data-i18n="ui.windows-computer">Windows 电脑</h3>
@@ -625,12 +648,18 @@
           <label data-i18n-text="ui.port">端口<input id="runner-port" type="number" min="1" max="65535" value="22" required /></label>
           <label data-i18n-text="ui.username">用户名<input id="runner-username" required maxlength="64" autocomplete="off" /></label>
           <label data-i18n-text="ui.password">密码<input id="runner-password" type="password" maxlength="4096" autocomplete="new-password" placeholder="留空使用 VM 的 SSH 密钥"  data-i18n-placeholder="ui.leave-blank-to-use-the-vms-ssh-key"/></label>
-          <label class="runner-wide" data-i18n-text="ui.windows-working-directory-optional">Windows 工作目录（可选）<input id="runner-workdir" maxlength="1024" placeholder="例如 C:/coffee；WSL 可通过 /mnt/c/coffee 访问"  data-i18n-placeholder="ui.for-example-c-coffee-access-via-mnt-c-coffee-in-wsl"/></label>
+          <label class="runner-wide" data-i18n-text="ui.windows-working-directory-optional">工作目录（可选）<input id="runner-workdir" maxlength="1024" placeholder="例如 C:/coffee；WSL 可通过 /mnt/c/coffee 访问"  data-i18n-placeholder="ui.for-example-c-coffee-access-via-mnt-c-coffee-in-wsl"/></label>
         </div>
         <p class="runner-help" data-i18n="ui.enter-a-dedicated-test-machine-once-saved-work-can-run-tests">请填写专用测试机。保存后，Work 可在该机运行测试、操作桌面及清理测试数据。清除配置即可停止使用。</p>
         <div class="runner-form-foot"><label class="runner-check" data-i18n-text="ui.clear-saved-password-and-use-ssh-keys"><input id="runner-clear-password" type="checkbox" />清除已存密码，使用 SSH 密钥</label><div class="runner-actions"><button id="runner-save" class="btn small primary" type="submit" data-i18n="ui.save">保存</button></div></div>
       </form>
       <p id="runners-status" class="runner-help" role="status" aria-live="polite"></p>
+      <details id="runner-saved-logins" hidden>
+        <summary>已保存的 SSH 凭据</summary>
+        <p class="runner-help">管理当前 Work 可见的旧登录。也可直接在对话中指定 SSH 目标。</p>
+        <div id="runner-saved-list" class="runners-list"></div>
+        <p id="runner-saved-status" class="runner-help" role="status" aria-live="polite"></p>
+      </details>
       <details id="runner-report">
         <summary data-i18n="ui.desktop-task-error-report">桌面任务错误报告</summary>
         <p class="runner-help" id="runner-report-help" data-i18n="ui.enter-an-event-id-returned-by-an-open-work-task-under-the-cu">输入当前账号已打开的 Work 任务返回的事件号，查看系统记录和 Agent 补报。</p>

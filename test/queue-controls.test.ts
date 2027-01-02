@@ -52,3 +52,11 @@ it('does not offer to edit an SSHME payload bound by an approval',()=>{
  click('cancel');
  expect(send.mock.calls[0][0]).toMatchObject({id:'one',action:'cancel'});
 });
+
+it.each(['pending','failed'])('never edits or replays a %s temporary SSH target',status=>{
+ const {controls,send,item}=setup();
+ controls.update([{...item,status,requestId:'web-temporary-id'}]);
+ expect(document.querySelector('[data-queue-action="edit"]')).toBeNull();
+ expect(document.querySelector('[data-queue-action="promote"]')).toBeNull();
+ click('cancel');expect(send.mock.calls[0][0]).toMatchObject({action:'cancel',id:item.id});
+});

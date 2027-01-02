@@ -266,3 +266,56 @@ it('reports only authorized maintenance progress on Web while the Host is offlin
     await rm(dir,{recursive:true,force:true});
   }
 });
+
+it.each(['fixed routes','allow-list'])('fences a stale page on roster, goals and Backup through authenticated Web (%s)',async mode=>{
+ const forwarded:unknown[]=[];
+ const host=createServer(async(req,res)=>{
+  let raw='';for await(const chunk of req)raw+=chunk;
+  const body=raw&&JSON.parse(raw);
+  forwarded.push({action:body?.action,owner:req.headers['x-pi-coffee-user']??'legacy',
+   actor:req.headers['x-pi-coffee-actor'],clientScope:req.headers['x-coffee-expected-scope']});
+  res.setHeader('content-type','application/json');
+  res.end(JSON.stringify({revision:1,state:'registered'}));
+ });
+ host.listen(0,'127.0.0.1');await once(host,'listening');
+ const route={hostUrl:'ws://127.0.0.1:'+(host.address() as AddressInfo).port+'/host',hostToken:'fixture'};
+ const provider:typeof fetch=async(url,init)=>{
+  if(String(url).endsWith('/access_token')){
+   const code=init?.body instanceof URLSearchParams?init.body.get('code'):JSON.parse(String(init?.body)).code;
+   return Response.json({access_token:code,refresh_token:'synthetic'});
+  }
+  const alice=new Headers(init?.headers).get('authorization')?.endsWith(' alice');
+  return Response.json(alice?{id:1,login:'alice'}:{id:2,login:'bob'});
+ };
+ const oauth={giteaUrl:'http://gitea.test',publicUrl:'http://coffee.test',clientId:'app',clientSecret:'fixture',fetch:provider};
+ const fixed=mode==='fixed routes';
+ const web=new WebServer({port:0,...route,...(fixed?{
+  identity:{...oauth,sharedHost:true,routes:()=>({'1':{...route,legacyDefault:true},'2':route})}
+ }:{auth:new GiteaAuth({...oauth,allowedUsers:['alice','bob']})})});
+ try{
+  await web.start();
+  const base='http://127.0.0.1:'+web.address().port;
+  const alice=await login(base,'alice'),bob=await login(base,'bob');
+  const owner=fixed?'gitea-1':'alice',other=fixed?'gitea-2':'bob';
+  const request=(cookie:string,action:string,expected?:string)=>fetch(base+(action.startsWith('plugin-')?'/api/backup':'/api/mishu'),{
+   method:'POST',headers:{origin:'http://coffee.test',cookie,'content-type':'application/json',
+    'x-pi-coffee-user':'alice','x-pi-coffee-actor':'alice',
+    ...(expected!==undefined?{'x-coffee-expected-scope':encodeURIComponent(expected)}:{})},
+   body:JSON.stringify({action,operationId:'same',expectedRevision:1})});
+  for(const action of ['openRoster','commitRoster','memoryChoice','switchBrain','wechatStatus','submitGoal',
+     'goalStatus','dispatchGoal','plugin-run','plugin-status','plugin-retention-status','plugin-schedule-status']){
+   const count=forwarded.length;
+   expect((await request(bob,action,owner)).status,action).toBe(409);
+   expect((await request(alice,action,other)).status,action).toBe(409);
+   expect(forwarded).toHaveLength(count);
+   expect((await request(alice,action,owner)).status,action).toBe(200);
+   expect(forwarded.at(-1)).toMatchObject({action,owner:fixed?'legacy':'alice',clientScope:undefined});
+  }
+  for(const action of ['submitGoal','dispatchGoal','plugin-run']){
+   expect((await request(bob,action)).status).toBe(409);
+  }
+  // Callers predating project dispatch can still use the original request shape.
+  expect((await request(bob,'openRoster')).status).toBe(200);
+  expect(forwarded.at(-1)).toMatchObject({owner:other});
+ }finally{await web.close();host.closeAllConnections();host.close();}
+});

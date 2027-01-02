@@ -13,11 +13,12 @@ process.on('message', async (message: any) => {
       const module = new SourceTextModule(source, {context});
       await module.link(() => { throw Error('Standalone Host policy required'); });
       await module.evaluate({timeout: 3000});
-      const {hostProtocol, HostBusiness} = module.namespace as any;
+      const {hostProtocol, HostBusiness, historyPageEntries} = module.namespace as any;
       if (hostProtocol !== 1 || typeof HostBusiness !== 'function') throw Error();
+      if (historyPageEntries !== undefined && !Number.isSafeInteger(historyPageEntries)) throw Error();
       context.policy = new HostBusiness();
       const hash = createHash('sha256').update(source).digest('hex');
-      process.send!({id, nonce, value: {hostProtocol, hash, pid: process.pid}});
+      process.send!({id, nonce, value: {hostProtocol, hash, pid: process.pid, historyPageEntries}});
       return;
     }
     if (!nonce || message.nonce !== nonce || kind !== 'decide') throw Error();

@@ -4,31 +4,50 @@ import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
 import {mkdtemp,rm,writeFile,readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {expect,it} from 'vitest';
+import {expect,it,vi} from 'vitest';
 import {openSupervisor} from '../scripts/lib/supervisor.mjs';
 import {supervisorIntent} from '../src/web/supervisor.js';
 import {supervisorCli} from '../scripts/lib/supervisor-client.mjs';
 import {listenRole,roleClient} from '../scripts/lib/supervisor-role.mjs';
 import {rollingFixture} from './rolling-fixture.js';
 import {openWebOwner} from '../scripts/lib/split-web.mjs';
+import {rollingOwner} from '../scripts/lib/rolling-owner.mjs';
+import {observeRelease} from '../scripts/lib/release-activate.mjs';
+import {freezeImpact} from '../scripts/lib/release-impact.mjs';
+import {releasePipeline} from '../scripts/lib/release-pipeline.mjs';
 import {sha256} from '../scripts/lib/artifacts.mjs';
+
+// The test process owns all three sockets. Only on the cross-client fixture
+// give CLI reads the operator UID. Web, role guards and admission are unchanged.
+vi.mock('../scripts/lib/supervisor-transport.mjs',async importOriginal=>{
+ const {listen}=await importOriginal<any>();
+ return {listen:(path:string,handle:Function,timeout:number)=>listen(path,
+  (peerUid:number,input:any,peer:object)=>handle(path.endsWith('/cross.sock')&&['result','status','releases'].includes(input.action)?
+   peerUid+2:peerUid,input,peer),timeout)};
+});
 
 const linux=it.skipIf(process.platform!=='linux');
 const uid=process.getuid?.()??0;
 
-async function fixture(verify=true){
- const f=await rollingFixture();
+async function fixture(verify=true,cross=false){
+ const f=await rollingFixture({sameBusiness:cross});
+ const hostScope=structuredClone(f.scope);
  for(const side of ['active','target'] as const){
-  for(const key of ['logic','runner.inspect','handler']){
+  for(const key of ['client','handler']){
+   delete hostScope[side].parts[key];
+   delete hostScope.selection[side][key];
+  }
+  for(const key of ['logic','runner.inspect',...(cross?[]:['handler'])]){
    delete f.scope[side].parts[key];
    delete f.scope.selection[side][key];
   }
  }
+ if(cross)f.scope.selection.target.handler=f.scope.selection.active.handler;
  const planSha256=sha256(JSON.stringify(f.scope));
  const receipt={...f.receipt,version:f.target.version,recordSha256:'d'.repeat(64),
    combinationSha256:planSha256,checks:[{name:'http',status:'passed'}]};
  const owner=await openWebOwner({root:join(f.root,'owner'),initial:'first',minimumBytes:1},async()=>({receipt,options:f.options}));
- const socketPath=join(f.root,'sv.sock'),webSocket=join(f.root,'web.sock');
+ const socketPath=join(f.root,cross?'cross.sock':'sv.sock'),webSocket=join(f.root,'web.sock');
  const server=await listenRole({owner,role:'web',socketPath:webSocket,supervisorUid:uid,supervisorSocket:socketPath});
  const configPath=join(f.root,'site.json');
  const command={action:'deploy',key:'app',commit:f.target.commit,version:f.target.version,generation:0,plugin:null,
@@ -40,13 +59,27 @@ async function fixture(verify=true){
   roles:{host:{unit:'pi-coffee-host.service',port:8788,commit:f.active.commit},
     web:{unit:'pi-coffee-web.service',port:3000,commit:f.active.commit,uid,socketPath:webSocket}},
   releasePlans:['active','target'].map(side=>({key:'app',role:'web',side,combinationSha256:planSha256}))};
+ let hostIdentity={instanceId:'host',pid:10},closeHost=async()=>{};
+ if(cross){
+  const hostSocket=join(f.root,'host.sock');
+  Object.assign(config.roles.host,{socketPath:hostSocket,uid});
+  const qualified={...receipt,scope:hostScope,combinationSha256:sha256(JSON.stringify(hostScope))};
+  const host=await rollingOwner({root:join(f.root,'host'),initial:'first',plans:f.root,minimumBytes:1,role:'host'},
+   async()=>({receipt:qualified,options:f.options}));
+  await host.services.ready({data:{assertHeld(){},observe:()=>({ownerEpoch:'one',mount:'same',format:1,writer:'held',recovery:'idle'})},
+   host:{retiringExecutors:()=>[]}});
+  const role=await listenRole({owner:host,role:'host',socketPath:hostSocket,supervisorUid:uid,supervisorSocket:socketPath});
+  const {instanceId,pid}=await roleClient(config,'host',Date.now()+5000).command({action:'status'});
+  hostIdentity={instanceId,pid};
+  closeHost=async()=>{await new Promise<void>(done=>role.close(done));await host.services.close();};
+ }
  await writeFile(configPath,JSON.stringify(config),{mode:0o600});
  const status=()=>roleClient(config,'web',Date.now()+5000).command({action:'status'});
  const identity=await status();
  const probes:string[]=[];
  const live={state:'active',healthy:true,version:f.active.version,commit:f.active.commit};
  const service={
-  inspect:async()=>({host:{...live,instanceId:'host',pid:10},web:{...live,instanceId:identity.instanceId,pid:process.pid}}),
+  inspect:async()=>({host:{...live,...hostIdentity},web:{...live,instanceId:identity.instanceId,pid:process.pid}}),
   verifyBrowser:async(_config:unknown,_deadline:number,prior:any,current:any)=>{
    probes.push(current.id);
    return verify&&(prior.commit===f.active.commit&&current.commit===f.target.commit||
@@ -56,13 +89,13 @@ async function fixture(verify=true){
  let supervisor=await openSupervisor({configPath,service});
  const send=(input:object,actor='id:42')=>supervisorIntent({socketPath,serviceUid:uid},actor,input);
  const result=(actor?:string)=>send({action:'result',operationId:command.operationId},actor);
- return {command,status,probes,result,send,identity,f,owner,configPath,service,
+ return {command,status,probes,result,send,identity,f,owner,configPath,service,receipt,socketPath,
   async stop(){await supervisor.close();supervisor=undefined;},
   async reconnect(){
   await supervisor?.close();verify=true;
   supervisor=await openSupervisor({configPath,service});
  },async close(){
-  await supervisor?.close();await new Promise<void>(done=>server.close(done));await owner.services.close();await f.close();
+  await supervisor?.close();await new Promise<void>(done=>server.close(done));await owner.services.close();await closeHost();await f.close();
  }};
 }
 
@@ -80,6 +113,8 @@ linux('one delegated Web publication changes only the browser, retains the old b
   expect(after.browserIdentity.commit).toBe(command.commit);
   expect(owner.services.browser.get(identity.browserIdentity.id).read('app.js').body.toString()).toContain('build=1');
   expect(probes).toEqual([after.browserIdentity.id]);
+  expect((await result()).operation).toMatchObject({channel:'web',member:{id:'browser',
+   digest:after.browserIdentity.id,version:after.browserIdentity.version},combination:command.planSha256});
  }finally{await job.close();}
 },15000);
 
@@ -125,13 +160,36 @@ linux('CLI admission pins an approved combination and refuses an unavailable own
 });
 
 linux('an authorized reverse operation preserves its publication receipt and reports the actual old build once',async()=>{
- const job=await fixture();
+ const job=await fixture(true,true);
  try{
   const {command,send,result,status,f,identity}=job;
-  await send(command);
-  await expect.poll(async()=>(await result()).operation.phase,{timeout:5000}).toBe('succeeded');
   const reverse={...command,action:'rollback',commit:f.active.commit,version:f.active.version,generation:1,
    operationId:randomUUID()};
+  const target={commit:command.commit,version:command.version,tree:'3'.repeat(40)};
+  const reviewFile=join(f.root,'review.md'),review='approved '+command.commit;
+  await writeFile(reviewFile,review,{mode:0o600});
+  const plan={scope:'isolated',jobs:f.root,key:command.key,operationId:command.operationId,rollbackId:reverse.operationId,
+   active:f.active,target,reviewFile,reviewSha256:sha256(review)};
+  const proof={...job.receipt,impact:freezeImpact(f.active,f.target)};
+  const cli=(args:string[])=>supervisorCli(args,job.socketPath,uid);
+  const ops={
+   async closeout(_input:unknown,mode:string){
+    if(mode==='preflight')return {candidate:target,main:command.commit,timing:{events:[]}};
+    return {...proof,status:mode==='verify'?'VERIFIED':'READY'};
+   },
+   async prepare(){return {...target,status:'passed',events:[]};},
+   async combine(){return {active:f.active,target:f.target,expectedCombination:command.planSha256};},
+   async head(){return command.commit;},
+   async observe(input:object,ready:object,side:string){return observeRelease(input,ready,side,cli);},
+  };
+  const resume=(action:string)=>releasePipeline(plan,action,action==='rollback'?reverse.commit:command.commit,ops);
+  expect((await resume('stage')).status).toBe('staged');
+  await send(command);
+  await expect.poll(async()=>(await result()).operation.phase,{timeout:5000}).toBe('succeeded');
+  const published={status:'succeeded',result:{operationId:command.operationId,commit:command.commit,generation:1,
+   memberDigest:f.target.parts.client.digest,actualRoles:{host:{generation:0,commit:f.active.commit},web:{generation:1,commit:f.active.commit}}}};
+  expect(await resume('status')).toMatchObject(published);
+  expect(await resume('run')).toMatchObject(published);
   expect(await send(reverse,'id:43')).toMatchObject({ok:false});
   expect(await send({...reverse,confirmed:false})).toMatchObject({ok:false});
   expect(await send({...reverse,originalOperationId:randomUUID()})).toMatchObject({ok:false});
@@ -140,10 +198,16 @@ linux('an authorized reverse operation preserves its publication receipt and rep
   expect(await send(reverse)).toMatchObject({ok:true,operation:{phase:'accepted'}});
   const read=()=>send({action:'result',operationId:reverse.operationId});
   await expect.poll(async()=>(await read()).operation.phase,{timeout:5000}).toBe('succeeded');
+  const restored={status:'rolled_back',rollback:{operationId:reverse.operationId,originalOperationId:command.operationId,
+   generation:2,commit:f.active.commit,memberDigest:f.active.parts.client.digest}};
+  expect(await resume('status')).toMatchObject(restored);
+  expect(await resume('rollback')).toMatchObject(restored);
+  expect((await status()).web.activePid).toBe(identity.web.activePid);
   expect(await send(reverse)).toMatchObject({operation:{originalOperationId:command.operationId,
    phase:'succeeded',generation:2,version:f.active.version,commit:f.active.commit,actualRoles:{
     browser:{commit:f.active.commit,version:f.active.version}}}});
   expect((await status()).browserIdentity).toEqual(identity.browserIdentity);
+  expect((await read()).operation.member).toEqual({id:'browser',digest:identity.browserIdentity.id,version:f.active.version});
   expect((await result()).operation).toMatchObject({generation:1,version:f.target.version,commit:f.target.commit});
   expect(job.probes).toHaveLength(2);
  }finally{await job.close();}
@@ -226,5 +290,18 @@ linux('a patch policy changed since preview invalidates the prior exact publicat
   expect((await send(command)).ok).toBe(true);
   await expect.poll(async()=>(await result()).operation.reason).toBe('patch_required');
   expect((await status()).current.generation).toBe(0);
+ }finally{await job.close();}
+});
+
+linux('an expired registration cannot be reused from an earlier release-center preview',async()=>{
+ const job=await fixture();
+ try{
+  const policy=JSON.parse(await readFile(job.configPath,'utf8'));
+  policy.releasePlans[1].expiresAt=Date.now()-1;
+  await writeFile(job.configPath,JSON.stringify(policy));
+  await job.send(job.command);
+  await expect.poll(async()=>(await job.result()).operation?.phase).toBe('failed');
+  expect((await job.status()).current.generation).toBe(0);
+  expect(job.probes).toHaveLength(0);
  }finally{await job.close();}
 });

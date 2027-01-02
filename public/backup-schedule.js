@@ -6,12 +6,12 @@ export function renderBackupSchedule(data,{request,refresh,isCurrent}){
  text('h3','每日备份计划');
  const policy=schedule.schedule;
  text('p',policy?`每天 ${String(policy.hour).padStart(2,'0')}:${String(policy.minute).padStart(2,'0')} · ${policy.timeZone}`:'尚未配置每日计划');
- text('p',schedule.workerState==='recent'?`最近调度检查：${schedule.lastCheckedAt}`:schedule.workerState==='overdue'?`最近调度检查已超过 2 分钟：${schedule.lastCheckedAt}`:'尚未观察到独立调度进程运行；保存计划后需要完成服务启用');
+ text('p',schedule.enabled===false?'每日计划已停用':schedule.workerState==='recent'?`最近调度检查：${schedule.lastCheckedAt}`:schedule.workerState==='overdue'?`最近调度检查已超过 2 分钟：${schedule.lastCheckedAt}`:'尚未观察到独立调度进程运行；保存计划后需要完成服务启用');
  if(schedule.coverage){
   const names={complete:'Pi / Codex 范围完整',partial:'部分任务未保护',stale:'恢复点已过期',unknown:'覆盖范围尚未核实'};
   text('p',names[schedule.coverage.state]||schedule.coverage.state);
   if(schedule.coverage.repositoryAvailable===false)text('p','备份仓库暂不可用；显示上次确认的恢复点，当前覆盖范围尚未核实');
-  for(const point of schedule.coverage.points||[])text('p',`${point.taskId} · 检查点采集时间 ${point.captureAt}`);
+  for(const point of schedule.coverage.points||[])text('p',`${point.kind==='account'?'空账号':point.taskId} · 检查点采集时间 ${point.captureAt}${point.stale?' · 已过期':''}`);
   if(schedule.coverage.unprotected?.length)text('p','未保护任务：'+schedule.coverage.unprotected.join('、'));
   if(schedule.coverage.excluded?.length)text('p','延期排除：'+schedule.coverage.excluded.map(task=>`${task.taskId} (${task.engine})`).join('、'));
  }

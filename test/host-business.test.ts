@@ -281,3 +281,48 @@ it('does not delegate a task identity or honor an admission with a replacement d
   }finally{lease.release();}
  }finally{await policy.close();await rm(root,{recursive:true,force:true});}
 });
+
+it('replaces the display window for new HTTP and WS reads without moving native sessions or changing outstanding cursors',async()=>{
+ const {HostBusinessController}=await import('../src/host/business-controller.js');
+ const business=new HostBusinessController(),root=await mkdtemp(join(tmpdir(),'coffee-page-policy-'));
+ const entries=Array.from({length:61},(_,i)=>({id:'msg-'+i,kind:'assistant',text:String(i)}));
+ const opened:string[]=[];
+ const factory:any={list:async()=>[],create:async({sessionId}:{sessionId:string})=>{
+  opened.push(sessionId);
+  return {getHistory:async()=>{throw Error('unexpected full history');},
+   getHistoryPage:async()=>({entries,leafId:'msg-60',olderCursor:null}),getHistoryBinding:()=>sessionId+'-native',
+   getState:async()=>({isStreaming:false,messageCount:61}),onEvent:()=>()=>{},stop:async()=>{},abort:async()=>{}};
+ }};
+ const server=new HostServer({port:0,token:'synthetic',factory,business,conversationIndexRoot:root});
+ const headers={authorization:'Bearer synthetic'},sockets:WebSocket[]=[];
+ try{
+  const original='export const hostProtocol=1;export class HostBusiness {decide(){return {admit:true};}}';
+  const before=await stage(root,1,original),after=await stage(root,2,original+'export const historyPageEntries=10;');
+  (await business.prepare(before)).activate(null);
+  await server.start();
+  const base='http://127.0.0.1:'+server.address().port;
+  const open=async(sessionId:string)=>{
+   const socket=new WebSocket(base.replace('http:','ws:')+'/host',{headers});
+   sockets.push(socket);
+   const frames:any[]=[];socket.on('message',data=>frames.push(JSON.parse(String(data))));
+   await once(socket,'open');socket.send(JSON.stringify({v:1,type:'open',sessionId,recentHistory:true,syncProtocol:2,displayMode:'compact'}));
+   await expect.poll(()=>frames.find(f=>f.type==='history')).toBeDefined();
+   return frames.find(f=>f.type==='history');
+  };
+  const read=async(id:string,cursor='')=>fetch(base+'/api/conversations/'+id+'/recent-page?displayMode=compact'+(cursor?'&cursor='+cursor:''),{headers});
+  const prior=await open('first');
+  expect(prior.entries).toHaveLength(40);
+  (await business.prepare(after)).activate(before.digest);
+  expect((await open('second')).entries).toHaveLength(10);
+  expect((await (await read('first')).json()).entries).toHaveLength(10);
+  expect((await read('second',prior.recentPage.olderCursor)).status).toBe(409);
+  expect((await (await read('first',prior.recentPage.olderCursor)).json()).entries.map((e:any)=>e.id)).toEqual(entries.slice(0,21).map(e=>e.id));
+  expect(opened).toEqual(['first','second']);
+  const unsafe=await stage(root,3,original+'export const historyPageEntries=41;');
+  await expect(business.prepare(unsafe)).rejects.toThrow();
+  expect(business.observe().activeDigest).toBe(after.digest);
+  (await business.prepare(before)).activate(after.digest);
+  expect((await (await read('first')).json()).entries).toHaveLength(40);
+  expect(opened).toEqual(['first','second']);
+ }finally{for(const socket of sockets)socket.terminate();await server.close();await business.close();await rm(root,{recursive:true,force:true});}
+},30000);

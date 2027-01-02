@@ -10,6 +10,7 @@ import {CodexNativeRecoveryAdapter} from '../src/host/codex-recovery.js';
 import {RestoreCoordinator} from '../src/host/restore.js';
 import {BackupRepository} from '../src/host/backup-repository.js';
 import {readCodexHistory} from '../src/host/codex/history.js';
+import {ProviderHttpBroker} from '../src/host/provider-http-broker.js';
 import {ManagedNativeCustody} from '../src/host/managed-native.js';
 import {CodexSessionFactory} from '../src/host/codex-adapter.js';
 
@@ -40,12 +41,38 @@ c=sqlite3.connect(root/'state_5.sqlite');c.execute('INSERT INTO threads(id,rollo
  const fence=new WriterAdmissionFence({writerClasses:['native','platform'],uncoveredWriters:[],probe:async()=>({known:true})}),adapter=new CodexNativeRecoveryAdapter({scope:'alice',workspaces:store,codexHome:home,sqliteHome:sql,cliVersion,restoreConfiguration:options?.personalConfiguration,fence,sourceCustody:async()=>({known:true})});
  const coordinator=new BackupCoordinator({root:join(root,'checkpoints'),adapter});return {root,home,sql,store,task:current,id,rollout,fence,adapter,coordinator};
 }
-export async function nativeReadResume(f:Awaited<ReturnType<typeof codexFixture>>){
- const runtime=process.env.PI_COFFEE_TEST_CODEX_ROOT!,cli=await realpath(join(runtime,'node_modules','.bin','codex')),broker=join(f.root,'native-probe-authority-'+randomUUID());await mkdir(broker,{mode:0o700});const custody=new ManagedNativeCustody(join(broker,'custody'),{lock:join(broker,'group.lock'),sourceParent:f.root,sources:[f.home,f.sql,join(f.root,'alice')].map(path=>({path,destination:path})),runtimeRoots:[dirname(dirname(process.execPath)),runtime],environment:{HOME:f.home,CODEX_HOME:f.home,PATH:'/usr/bin:/bin',LANG:'C.UTF-8'},cwd:f.task.cwd});
- const launch=await custody.prepare({executable:process.execPath,args:[cli,'app-server','--stdio']}),child=spawn(process.execPath,[launch.cliPath],{env:{PATH:process.env.PATH,...launch.env},stdio:['pipe','pipe','pipe']});const responses:any[]=[];let pending='',errors='',n=0;child.stdout.on('data',chunk=>{pending+=String(chunk);let newline;while((newline=pending.indexOf('\n'))>=0){responses.push(JSON.parse(pending.slice(0,newline)));pending=pending.slice(newline+1);}});child.stderr.on('data',chunk=>errors+=String(chunk));
+export async function nativeReadResume(f:Awaited<ReturnType<typeof codexFixture>>,turn?:{prompt:string;url:string}){
+ const runtime=process.env.PI_COFFEE_TEST_CODEX_ROOT!,cli=await realpath(join(runtime,'node_modules','.bin','codex')),broker=join(f.root,'authority-'+randomUUID().slice(0,12));
+ if(turn&&!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}\/v1$/.test(turn.url))throw Error('Fixture must be local');
+ await mkdir(broker,{mode:0o700});
+ const socket=join(broker,'provider.sock'),serviceUid=process.getuid!();
+ // Managed Codex gets its own network namespace. Keep it isolated and reuse
+ // the authenticated peer transport for a single synthetic Responses endpoint.
+ const provider=turn?new ProviderHttpBroker({socket,peerUid:serviceUid,
+  operations:[{method:'POST',path:'/v1/responses',upstream:turn.url+'/responses'}],
+  credentials:async()=>({})}):undefined;
+ await provider?.listen();
+ try{
+ const custody=new ManagedNativeCustody(join(broker,'custody'),{lock:join(broker,'group.lock'),sourceParent:f.root,sources:[f.home,f.sql,join(f.root,'alice')].map(path=>({path,destination:path})),runtimeRoots:[dirname(dirname(process.execPath)),runtime],environment:{HOME:f.home,CODEX_HOME:f.home,PATH:dirname(process.execPath)+':/usr/bin:/bin',LANG:'C.UTF-8'},cwd:f.task.cwd,
+  ...(turn?{requireProviderTransport:true,providerTransports:{codex:{provider:'fixture',socket,serviceUid,
+    port:23579,models:['gpt-6.1-sol']}}}:{})});
+ const launch=await custody.prepare({...(turn?{engine:'codex' as const}:{}),executable:process.execPath,args:[cli,'app-server','--stdio']}),child=spawn(process.execPath,[launch.cliPath],{env:{PATH:process.env.PATH,...launch.env},stdio:['pipe','pipe','pipe']});const responses:any[]=[];let pending='',errors='',n=0;child.stdout.on('data',chunk=>{pending+=String(chunk);let newline;while((newline=pending.indexOf('\n'))>=0){responses.push(JSON.parse(pending.slice(0,newline)));pending=pending.slice(newline+1);}});child.stderr.on('data',chunk=>errors+=String(chunk));
  const call=async(method:string,params:unknown)=>{const id=++n;child.stdin.write(JSON.stringify({id,method,params})+'\n');await expect.poll(()=>responses.find(row=>row.id===id)??null,{timeout:15000}).not.toBeNull();const response=responses.find(row=>row.id===id);expect(response.error,errors).toBeUndefined();return response.result;};
- try{await call('initialize',{clientInfo:{name:'backup_synthetic_fixture',version:'0.0.1'},capabilities:{experimentalApi:true}});child.stdin.write(JSON.stringify({method:'initialized'})+'\n');const before=await call('thread/read',{threadId:f.id,includeTurns:true});expect(before.thread.id,errors).toBe(f.id);const resumed=await call('thread/resume',{threadId:f.id,cwd:f.task.cwd,modelProvider:'fixture',sandbox:'read-only',approvalPolicy:'never'});expect(resumed.thread.id).toBe(f.id);const after=await call('thread/read',{threadId:f.id,includeTurns:true});expect(after.thread.turns.flatMap((t:any)=>t.items).map((item:any)=>item.id)).toEqual(['original-user-item','original-agent-item']);}
+ try{await call('initialize',{clientInfo:{name:'backup_synthetic_fixture',version:'0.0.1'},capabilities:{experimentalApi:true}});child.stdin.write(JSON.stringify({method:'initialized'})+'\n');const before=await call('thread/read',{threadId:f.id,includeTurns:true});expect(before.thread.id,errors).toBe(f.id);const resumed=await call('thread/resume',{threadId:f.id,cwd:f.task.cwd,modelProvider:'fixture',sandbox:'read-only',approvalPolicy:'never'});expect(resumed.thread.id).toBe(f.id);const after=await call('thread/read',{threadId:f.id,includeTurns:true});expect(after.thread.turns.flatMap((t:any)=>t.items).map((item:any)=>item.id)).toEqual(['original-user-item','original-agent-item']);
+  if(turn){
+   const {prompt}=turn;
+   const started=await call('turn/start',{threadId:f.id,input:[{type:'text',text:prompt,text_elements:[]}]});
+   await expect.poll(()=>responses.find(row=>row.method==='turn/completed'&&row.params?.turn?.id===started.turn.id)?.params.turn.status,
+    {timeout:30000}).toBe('completed');
+   const continued=await call('thread/read',{threadId:f.id,includeTurns:true});
+   expect(continued.thread.id).toBe(f.id);
+   expect(JSON.stringify(continued.thread.turns)).toContain('original-user-item');
+   expect(JSON.stringify(continued.thread.turns.at(-1))).toContain(prompt);
+   expect(JSON.stringify(continued.thread.turns.at(-1))).toContain('V2-34 codex');
+  }
+ }
  finally{if(child.exitCode===null&&child.signalCode===null){const exit=once(child,'exit');child.stdin.end();const timer=setTimeout(()=>child.kill('SIGTERM'),5000);await exit;clearTimeout(timer);}await expect.poll(async()=>(await custody.state()).state,{timeout:10000}).toBe('quiescent');}
+ }finally{await provider?.close();}
 }
 
 export async function preparedCodexRecovery(binary:string,hooks?:{personalConfiguration?:boolean;cliVersion?:'0.159.1'|'0.177.3';populate?:(f:Awaited<ReturnType<typeof codexFixture>>)=>Promise<void>;lose?:(f:Awaited<ReturnType<typeof codexFixture>>)=>Promise<void>}){
@@ -62,4 +89,14 @@ export async function groupCodexWithPi(f:Awaited<ReturnType<typeof codexFixture>
  const other=new Workspaces(join(f.root,'synthetic-pi','projects'));await other.createChatConversation('pi-member');const task=(await other.lookup('pi-member'))!,native=join(f.root,'synthetic-pi','sessions'),agent=join(f.root,'synthetic-pi','agent');await mkdir(native,{mode:0o700});await mkdir(agent,{mode:0o700});SessionManager.create(task.cwd,native,{id:'synthetic-pi-native'}).appendMessage({role:'user',content:'Other account private history',timestamp:1});await other.setNativeBinding(task.id,{state:'bound',id:'synthetic-pi-native'});
  const pi=new PiNativeRecoveryAdapter({scope:'synthetic-pi',workspaces:other,sessionDir:native,agentDir:agent,fence:f.fence,sourceCustody:async()=>({known:true})});
  f.coordinator=new BackupCoordinator({root:join(f.root,'checkpoints'),adapter:new GroupedRecoveryAdapter({groupId:'shared-pi-codex-fixture',fence:f.fence,inventory:async()=>[{scope:'alice',taskId:f.task.id,engine:'codex'},{scope:'synthetic-pi',taskId:task.id,engine:'pi'}],resolve:(scope,id)=>scope==='alice'?f.adapter.resolve(scope,id):pi.resolve(scope,id)})});return {other,task};
+}
+
+export async function secondCodexAccount(f:Awaited<ReturnType<typeof codexFixture>>){
+  const bob=new Workspaces(join(f.root,'bob','projects'));await bob.createChatConversation('bob-task','codex');const bobId=randomUUID();await bob.setNativeBinding('bob-task',{state:'bound',id:bobId});const bobTask=(await bob.lookup('bob-task'))!;
+  const rollout=f.rollout.replace(f.id,bobId);await writeFile(rollout,(await readFile(f.rollout,'utf8')).replaceAll(f.id,bobId).replaceAll(f.task.cwd,bobTask.cwd));
+  execFileSync('/usr/bin/python3',['-c',`import sqlite3,sys
+c=sqlite3.connect(sys.argv[1]);c.execute('INSERT INTO threads(id,rollout_path,created_at,updated_at,source,model_provider,cwd,title,sandbox_policy,approval_mode,cli_version,history_mode) VALUES (?,?,1,1,?,?,?,?,?,?,?,?)',(sys.argv[2],sys.argv[3],'cli','fixture',sys.argv[4],'Bob','{"type":"read-only"}','never','0.159.1','paginated'));c.commit();c.close()
+`,join(f.sql,'state_5.sqlite'),bobId,rollout,bobTask.cwd]);
+  const bobAdapter=new CodexNativeRecoveryAdapter({scope:'bob',workspaces:bob,codexHome:f.home,sqliteHome:f.sql,cliVersion:'0.159.1',restoreConfiguration:true,fence:f.fence,sourceCustody:async()=>({known:true})});
+  return {bob,bobId,bobTask,rollout,bobAdapter};
 }

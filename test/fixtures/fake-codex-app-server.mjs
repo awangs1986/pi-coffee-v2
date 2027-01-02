@@ -95,6 +95,17 @@ async function runTurn(thread, input, options) {
   save(thread.id);
   if(text==='fixture:stop-before-receipt')await waitTrackingGate('allow-start-other');
   notify("turn/started", { threadId: thread.id, turn: { ...turn, items: [] } });
+  // Only the first turn is submitted by the Web client. Later turns start
+  // inside the app-server without a second prompt or new user authorization.
+  const remoteGoal=thread.goal?.status==='active'&&thread.goal.objective==='fixture:remote-continuation';
+  const step=options.goalStep??(text==='fixture:manual-after-goal'?4:0);
+  if(remoteGoal&&step===1&&existsSync(join(home,'noisy-goal'))){
+    await waitTrackingGate('repeat-goal-start');
+    notify('turn/started',{threadId:thread.id,turn:{...turn,items:[]}});
+    notify('turn/completed',{threadId:thread.id,turn:{...thread.turns.at(-2),items:[]}});
+    notify('thread/goal/updated',{threadId:thread.id,turnId,goal:{...thread.goal,tokensUsed:42}});
+  }
+  if(remoteGoal)await waitTrackingGate('finish-remote-'+step);
   if(text==='fixture:stop-before-notification')await waitTrackingGate('allow-start-other');
   if(text==='fixture:child-totals'){
     const child=uid('worker'),id=uid('turn');
@@ -221,6 +232,10 @@ async function runTurn(thread, input, options) {
     active.delete(thread.id);
     save(thread.id);
     notify("turn/completed", { threadId: thread.id, turn: { ...turn, items: [] } });
+    if(remoteGoal&&existsSync(join(home,'late-goal'))){
+      await waitTrackingGate('next-remote-'+step);
+      await runTurn(thread,[{type:'text',text:'late continuation'}],{turnId:uid('late-goal'),goalStep:step+1});
+    }
     return;
   }
   const reply = text==='report speech instructions' ? JSON.stringify({threadId:thread.id,mode:options.collaborationMode.mode,model:thread.model,effort:thread.effort,instructions:options.collaborationMode.settings.developer_instructions??(options.collaborationMode.mode==='plan'?'NATIVE_PLAN':'NATIVE_DEFAULT'),acquisitions:thread.modeAcquisitions??0}) : text==='report planning mode' ? `mode=${options.collaborationMode?.mode??'unset'}` : (text.startsWith('Prepare a handoff for a NEW independent fork')||text.startsWith('Prepare a handoff for manual Codex')) ? 'Goal: finish the patch. Pending: run tests; preserve the user question.\n[FORK_HANDOFF_READY]' : (text.startsWith('[PI Coffee Handoff Fork]')||text.startsWith('[PI Coffee manual Codex handoff')) ? 'Ready; waiting for the user.\n[FORK_READY]' : text === 'report model settings' ? `model=${thread.model};effort=${thread.effort}` : `echo: ${text}${questionAnswer}${images > 0 ? ` (+${images} image)` : ""}`;
@@ -256,6 +271,11 @@ async function runTurn(thread, input, options) {
     notify("account/rateLimits/updated", { rateLimits });
   }
   notify("turn/completed", { threadId: thread.id, turn: { ...turn, items: [] } });
+  if(remoteGoal&&!state.interrupted&&step<3){
+    await waitTrackingGate('next-remote-'+step);
+    if(thread.goal?.status==='active')await runTurn(thread,[{type:'text',text:'goal continuation'}],
+     {turnId:uid('goal-auto'),goalStep:step+1});
+  }
   if(process.env.FAKE_MISHU_BRAIN && thread.goal?.status==='active' && existsSync(join(home,'goal-block'))) {
     thread.goal={...thread.goal,status:'blocked'};save(thread.id);
     notify('thread/goal/updated',{threadId:thread.id,turnId,goal:thread.goal});
@@ -434,7 +454,7 @@ rl.on("line", (line) => {
     }
     case "mcpServerStatus/list":
       if(params.serverName==='coffee_tools'&&process.env.COFFEE_TOOLS_URL){
-        const names=['search','target','exec','transfer','status','inspect','run','report'];
+        const names=['search','target','exec','transfer','status','inspect','run','report','select'];
         if(existsSync(join(home,'coffee-tools-incomplete')))names.pop();
         return reply({data:[{name:'coffee_tools',tools:Object.fromEntries(names.map(name=>[name,{name}])),toolsError:null}],nextCursor:null});
       }
@@ -498,7 +518,7 @@ rl.on("line", (line) => {
       return reply({});
     }
     case "turn/start": {
-      modeTrace({kind:'turn',id:params.threadId});
+      modeTrace({kind:'turn',id:params.threadId,context:params.additionalContext});
       if (params.collaborationMode && !experimentalApi) return fail("turn/start.collaborationMode requires experimentalApi capability");
       writeFileSync(join(home,"fake-service-tier.json"),JSON.stringify(params.serviceTier??null));
       writeFileSync(join(home,"fake-input.json"),JSON.stringify(params.input));

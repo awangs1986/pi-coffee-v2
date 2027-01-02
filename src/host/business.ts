@@ -1,6 +1,7 @@
-/** Self-contained, replaceable Host admission policy. All task identifiers,
+/** Self-contained, replaceable Host admission and presentation policy. All task identifiers,
  * payloads, credentials, native execution and storage stay in the manager. */
 export const hostProtocol = 1;
+export const historyPageEntries = 40;
 export interface HostOperation {
   kind: 'create' | 'prompt';
   engine: string;

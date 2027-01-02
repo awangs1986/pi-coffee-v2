@@ -421,7 +421,7 @@
   <message id="ui.next-page">Página siguiente</message>
   <message id="ui.no">No</message>
   <message id="ui.ok">Aceptar</message>
-  <message id="ui.ongoing-assistance-the-current-conversation-in-this-page-unt">Asistencia en curso · La conversación actual de esta página, hasta que finalice la asistencia</message>
+  <message id="ui.ongoing-assistance-the-current-conversation-in-this-page-unt">Asistencia continua · Solo en esta conversación, hasta finalizar la asistencia</message>
   <message id="ui.ongoing-goal">Objetivo en curso ·</message>
   <message id="ui.ongoing-goal-2">Objetivo en curso</message>
   <message id="ui.ongoing-remote-assistance">Asistencia remota en curso</message>
@@ -543,9 +543,9 @@
   <message id="ui.view-repository-changes">Ver cambios del repositorio</message>
   <message id="ui.what-should-i-do-on-this-computer">¿Qué debo hacer en este ordenador?</message>
   <message id="ui.windows-computer">Ordenador Windows</message>
-  <message id="ui.windows-working-directory-optional">Directorio de trabajo de Windows (opcional)</message>
+  <message id="ui.windows-working-directory-optional">Directorio de trabajo (opcional)</message>
   <message id="ui.work-gitea-project">Work · Proyecto Gitea</message>
-  <message id="ui.work-tasks-under-this-account-share-this-windows-computer-us">Las tareas Work de esta cuenta comparten este ordenador Windows; utiliza su WSL si necesitas Linux. El agente invoca las herramientas remotas cuando las necesita. Las preguntas y respuestas ordinarias no establecen conexión, y Chat no usa esta configuración.</message>
+  <message id="ui.work-tasks-under-this-account-share-this-windows-computer-us">Este es el equipo de pruebas de esta cuenta. En Windows también puedes usar WSL. Puedes indicar otro equipo de pruebas en Work. Las consultas normales no inician ninguna conexión. Chat no usa esta configuración.</message>
   <message id="ui.workbench">Espacio de trabajo</message>
   <message id="ui.workbench-settings">Ajustes del espacio de trabajo</message>
   <message id="ui.workbench-settings-and-shortcuts">Ajustes y atajos del espacio de trabajo</message>

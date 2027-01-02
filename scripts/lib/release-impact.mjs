@@ -12,6 +12,18 @@ const routes=new Map(Object.entries({
  dependency:'maintenance',protocol:'maintenance'
 }));
 
+// Narrow data passed between the trusted Browser probe and site installer.
+// The general impact assessor also handles other roles, never copy those here.
+export function browserView(view){
+ const fields=['kind','digest','version','provides','requires','privileged','irreversible'];
+ if(!object(view)||!isDeepStrictEqual(list(Object.keys(view)),['commit','parts','version'])||!object(view.parts))return false;
+ const parts=Object.values(view.parts);
+ return parts.length<=2&&parts.filter(p=>p?.kind==='browser').length===1&&parts.every(p=>
+  object(p)&&['browser','web-handler'].includes(p.kind)&&Object.keys(p).every(k=>fields.includes(k))&&
+  (p.version===undefined||releaseVersion(p.version)!=='unknown')&&
+  ['privileged','irreversible'].every(k=>p[k]===undefined||typeof p[k]==='boolean'));
+}
+
 // Pure assessment, never proof of eligibility to deploy. READY binds these exact
 // inputs to the verified archives separately, including the previous generation.
 export function planImpact(active,candidate){

@@ -35,6 +35,7 @@ function appendEntry(message) {
     message,
   };
   entries.push(entry);
+  if (process.env.FAKE_PI_ENTRY_TRACE) appendFileSync(process.env.FAKE_PI_ENTRY_TRACE, JSON.stringify(entry) + "\n");
   messageCount += 1;
   return entry;
 }
@@ -176,6 +177,9 @@ for await (const line of input) {
       break;
     }
     case "prompt": {
+      if(process.env.PI_COFFEE_DISPATCH_CONTROL&&command.message.startsWith('/coffee-dispatch-control '+process.env.PI_COFFEE_DISPATCH_CONTROL+' input ')){
+        response('prompt',command.id,{disposition:'handled'});break;
+      }
       if(process.env.PI_COFFEE_DISPATCH_CONTROL&&command.message.startsWith('/coffee-speech-control '+process.env.PI_COFFEE_DISPATCH_CONTROL+' ')){
         response('prompt',command.id,{disposition:'handled'});break;
       }

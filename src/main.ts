@@ -1,3 +1,8 @@
+import {BackupPlugin,configuredBackupPlugin} from './host/backup-plugin.js';
+import {confirmLegacyBackup,selectBackupOwner} from './host/backup-owner.js';
+import {BackupRestore} from './host/backup-restore.js';
+import {BackupSource} from './host/backup-source.js';
+import {readBusinessRelease} from './shared/release.js';
 import {rollbackOptions} from './web/release-rollback.js';
 import type {WebBusinessController} from './web/business-controller.js';
 import type {HostBusinessController} from './host/business-controller.js';
@@ -6,6 +11,7 @@ import type {DesktopReleases} from './host/tool-registry/desktop-releases.js';
 import type {BrowserRouter} from './web/browser-router.js';
 import type {ReleaseDataSource} from './host/release-data.js';
 import {acquireHostData,reclaimPersonalDevice,reconcilePersonalVolume} from './host/host-data-owner.js';
+import {VolumeCheckFailure} from './host/personal-volume-owner.js';
 import {deviceRecord} from './host/personal-device.js';
 import {openHostHandoff} from './host/host-handoff.js';
 import {ServiceTiming, timed} from './shared/service-timing.js';
@@ -33,7 +39,7 @@ import {ManagedSourceAuthority,loadManagedSourceConfig,startManagedAdmissionCont
 import {BackupRepositoryClient,readBackupRepositoryClientConfig} from './host/backup-repository-client.js';
 import {RestoreCoordinator,type NativeRestoreAdapter,type RestoreScope} from './host/restore.js';
 import {GiteaBackupJob} from './host/gitea-backup.js';
-import {BackupJobRunner,readNativeScheduleHealth,type BackupInventoryConnection} from './host/backup-job-runner.js';
+import {BackupJobRunner,readNativeScheduleHealth,scheduledBackupWindow,type BackupInventoryConnection} from './host/backup-job-runner.js';
 import {BackupCoordinator,BackupError,LEGACY_BACKUP_SCOPE,type NativeRecoveryAdapter} from './host/backup.js';
 import {PiNativeRecoveryAdapter} from './host/pi-recovery.js';
 import {AdmissionNativeCustody} from './host/native-custody.js';
@@ -113,6 +119,8 @@ interface IndependentWeb {browser:BrowserRouter;web?:WebBusinessController;close
 export async function run(selectedRole: Role, rolling?: RollingServices, independentWeb?:IndependentWeb): Promise<void> {
   if(independentWeb&&selectedRole!=='web')throw Error('Independent Web owner requires web role');
   const hostOnly=rolling?.role==='host';
+  if(rolling&&process.env.PI_COFFEE_R16_MODE&&process.env.PI_COFFEE_R16_MODE!=='off'&&process.env.PI_COFFEE_DESKTOP_SSH!=='off')
+    throw Error('R16 candidate requires an isolated non-rolling Host');
   if (rolling && selectedRole !== (hostOnly?'host':'all')) throw Error('Rolling services require the all role or a dedicated Host owner');
   if(rolling&&!hostOnly&&(process.env.PI_COFFEE_HOST_URL!==undefined||
     !['127.0.0.1','0.0.0.0'].includes(envString('PI_COFFEE_HOST_BIND','127.0.0.1'))))
@@ -123,18 +131,23 @@ export async function run(selectedRole: Role, rolling?: RollingServices, indepen
   const webTiming = selectedRole === 'web' || selectedRole === 'all' ? new ServiceTiming('web') : undefined;
   if(wantHost&&process.env.PI_COFFEE_COLD_ENROLLMENT_PROFILE&&!process.env.PI_COFFEE_MANAGED_PROFILE_FILE)throw new Error('Cold enrollment requires a managed source profile');
   if(wantHost&&process.env.PI_COFFEE_ORDINARY_SOURCE_PROFILE&&process.env.PI_COFFEE_MANAGED_PROFILE_FILE)throw new Error('Select one backup source profile');
-  const captureLimits=wantHost&&(process.env.PI_COFFEE_BACKUP_ROOT||process.env.PI_COFFEE_MANAGED_PROFILE_FILE||process.env.PI_COFFEE_ORDINARY_SOURCE_PROFILE)?{maxBytes:positiveBackupBound('PI_COFFEE_BACKUP_MAX_BYTES',1024*1024*1024),maxFiles:positiveBackupBound('PI_COFFEE_BACKUP_MAX_FILES',100000),captureTimeoutMs:positiveBackupBound('PI_COFFEE_BACKUP_CAPTURE_TIMEOUT_MS',30000,1800000)}:undefined;
   const managedConfig=wantHost&&process.env.PI_COFFEE_MANAGED_PROFILE_FILE?await loadManagedSourceConfig(process.env.PI_COFFEE_MANAGED_PROFILE_FILE):undefined;
   const managedAuthority=managedConfig?new ManagedSourceAuthority(managedConfig):undefined,legacyPolicy=new ManagedLaunchPolicy();
-  const backupRoot=wantHost?(managedConfig?join(managedConfig.sourceParent,'backup'):process.env.PI_COFFEE_BACKUP_ROOT?.trim()):undefined;
+  // This legacy location also holds writer leases, volume enrollment and
+  // incomplete restore intents. Switching repository engines must not orphan them.
+  const sourceRoot=wantHost?(managedConfig?join(managedConfig.sourceParent,'backup'):process.env.PI_COFFEE_BACKUP_ROOT?.trim()):undefined;
   const brokerConfig=wantHost&&process.env.PI_COFFEE_BACKUP_BROKER_CLIENT?await readBackupRepositoryClientConfig(process.env.PI_COFFEE_BACKUP_BROKER_CLIENT):undefined;
   const personalEnabled=wantHost&&process.env.PI_COFFEE_PERSONAL_BACKUP==='1';
+  const configured=wantHost?configuredBackupPlugin():undefined;
+  const rollbackBackup=process.argv.slice(3).some(arg=>arg.startsWith('--rollback-backup-fd'));
+  if(rollbackBackup&&(!sourceRoot||configured||rolling||selectedRole!=='host'||process.argv.length!==4||
+     process.argv[3]!=='--rollback-backup-fd=3'))throw Error('Backup rollback requires standalone maintenance without an active plugin');
   const requalify = process.argv.slice(3).some(arg => arg.startsWith('--requalify-personal-fd'));
   if (requalify && (!personalEnabled || rolling || selectedRole !== 'host' || process.argv.length !== 4 ||
       process.argv[3] !== '--requalify-personal-fd=3')) throw Error('Personal source review requires the independent personal Host');
-  if(personalEnabled&&(!backupRoot||managedConfig||brokerConfig||process.env.PI_COFFEE_ORDINARY_SOURCE_PROFILE))throw Error('Personal backup requires its own backup root without legacy profiles');
+  if(personalEnabled&&(!sourceRoot||managedConfig||brokerConfig||process.env.PI_COFFEE_ORDINARY_SOURCE_PROFILE))throw Error('Personal backup requires its own backup root without legacy profiles');
   const ordinaryProfile=wantHost&&process.env.PI_COFFEE_ORDINARY_SOURCE_PROFILE?await loadOrdinaryBackupProfile(process.env.PI_COFFEE_ORDINARY_SOURCE_PROFILE):undefined;
-  if(ordinaryProfile&&(!backupRoot||!brokerConfig))throw new Error('Ordinary backup requires a backup root and independent broker profile');
+  if(ordinaryProfile&&(!sourceRoot||!brokerConfig))throw new Error('Ordinary backup requires a backup root and independent broker profile');
   if(managedConfig&&!brokerConfig)throw new Error('Managed backup requires independent key service configuration');
   const workdir = managedConfig?join(managedConfig.sourceParent,'scopes',LEGACY_BACKUP_SCOPE,'work'):process.env.PI_COFFEE_WORKDIR ?? process.cwd();
   const sessionRoot = managedConfig?join(managedConfig.sourceParent,'scopes',LEGACY_BACKUP_SCOPE,'native'):process.env.PI_COFFEE_SESSION_DIR?.trim();
@@ -150,16 +163,21 @@ export async function run(selectedRole: Role, rolling?: RollingServices, indepen
     process.env.PI_COFFEE_CHAT_ROOT ?? join(workRoot, 'chats'), process.env.PI_COFFEE_TASK_ROOT,
     sessionRoot, process.env.PI_COFFEE_AGENT_DIR ?? getAgentDir(),
     process.env.PI_COFFEE_CODEX_HOME ?? process.env.CODEX_HOME ?? join(homedir(), '.codex'),
-    process.env.CODEX_SQLITE_HOME, backupRoot, ordinaryProfile?.root,
+    process.env.CODEX_SQLITE_HOME, sourceRoot, ordinaryProfile?.root,
   ]).filter((path): path is string => Boolean(path)) : [];
-  const writerRoots=backupRoot ? {
-    backup: backupRoot, personal: personalEnabled, managed: managedConfig?.sourceParent, ordinary: ordinaryProfile?.root,
+  const writerRoots=sourceRoot ? {
+    backup: sourceRoot, personal: personalEnabled, managed: managedConfig?.sourceParent, ordinary: ordinaryProfile?.root,
   } : undefined;
+  const volumeRefused=(error:unknown):never=>{
+    const reason=error instanceof VolumeCheckFailure?error.reason:'volume_roots_or_handoff';
+    console.error(JSON.stringify({event:'personal_volume',status:'refused',reason,instance:hostTiming?.instance}));
+    throw Error('Personal volume evidence incomplete or contested');
+  };
   if(process.argv.slice(3).some(arg=>arg.startsWith('--reconcile-personal-volume'))){
     if(selectedRole!=='host'||rolling||!personalEnabled||!writerRoots||process.argv.length!==4||process.argv[3]!=='--reconcile-personal-volume')
       throw Error('Volume reconciliation requires the standalone personal Host maintenance command');
     const started=performance.now();
-    const result=await reconcilePersonalVolume(dataRoots,writerRoots).catch(()=>{throw Error('Personal volume evidence incomplete or contested');});
+    const result=await reconcilePersonalVolume(dataRoots,writerRoots).catch(volumeRefused);
     console.log(JSON.stringify({operation:'personal-volume',...result,elapsedMs:Math.round(performance.now()-started)}));
     return;
   }
@@ -172,20 +190,38 @@ export async function run(selectedRole: Role, rolling?: RollingServices, indepen
     return;
   }
   // Refuse this maintenance mode before publishing active Host receipts.
-  if (requalify && lstatSync(deviceRecord(backupRoot!),{throwIfNoEntry:false})) {
+  if (requalify && lstatSync(deviceRecord(sourceRoot!),{throwIfNoEntry:false})) {
     throw Error('Device re-enrollment requires separate backup source review');
   }
   let volume:{generation:number;changed:boolean}|undefined;
   if(rolling?.verifyPersonalVolume){
     if(!hostOnly||!writerRoots?.personal||!rolling.automaticHandoff)throw Error('Missing managed volume authority');
-    volume=await reconcilePersonalVolume(dataRoots,writerRoots,rolling.automaticHandoff.confirm)
-      .catch(()=>{throw Error('Registered personal volume is unavailable');});
+    volume=await reconcilePersonalVolume(dataRoots,writerRoots,rolling.automaticHandoff).catch(volumeRefused);
   }
   const ownership = wantHost ? await timed(hostTiming, confirmation === undefined ? 'firstCheck' : 'handoff',
     () => acquireHostData(dataRoots,projectRoot,writerRoots,confirmation,hostTiming,
       privateHandoff ? openHostHandoff(hostTiming!.instance) : rolling?.automaticHandoff)) : undefined;
-  const personal=personalEnabled?await PersonalBackup.open(backupRoot!,ownership?.personalDevice):undefined;
-  const ordinary=ordinaryProfile?await OrdinaryBackupComposition.open(ordinaryProfile,backupRoot!,brokerConfig):undefined;
+  if(rollbackBackup){
+    try{
+      const channel=openHostHandoff(hostTiming!.instance,'backup_rollback');
+      try{
+        await confirmLegacyBackup(sourceRoot!,channel,hostTiming!.instance,ownership!.assertHeld);
+        channel.done();
+      }catch(error){channel.abort();throw error;}
+    }finally{await ownership!.closed();}
+    return;
+  }
+  const backupOwner=sourceRoot&&ownership?
+    await selectBackupOwner(sourceRoot,Boolean(configured),ownership.assertHeld).catch(()=>{
+      console.warn('[pi-coffee] Backup ownership unavailable. Check migration state and competing writers.');
+      return 'offline' as const;
+    }):configured?'rust':'legacy';
+  // A missing plugin or unverifiable owner must never enable the other writer.
+  const externalBackup=backupOwner!=='legacy';
+  const backupPlugin=!externalBackup?undefined:backupOwner==='rust'&&configured?configured:new BackupPlugin('','');
+  const captureLimits=wantHost&&!externalBackup&&(process.env.PI_COFFEE_BACKUP_ROOT||process.env.PI_COFFEE_MANAGED_PROFILE_FILE||process.env.PI_COFFEE_ORDINARY_SOURCE_PROFILE)?{maxBytes:positiveBackupBound('PI_COFFEE_BACKUP_MAX_BYTES',1024*1024*1024),maxFiles:positiveBackupBound('PI_COFFEE_BACKUP_MAX_FILES',100000),captureTimeoutMs:positiveBackupBound('PI_COFFEE_BACKUP_CAPTURE_TIMEOUT_MS',30000,1800000)}:undefined;
+  const personal=personalEnabled?await PersonalBackup.open(sourceRoot!,ownership?.personalDevice):undefined;
+  const ordinary=ordinaryProfile?await OrdinaryBackupComposition.open(ordinaryProfile,sourceRoot!,brokerConfig):undefined;
   // The Relay is the only process that may hold upstream credentials. `all`
   // starts it when either the LLM key or the Serper key is configured; the
   // generic LLM routes remain unavailable when only search is enabled.
@@ -238,6 +274,8 @@ export async function run(selectedRole: Role, rolling?: RollingServices, indepen
     maxFileBytes: envNumber("PI_COFFEE_MAX_FILE_BYTES", DEFAULT_MAX_FILE_BYTES),
     maxBatchBytes: envNumber("PI_COFFEE_MAX_BATCH_BYTES", DEFAULT_MAX_BATCH_BYTES),
     onEvent: (scope, event) => host?.announce(scope, event),
+    onLocalSend: ({operationId,state,bytes,sha256,direction}) =>
+      console.info('[pi-coffee] localsend',{operationId,state,bytes,sha256,direction}),
     ...(transferTls === undefined ? {} : { tls: transferTls }),
   });
   if (transfer && !rolling && !requalify) await transfer.start();
@@ -268,12 +306,13 @@ export async function run(selectedRole: Role, rolling?: RollingServices, indepen
   const taskAccounts=JSON.parse(process.env.PI_COFFEE_TASK_USER_MAP ?? '{}');
   if(!taskAccounts || typeof taskAccounts!=='object' || Array.isArray(taskAccounts))throw new Error('Invalid task storage user map');
   if(managedConfig)await mkdir(join(managedConfig.sourceParent,'authority'),{recursive:true,mode:0o700});
-  const recoveryAdapters=new Map<string,NativeRecoveryAdapter&NativeRestoreAdapter>();
+  const recoveryAdapters=new Map<string,(wholeSite:boolean)=>NativeRecoveryAdapter&NativeRestoreAdapter>();
   const restoreScopes=new Map<string,Workspaces>();
   const managedGroupId=managedConfig?'managed-'+createHash('sha256').update(join(managedConfig.sourceParent,'authority','group.lock')).digest('hex'):undefined;
-  const publicationGate=personal?.publicationGate??ordinary?.publicationGate??(managedConfig&&backupRoot?new ManagedPublicationGate({path:join(managedConfig.sourceParent,'authority','publication.json'),groupId:managedGroupId!,restoreRoot:join(backupRoot,'restore-runtime')}):undefined);
+  const publicationGate=personal?.publicationGate??ordinary?.publicationGate??(managedConfig&&sourceRoot?new ManagedPublicationGate({path:join(managedConfig.sourceParent,'authority','publication.json'),groupId:managedGroupId!,restoreRoot:join(sourceRoot,'restore-runtime')}):undefined);
   const sourceMembers=async():Promise<GroupedRecoveryMember[]>=>{const tasks:GroupedRecoveryMember[]=[];for(const [scope,store]of managedStores)for(const task of (await store.list()).conversations)if(!task.workspaceRemoved&&!task.cleanupStarted&&['pi','codex'].includes(task.engine??'pi'))tasks.push({scope,taskId:task.id,engine:task.engine??'pi'});return tasks;};
-  const resolveRecovery=async(scope:string,id:string)=>{const adapter=recoveryAdapters.get(scope);if(!adapter)throw new BackupError('writers_unknown','Native source custody unavailable');return adapter.resolve(scope,id);};
+  const resolveRecovery=async(scope:string,id:string,wholeSite=false)=>{const adapter=recoveryAdapters.get(scope)?.(wholeSite);if(!adapter)throw new BackupError('writers_unknown','Native source custody unavailable');return adapter.resolve(scope,id);};
+  const backupRoot=externalBackup?undefined:sourceRoot;
   const backupCoordinator=backupRoot?(ordinary?ordinary.createCoordinator(join(backupRoot,'checkpoints'),captureLimits):new BackupCoordinator({root:join(backupRoot,'checkpoints'),...captureLimits,adapter:{version:'pi-coffee-native-recovery-v1',resolve:async(scope,id)=>(personal||managedConfig&&managedFence)?new GroupedRecoveryAdapter({groupId:personal?'personal':managedGroupId!,fence:personal?.fence??managedFence!,inventory:sourceMembers,resolve:resolveRecovery,maxBytes:captureLimits?.maxBytes,maxFiles:captureLimits?.maxFiles}).resolve(scope,id):resolveRecovery(scope,id)}})):undefined;
   const personalRepository=personal&&backupCoordinator?new BackupRepository({root:join(backupRoot!,'repository-runtime'),coordinator:backupCoordinator}):undefined;
   // Ordinary HTTP/WS requests always obtain a fresh actor+scope facade. The
@@ -283,17 +322,17 @@ export async function run(selectedRole: Role, rolling?: RollingServices, indepen
   const scheduleForActor=(brokerConfig||personalRepository)&&backupRoot&&backupCoordinator?(actor:string|undefined,dataScope:string)=>actor?new BackupJobRunner({root:join(backupRoot,'schedule'),coordinator:backupCoordinator,repository:personalRepository??new BackupRepositoryClient({...brokerConfig!,actor,dataScope})}):undefined:undefined;
   const scheduleConnection=backupRoot?(trustedBackupInventoryConnection()??(personal&&process.env.PI_COFFEE_HOST_TOKEN?await personal.inventoryConnection(process.env.PI_COFFEE_HOST_TOKEN):undefined)):undefined;
   const authorizeRecovery=async(actor:string,scope:string,manage:boolean)=>authorizeRecoveryRequest(actor,scope,manage,envList('PI_COFFEE_BACKUP_USERS'));
-  const restoreScope=async(scope:string):Promise<RestoreScope>=>{if(!restoreScopes.has(scope))await host?.prepareRestoreScope(scope===LEGACY_BACKUP_SCOPE?undefined:scope);const workspaces=restoreScopes.get(scope);if(!workspaces)throw new BackupError('unknown_scope','Restore scope unavailable');return {workspaces,adapter:recoveryAdapters.get(scope),withPublication:async(id,run,operationId,preparation)=>host!.withRestorePublication(scope===LEGACY_BACKUP_SCOPE?undefined:scope,id,async()=>{if(publicationGate)return publicationGate.withApprovedPublication(operationId,run,preparation);await preparation.preflight();await preparation.commitIntent();return run();},operationId,{deferMetadata:true}),beforePublication:context=>host!.prepareRecoveryPublication(scope===LEGACY_BACKUP_SCOPE?undefined:scope,context)};};
+  const restoreScope=async(scope:string,wholeSite=false):Promise<RestoreScope>=>{if(!restoreScopes.has(scope))await host?.prepareRestoreScope(scope===LEGACY_BACKUP_SCOPE?undefined:scope);const workspaces=restoreScopes.get(scope);if(!workspaces)throw new BackupError('unknown_scope','Restore scope unavailable');return {workspaces,adapter:recoveryAdapters.get(scope)?.(wholeSite),withPublication:async(id,run,operationId,preparation)=>host!.withRestorePublication(scope===LEGACY_BACKUP_SCOPE?undefined:scope,id,async()=>{if(publicationGate)return publicationGate.withApprovedPublication(operationId,run,preparation);await preparation.preflight();await preparation.commitIntent();return run();},operationId,{deferMetadata:true}),beforePublication:context=>host!.prepareRecoveryPublication(scope===LEGACY_BACKUP_SCOPE?undefined:scope,context)};};
   const restoreRepository=async(actor:string,scope:string)=>{if(personalRepository)return personalRepository;if(!brokerConfig)throw new BackupError('restore_material_broker_unavailable','An authorized scoped material broker is required');return new BackupRepositoryClient({...brokerConfig,actor,dataScope:scope});};
   const restoreCoordinator=backupRoot?new RestoreCoordinator({root:join(backupRoot,'restore-runtime'),materialSource:context=>restoreRepository(context.actor,context.scope),authorize:authorizeRecovery,scope:restoreScope,
     safetyCheckpoint:async context=>{const repository=await restoreRepository(context.actor,context.scope),hex=createHash('sha256').update('replacement-safety:'+context.operationId+':'+context.revision).digest('hex'),requestId=hex.slice(0,8)+'-'+hex.slice(8,12)+'-'+hex.slice(12,16)+'-'+hex.slice(16,20)+'-'+hex.slice(20,32);let job=await repository.recoveryJob(requestId,context.scope);if(!job){const store=(await restoreScope(context.scope)).workspaces,task=await store.lookup(context.taskId);if(!task||!backupCoordinator)throw new BackupError('replacement_safety_unavailable','Current source unavailable');const capture=await backupCoordinator.capture(context.scope,context.taskId,task.engine??'pi');if(capture.state!=='protected'||!capture.checkpointId)throw new BackupError('replacement_safety_unavailable','A fresh complete source cut is required');job=await repository.backup([{scope:context.scope,taskId:context.taskId,expectedCheckpointId:capture.checkpointId}],undefined,requestId);}const point=job.points.find(point=>point.scope===context.scope&&point.taskId===context.taskId);if(job.state!=='succeeded'||job.verification!=='repository-read'||!point)throw new BackupError('replacement_safety_invalid','Current source safety point is not verified');return {jobId:job.id,checkpointId:point.checkpointId};}
   }):undefined;
   const accountRecovery=backupRoot&&restoreCoordinator?new AccountRecoveryCoordinator({personal:personalEnabled,root:join(backupRoot,'account-restore-runtime'),restore:restoreCoordinator,scope:restoreScope,authorize:authorizeRecovery,materialSource:restoreRepository,pins:restoreRepository}):undefined;
   const collection=personal&&accountRecovery?new PersonalRecoveryCollection({root:join(backupRoot!,'collection-restore-runtime'),accounts:accountRecovery,authorize:authorizeRecovery}):undefined;
-  const sourceCustody=backupRoot&&!ordinary&&!personal?new BackupSourceCustody(join(backupRoot,'source-ownership')):undefined;
-  const custody=personal?.custody??ordinary?.custody??(backupRoot?new AdmissionNativeCustody(join(backupRoot,'native-custody','shared-native-group'),legacyPolicy):undefined);
+  const sourceCustody=sourceRoot&&!ordinary&&!personal?new BackupSourceCustody(join(sourceRoot,'source-ownership')):undefined;
+  const custody=personal?.custody??ordinary?.custody??(sourceRoot?new AdmissionNativeCustody(join(sourceRoot,'native-custody','shared-native-group'),legacyPolicy):undefined);
   let managedFence:ManagedWriterFence|undefined;const managedStores=new Map<string,Workspaces>();
-  const writerFence=personal?.fence??ordinary?.fence??(backupRoot?new LegacyAdmissionFence(legacyPolicy,{writerClasses:['platform','native'],uncoveredWriters:[],probe:async()=>{const state=await custody!.state();return {known:state.state==='quiescent',active:state.state==='active',...(state.state!=='quiescent'?{reason:state.reason}:{})};}}):undefined);
+  const writerFence=personal?.fence??ordinary?.fence??(sourceRoot?new LegacyAdmissionFence(legacyPolicy,{writerClasses:['platform','native'],uncoveredWriters:[],probe:async()=>{const state=await custody!.state();return {known:state.state==='quiescent',active:state.state==='active',...(state.state!=='quiescent'?{reason:state.reason}:{})};}}):undefined);
   const allocateNew=async(path:string)=>{if(ordinary)await mkdir(path,{recursive:true,mode:0o700});if(sourceCustody&&!await lstat(path).then(()=>true,()=>false)){await mkdir(dirname(path),{recursive:true,mode:0o700});await sourceCustody.allocate(path);}};
   const createScope=(cwd:string,sessionDir:string|undefined,user?:string):Promise<UserScope>=>ordinary?ordinary.fence.runWriter('platform',()=>createScopeAdmitted(cwd,sessionDir,user)):createScopeAdmitted(cwd,sessionDir,user);
   const createScopeAdmitted = async (cwd:string,sessionDir:string|undefined,user?:string):Promise<UserScope> => {
@@ -322,7 +361,7 @@ export async function run(selectedRole: Role, rolling?: RollingServices, indepen
     const scopeFence=managedFence??writerFence,nativeCustody=scopeCustody??custody;
     // Provenance and descendant custody do not fence writers launched through existing
     // daemons or unrestricted same-UID tools. No production enforcement provider is qualified.
-    const sourceProof=async()=>{if(personal)return personal.sourceProof();if(ordinary){try{if(workspaces.backupGitCustody!==ordinary.custody)return {known:false,reason:'Host Git writer custody is unbound'};const paths=[cwd,nativeSessionDir,scopeAgentDir!,projectSource,chatSource,...accountProjects?[accountProjects]:[]].map(path=>resolve(path));if(codexCommand){const roots=await codexStore<{nativeHome:string;sqliteHome:string}>({operation:'roots',home:resolve(codexOptions.codexHome??process.env.CODEX_HOME??join(homedir(),'.codex')),environmentSqliteHome:codexOptions.env.CODEX_SQLITE_HOME??process.env.CODEX_SQLITE_HOME});paths.push(roots.nativeHome,roots.sqliteHome);}return ordinary.sourceProof(paths);}catch{return {known:false,reason:'Ordinary source paths are not qualified'};}}if(managedAuthority)return managedAuthority.sourceProof(scopeId);if(backupRoot&&await lstat(join(backupRoot,'unmanaged-writer-seen')).then(()=>true,()=>false))return {known:false,reason:'An unmanaged native writer requires source requalification'};if(!sourceCustody||!scopeAgentDir)return {known:false,reason:'Explicit private native configuration custody is required'};for(const path of [cwd,nativeSessionDir,scopeAgentDir,projectSource,chatSource,...(accountProjects?[accountProjects]:[])])if((await sourceCustody.owns(path)).state!=='owned')return {known:false,reason:'Legacy or unmanaged native source has no ownership receipt'};return {known:false,reason:'writer-enforcement-unqualified'};};
+    const sourceProof=async()=>{if(personal)return personal.sourceProof();if(ordinary){try{if(workspaces.backupGitCustody!==ordinary.custody)return {known:false,reason:'Host Git writer custody is unbound'};const paths=[cwd,nativeSessionDir,scopeAgentDir!,projectSource,chatSource,...accountProjects?[accountProjects]:[]].map(path=>resolve(path));if(codexCommand){const roots=await codexStore<{nativeHome:string;sqliteHome:string}>({operation:'roots',home:resolve(codexOptions.codexHome??process.env.CODEX_HOME??join(homedir(),'.codex')),environmentSqliteHome:codexOptions.env.CODEX_SQLITE_HOME??process.env.CODEX_SQLITE_HOME});paths.push(roots.nativeHome,roots.sqliteHome);}return ordinary.sourceProof(paths);}catch{return {known:false,reason:'Ordinary source paths are not qualified'};}}if(managedAuthority)return managedAuthority.sourceProof(scopeId);if(sourceRoot&&await lstat(join(sourceRoot,'unmanaged-writer-seen')).then(()=>true,()=>false))return {known:false,reason:'An unmanaged native writer requires source requalification'};if(!sourceCustody||!scopeAgentDir)return {known:false,reason:'Explicit private native configuration custody is required'};for(const path of [cwd,nativeSessionDir,scopeAgentDir,projectSource,chatSource,...(accountProjects?[accountProjects]:[])])if((await sourceCustody.owns(path)).state!=='owned')return {known:false,reason:'Legacy or unmanaged native source has no ownership receipt'};return {known:false,reason:'writer-enforcement-unqualified'};};
     const workspaces=new Workspaces(projectSource,{peerEnvironment:task=>host?.peerEnvironment(user,task) ?? {},...(personal||ordinary?{gitCommandCustody:personal?.custody??ordinary!.custody}:{}),managedGitCustody:scopeCustody,deferStartupReconciliation:()=>publicationGate?.hasPending()??false,taskRoot:accountProjects,chatRoot:chatSource,ownerId:user ?? process.env.PI_COFFEE_VM_ID,forge,githubAccounts});
     if(scopeFence)workspaces.setBackupWriterFence(scopeFence);
     await workspaces.list();restoreScopes.set(scopeId,workspaces);if(managedConfig||ordinary||personal&&(scopeId===LEGACY_BACKUP_SCOPE||envList('PI_COFFEE_BACKUP_USERS').includes(scopeId)))managedStores.set(scopeId,workspaces);
@@ -355,14 +394,30 @@ export async function run(selectedRole: Role, rolling?: RollingServices, indepen
     });
 
     const destination=ordinary?.authority.destination(async()=>{const paths=[cwd,nativeSessionDir,scopeAgentDir!,projectSource,chatSource,...accountProjects?[accountProjects]:[]].map(path=>resolve(path));if(codexCommand){const home=resolve(codexOptions.codexHome??process.env.CODEX_HOME??join(homedir(),'.codex')),environmentSqliteHome=codexOptions.env.CODEX_SQLITE_HOME??process.env.CODEX_SQLITE_HOME;const roots=await lstat(home).then(()=>codexStore<{nativeHome:string;sqliteHome:string}>({operation:'restore-roots',home,environmentSqliteHome}),error=>{if(error.code!=='ENOENT')throw error;return {nativeHome:home,sqliteHome:resolve(environmentSqliteHome??home)};});paths.push(roots.nativeHome,roots.sqliteHome);}return paths;});
-    if(scopeFence){const piRecovery=new PiNativeRecoveryAdapter({scope:scopeId,workspaces,sessionDir:nativeSessionDir,agentDir:scopeAgentDir,restoreConfiguration:personalEnabled,fence:scopeFence,sourceCustody:sourceProof,destination}),codexRecovery=new CodexNativeRecoveryAdapter({scope:scopeId,workspaces,codexHome:codexOptions.codexHome??process.env.CODEX_HOME??join(homedir(),'.codex'),environmentSqliteHome:codexOptions.env.CODEX_SQLITE_HOME??process.env.CODEX_SQLITE_HOME,cliVersion:codexVersion,restoreConfiguration:personalEnabled,nativeArgs:codexOptions.args,fence:scopeFence,sourceCustody:sourceProof,destination});recoveryAdapters.set(scopeId,new CombinedNativeRecoveryAdapter({workspaces,pi:piRecovery,codex:codexRecovery,fence:scopeFence,destination}));}
+    if(scopeFence){
+      // Native logins may be shared across accounts. Only the authorized
+      // whole-site cut and its bound site recovery can use this capability.
+      const adapter=(restoreConfiguration:boolean)=>{
+        const common={scope:scopeId,workspaces,restoreConfiguration,fence:scopeFence,sourceCustody:sourceProof,destination};
+        const pi=new PiNativeRecoveryAdapter({...common,sessionDir:nativeSessionDir,agentDir:scopeAgentDir});
+        const codex=new CodexNativeRecoveryAdapter({...common,
+          codexHome:codexOptions.codexHome??process.env.CODEX_HOME??join(homedir(),'.codex'),
+          environmentSqliteHome:codexOptions.env.CODEX_SQLITE_HOME??process.env.CODEX_SQLITE_HOME,
+          cliVersion:codexVersion,nativeArgs:codexOptions.args});
+        return new CombinedNativeRecoveryAdapter({workspaces,pi,codex,fence:scopeFence,destination});
+      };
+      const scoped=adapter(personalEnabled&&!externalBackup);
+      const site=personalEnabled&&externalBackup?adapter(true):scoped;
+      recoveryAdapters.set(scopeId,wholeSite=>wholeSite?site:scoped);
+    }
     const legacyCodex=codexCommand ? new CodexSessionFactory({...codexOptions,cwd,mappingFile:join(bookkeeping,"codex-threads.json")}) : undefined;
     const factory=new NativeAgentFactory({scopeUser:user,workspaces,instructions,agentIds:releaseAgentIds,
-      writerFence:scopeFence,commandCustody:nativeCustody,managedCustody:scopeCustody,beforeNativeExecution:async engine=>{if(managedAuthority){if(engine!=='pi'&&engine!=='codex')throw new Error('This engine is unavailable in the protected execution profile');if(!scopeTransports?.[engine])throw new Error('This engine has no protected provider transport');if(!(await managedAuthority.sourceProof(scopeId)).known)throw new Error('Managed source enrollment is not qualified');}else if(personal){if(engine!=='pi'&&engine!=='codex')await personal.uncoordinatedWriter();}else if(ordinary){if(engine!=='pi'&&engine!=='codex')await ordinary.authority.invalidateCoverage('unregistered-producer');}else{legacyPolicy.assertLegacyAllowed();if(engine!=='pi'&&engine!=='codex')legacyPolicy.markUnknown();}},beforeUnmanagedNative:backupRoot?async()=>{if(personal){await personal.uncoordinatedWriter();return;}if(ordinary)await ordinary.authority.invalidateCoverage('unregistered-producer');legacyPolicy.assertLegacyAllowed();legacyPolicy.markUnknown();await mkdir(backupRoot,{recursive:true,mode:0o700});try{await writeFile(join(backupRoot,'unmanaged-writer-seen'),'unmanaged-native-v1\n',{flag:'wx',mode:0o600,flush:true});}catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;}}:undefined,
+      writerFence:scopeFence,commandCustody:nativeCustody,managedCustody:scopeCustody,beforeNativeExecution:async engine=>{if(managedAuthority){if(engine!=='pi'&&engine!=='codex')throw new Error('This engine is unavailable in the protected execution profile');if(!scopeTransports?.[engine])throw new Error('This engine has no protected provider transport');if(!(await managedAuthority.sourceProof(scopeId)).known)throw new Error('Managed source enrollment is not qualified');}else if(personal){if(engine!=='pi'&&engine!=='codex')await personal.uncoordinatedWriter();}else if(ordinary){if(engine!=='pi'&&engine!=='codex')await ordinary.authority.invalidateCoverage('unregistered-producer');}else{legacyPolicy.assertLegacyAllowed();if(engine!=='pi'&&engine!=='codex')legacyPolicy.markUnknown();}},beforeUnmanagedNative:sourceRoot?async()=>{if(personal){await personal.uncoordinatedWriter();return;}if(ordinary)await ordinary.authority.invalidateCoverage('unregistered-producer');legacyPolicy.assertLegacyAllowed();legacyPolicy.markUnknown();await mkdir(sourceRoot,{recursive:true,mode:0o700});try{await writeFile(join(sourceRoot,'unmanaged-writer-seen'),'unmanaged-native-v1\n',{flag:'wx',mode:0o600,flush:true});}catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;}}:undefined,
       pi:new RpcPiSessionFactory({...piOptions,agentDir:scopeAgentDir,...(managedConfig?{provider:scopeTransports?.pi?.provider,providerOnly:scopeTransports?.pi?.provider,allowedModels:scopeTransports?.pi?.models.map(model=>scopeTransports.pi!.provider+'/'+model)}:{}),instructions,cwd,writerFence:scopeFence,nativeCustody,sessionDir:nativeSessionDir,runtimeIdForSession:id=>taskNamespace(user,id),env:{...deniedGitHub,PATH:deniedGitHub.PATH+':'+(piRuntime?.path()??''),COFFEE_MANAGED_PATH:deniedGitHub.PATH+':'+(piRuntime?.path()??'')},
         cwdForSession:async(id,existing)=>{if(await workspaces.lookup(id))return workspaces.file(id,"");if(existing)return cwd;throw new Error("Create a Chat or Work task first");},
         extensionsForSession:async id=>(await host?.mishuRuntime(user,id))?.extensions??[],
         coffeeTools:async id=>host?.coffeeForTask(user,id,true),
+        workStatus:async id=>host?.workStatusForTask(user,id),
         envForSession:async id=>{const task=await workspaces.lookup(id),env=task?await workspaces.runtimeEnvironment(id):deniedGitHub;return {...env,...(task?.workspaceKind==='project'?{PI_COFFEE_ACCOUNT_GUIDANCE:accountGuidance}:{}),...(await host?.mishuRuntime(user,id))?.env,PATH:env.PATH+':'+(piRuntime?.path()??''),COFFEE_MANAGED_PATH:env.PATH+':'+(piRuntime?.path()??'')};},
       }),
       ...(codexCommand ? {codex:{command:codexCommand,...(process.env.PI_COFFEE_CODEX_HOME ? {env:{CODEX_HOME:process.env.PI_COFFEE_CODEX_HOME}} : {})},
@@ -370,6 +425,9 @@ export async function run(selectedRole: Role, rolling?: RollingServices, indepen
           coffeeTools:preparation?undefined:async()=>{
             const task=await workspaces.lookupByCwd(taskCwd);
             return task?host?.coffeeForTask(user,task.id,true):undefined;
+          },workStatus:preparation?undefined:async()=>{
+            const task=await workspaces.lookupByCwd(taskCwd);
+            return task?host?.workStatusForTask(user,task.id):undefined;
           },mishuContext:preparation?undefined:async()=>{const task=await workspaces.lookupByCwd(taskCwd);return task?host?.mishuSourceContext(user,task.id):undefined;},allowEmptyRecovery:async()=>{const task=await workspaces.lookupByCwd(taskCwd);return task?workspaces.canRecoverEmptyCodex(task.id):false;},instructions:async()=>{const task=await workspaces.lookupByCwd(taskCwd);return instructions(task?.id);},mappingFile:join(bookkeeping,"codex",id+".json")}),
         legacyCodex,
       } : {}),
@@ -378,6 +436,38 @@ export async function run(selectedRole: Role, rolling?: RollingServices, indepen
     return {workdir:cwd,workspaces,factory,runners,sshme,githubAccounts,skills:{root:process.env.PI_COFFEE_SKILL_ROOT,piAgentDir:managedConfig?scopeAgentDir:process.env.PI_COFFEE_AGENT_DIR ?? process.env.PI_CODING_AGENT_DIR,bundledPiSkills:piRuntime?.skills()??[],...(gitea?{gitea}:{})}};
   };
   const defaultScope=wantHost ? await createScope(workdir,sessionRoot) : undefined;
+  const sourceFence=managedFence??writerFence;
+  const recoveryAccount=async(scope:string)=>{
+      if(!managedStores.has(scope)||personal&&!(await personal.sourceProof()).known||
+        managedAuthority&&!(await managedAuthority.sourceProof(scope)).known||
+        ordinary&&(await ordinary.authority.qualification()).state!=='qualified')
+        throw new BackupError('writers_unknown','Source scope unavailable');
+      const binding=await giteaAccountForScope(process.env.PI_COFFEE_GITEA_ACCOUNTS_FILE,scope===LEGACY_BACKUP_SCOPE?undefined:scope);
+      if(!binding)throw new BackupError('identity_unavailable','Account binding unavailable');
+      const {userId,login,token,gitName,gitEmail}=binding;
+      const account={userId,login,token,gitName,gitEmail};
+      const taskAccount=scope===LEGACY_BACKUP_SCOPE?process.env.PI_COFFEE_TASK_DEFAULT_USER:Object.hasOwn(taskAccounts,scope)?taskAccounts[scope]:scope;
+      return Buffer.from(JSON.stringify({schemaVersion:1,scope,taskAccount,account}));
+
+  };
+  const backupSource=backupPlugin&&sourceRoot&&sourceFence&&ownership&&publicationGate?new BackupSource({
+    root:resolve(sourceRoot,'exports-v1'),scopes:envList('PI_COFFEE_BACKUP_USERS'),fence:sourceFence,
+    assertOwner:()=>{ownership.assertHeld();publicationGate.assertAdmission();},
+    version:()=>readBusinessRelease(process.env.PI_COFFEE_RELEASE_DIR??process.cwd(),rolling?.host),
+    inventory:sourceMembers,resolve:resolveRecovery,receipt:id=>backupPlugin.sourceReceipt(id),
+    account:recoveryAccount,
+  }):undefined;
+  const backupRestore=backupPlugin&&backupSource&&sourceRoot&&ownership&&publicationGate?new BackupRestore({
+    root:resolve(sourceRoot),account:recoveryAccount,scope:restoreScope,
+    site:process.env.PI_COFFEE_GITEA_BACKUP_PROFILE?{scopes:backupSource.managedScopes,scope:id=>restoreScope(id,true),
+      service:id=>backupPlugin.servicePlan(id,process.env.PI_COFFEE_GITEA_BACKUP_PROFILE!)}:undefined,
+    authorize:async(actor,scope,manage)=>backupSource.managedScopes.includes(scope)&&await authorizeRecovery(actor,scope,manage),
+    assertOwner:()=>{ownership.assertHeld();publicationGate.assertAdmission();},
+    withExtraction:(input,run)=>backupPlugin.withExtraction(input,run),
+    acquire:input=>backupPlugin.acquireExtraction(input),
+    completeRestore:(extractionId,operationId)=>backupPlugin.completeRestore(extractionId,operationId),
+    safety:input=>backupPlugin.replacementPoint(backupSource,input),
+  }):undefined;
   const scopeForUser = (user:string):Promise<UserScope> => createScope(resolve(workdir,user),sessionRoot ? join(sessionRoot,user) : undefined,user);
   host = !wantHost ? undefined : new HostServer({
     maintenanceRoots:{workdir,projectRoot,sessionRoot,managedParent:managedConfig?.sourceParent,
@@ -385,6 +475,9 @@ export async function run(selectedRole: Role, rolling?: RollingServices, indepen
       desktopRoots:[join(sessionRoot??join(homedir(),'.local/share/pi-coffee'),'desktop-runner'),
        ...(rolling?.desktopRoot?[rolling.desktopRoot]:[])]},
     maintenanceWrites:()=>publicationGate?.hasPending()??false,
+    backupPlugin,
+    backupSource,
+    backupRestore,
     pluginPolicyFile:process.env.PI_COFFEE_PLUGIN_POLICY_FILE,
     pluginOperators:envList('PI_COFFEE_PLUGIN_OPERATORS'),
     personalSource:personal ? () => personal.sourceProof() : undefined,
@@ -431,7 +524,7 @@ export async function run(selectedRole: Role, rolling?: RollingServices, indepen
   let admissionServer:Awaited<ReturnType<typeof startManagedAdmissionControl>>|undefined;
   let automaticCheckpoints:ManagedCheckpointRefresh|undefined;
   const startHost=async()=>{
-    if(managedAuthority){for(const scope of [...new Set([...envList('PI_COFFEE_BACKUP_USERS'),...Object.keys(managedConfig?.scopeProviderTransports??{})])])if(scope!==LEGACY_BACKUP_SCOPE)await host!.prepareRestoreScope(scope);await managedAuthority.activate();await managedAuthority.startServer(backupCoordinator!);}
+    if(managedAuthority){for(const scope of [...new Set([...envList('PI_COFFEE_BACKUP_USERS'),...Object.keys(managedConfig?.scopeProviderTransports??{})])])if(scope!==LEGACY_BACKUP_SCOPE)await host!.prepareRestoreScope(scope);await managedAuthority.activate();if(backupCoordinator)await managedAuthority.startServer(backupCoordinator);}
     if(personal){for(const scope of envList('PI_COFFEE_BACKUP_USERS'))if(scope!==LEGACY_BACKUP_SCOPE)await host!.prepareRestoreScope(scope);}
     if (requalify) {
       const channel = openHostHandoff(hostTiming!.instance,'personal_source');
@@ -448,7 +541,7 @@ export async function run(selectedRole: Role, rolling?: RollingServices, indepen
       }
       await transfer?.start();
     }
-    if(ordinary){for(const scope of envList('PI_COFFEE_BACKUP_USERS'))if(scope!==LEGACY_BACKUP_SCOPE)await host!.prepareRestoreScope(scope);await ordinary.ensureQualified();await ordinary.startSource(backupCoordinator!,captureLimits?.maxBytes);}
+    if(ordinary){for(const scope of envList('PI_COFFEE_BACKUP_USERS'))if(scope!==LEGACY_BACKUP_SCOPE)await host!.prepareRestoreScope(scope);if(backupCoordinator){await ordinary.ensureQualified();await ordinary.startSource(backupCoordinator,captureLimits?.maxBytes);}}
     coldEnrollment=managedAuthority&&accountRecovery&&brokerConfig&&process.env.PI_COFFEE_COLD_ENROLLMENT_PROFILE?await startColdEnrollmentControl({socket:process.env.PI_COFFEE_COLD_ENROLLMENT_SOCKET??join(managedConfig!.sourceParent,'authority','cold-enrollment.sock'),profile:process.env.PI_COFFEE_COLD_ENROLLMENT_PROFILE,accounts:accountRecovery,authority:managedAuthority,broker:brokerConfig}):undefined;
     automaticCheckpoints=(personal||ordinary||managedAuthority&&managedFence)&&backupCoordinator?new ManagedCheckpointRefresh({coordinator:backupCoordinator,revision:()=>personal?.fence.changeRevision??ordinary?.physical.changeRevision??managedFence!.changeRevision,qualified:async()=>{await ordinary?.ensureQualified();return [...managedStores.keys()].length>0&&(personal?(await personal.sourceProof()).known:ordinary?(await ordinary.authority.qualification()).state==='qualified':(await managedAuthority!.sourceProof([...managedStores.keys()][0])).known);},tasks:async()=>{const tasks=[];for(const [scope,store]of managedStores){for(const task of (await store.list()).conversations){if(!task.workspaceRemoved&&!task.cleanupStarted)tasks.push({scope,taskId:task.id,engine:task.engine??'pi' as const});}}return tasks;}}):undefined;
     admissionServer=wantHost&&!managedAuthority&&!ordinary&&!personal&&process.env.PI_COFFEE_NATIVE_ADMISSION_SOCKET&&custody?await startManagedAdmissionControl({socket:process.env.PI_COFFEE_NATIVE_ADMISSION_SOCKET,allowedUid:envNumber('PI_COFFEE_NATIVE_ADMISSION_UID',-1),policy:legacyPolicy,custody,writerFence,coldCutRoot:process.env.PI_COFFEE_LEGACY_COLD_CUT_ROOT}):undefined;
@@ -583,6 +676,17 @@ export async function run(selectedRole: Role, rolling?: RollingServices, indepen
       // fences are advertised without proof of format migration custody.
       const data:ReleaseDataSource = {
         assertHeld, checkpoints:backupCoordinator, restore:restoreCoordinator,
+        scheduledProtection:backupPlugin&&sourceRoot?async()=>{
+          if(!backupSource)throw Error('Scheduled backup source unavailable');
+          return backupPlugin.scheduledProtection(backupSource.managedScopes,await sourceMembers());
+        }:backupRoot&&scheduleForActor?async()=>{
+          const required=[...new Set([...envList('PI_COFFEE_BACKUP_USERS'),...managedStores.keys()])];
+          return scheduledBackupWindow(join(backupRoot,'schedule'),required,scope=>{
+            if(personalRepository)return personalRepository;
+            if(!brokerConfig||!scheduleConnection)throw Error('Scheduled backup protection unavailable');
+            return new BackupRepositoryClient({...brokerConfig,actor:scheduleConnection.actor,dataScope:scope});
+          });
+        }:undefined,
         observe() {
           assertHeld();
           if (fence !== undefined) {

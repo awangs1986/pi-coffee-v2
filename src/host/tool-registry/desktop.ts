@@ -3,7 +3,7 @@ import type {DesktopBinding,DesktopCapability,DesktopSession} from '../desktop-p
 import {object,refused,type Params} from './registry.js';
 import type {Capability} from './runner.js';
 import type {ReleaseRefs} from './release-refs.js';
-import {retireTurn,type ManagedProvider as DesktopProvider,type Mode as Level} from '../desktop-authority.js';
+import {isTestingBinding,resolveAuthorizedWindowsTurn,retireTurn,type ManagedProvider as DesktopProvider,type Mode as Level} from '../desktop-authority.js';
 // Interpret common user restrictions only. A phrase cannot authorize a
 // device or override an existing restriction. Keep the original text out
 // of leases and journals. Explicit stop always takes the normal stop path.
@@ -22,7 +22,7 @@ export function desktopLimit(text:string):Level{
 }
 const vocabulary={
  status:['desktop status','desktop availability','桌面状态'],
- inspect:['远端窗口','远程窗口','remote window','remote computer','computer use','remote gui','screenshot','remote screen','远端屏幕','远程屏幕',
+ inspect:['window','窗口','远端窗口','远程窗口','remote window','remote computer','computer use','remote gui','screenshot','remote screen','远端屏幕','远程屏幕',
   '查看窗口','读屏','桌面','截图','检查界面','打开计算器','打开记事本','open notepad','查看记事本','保存记事本'],
  run:['操作窗口','操作桌面','保存记事本','输入文字','单击','点击','click','type','scroll','save','paste','launch','启动应用']
 };
@@ -30,6 +30,12 @@ const vocabulary={
 // R12 advertises a generic menu even on Windows backends that cannot
 // dispatch Save reliably. Do not translate a failed menu into another input.
 const r12=(p:DesktopProvider)=>p.id==='desktop-runner'&&p.version==='0.10.0';
+// Even a build without the optional provider can explain an exact
+// desktop query. Match only tool vocabulary, never the user's prompt.
+export function desktopQuery(query:string){
+ const term=query.normalize('NFKC').trim().toLowerCase();
+ return term==='desktop'||Object.entries(vocabulary).some(([name,words])=>term==='desktop.'+name||words.includes(term));
+}
 const focusHint='If unfocused and activate is advertised, run activate alone and inspect again.';
 const saveHint='Save only after a fresh control inspect of the intended focused window with canSwitch=true and commands including keys. '+focusHint+' Send steps:[{op:"keys",keys:["Ctrl+S"]}] alone. Never retry uncertain input.';
 const saveChord=(v:unknown)=>v==='Ctrl+S'||v==='Ctrl+Shift+S';
@@ -117,7 +123,7 @@ export class DesktopTurn {
   if(signal.aborted||!await b.current())return refused('desktop_permission_changed');
   if(this.busy)return refused('desktop_busy');
   if(this.mode==='view'&&(name==='desktop.run'||args.requestControl===true))return refused('view_only');
-  if(name==='desktop.status'&&!this.session){
+  if(name==='desktop.status'&&!this.session&&!['R16','Rust'].includes(this.provider.delivery?.release??'')){
    const previousStop=await this.provider.lastStop?.(b);
    if(!journal||previousStop?.operation?.status!=='effect_unknown')
     return {previousStop,status:'observed',state:'unverified',access:this.mode,purpose:b.target.purpose,alias:b.target.alias};
@@ -187,25 +193,37 @@ export class DesktopTurn {
       signal.aborted||old.signal.aborted)return refused('desktop_stop_unconfirmed');
     const next=await this.renew();
     if(!next||signal.aborted||!await next.current())return refused('desktop_permission_changed');
-    this.binding=next;this.session=undefined;this.saved=undefined;
+    this.binding=next;this.session=undefined;this.closing=undefined;this.saved=undefined;
     args={window:args.window,requestControl:false,image:false};
    }
    const b=this.binding;
    let session:DesktopSession & Partial<Pick<ProviderSession,'receipt'|'reconcile'>>;
    try{
-    this.device??=this.refs?.pin('device');
-    session=await (this.session??=this.provider.open(b));
+    if(!this.session){
+     // Only a first open can discard preparation after a refused login.
+     // An existing session must stay available for its closing receipt.
+     if(b.target.purpose==='saved'&&name==='desktop.inspect'){
+      const grant=await resolveAuthorizedWindowsTurn(b);
+      if(grant?.nativeDesktop)await grant.withConnection?.(()=>undefined,signal);
+     }
+     if(signal.aborted||!await b.current())return refused('desktop_permission_changed');
+     this.device??=this.refs?.pin('device');
+     this.session=this.provider.open(b);
+    }
+    session=await this.session;
    }catch(error){
     this.device?.();this.device=undefined;
     this.session=undefined;
     const detail=error as {eventId?:unknown;message?:unknown;reportUnavailable?:unknown};
-    const reason=typeof detail?.message==='string'&&['target_changed','target_unavailable','desktop_not_authorized','binding_changed'].includes(detail.message)
+    const reason=typeof detail?.message==='string'&&['target_changed','target_unavailable','desktop_not_authorized','binding_changed','ssh_host_key_unverified',
+      'ssh_authentication_failed','desktop_login_probe_failed'].includes(detail.message)
      ?detail.message:'desktop_unavailable';
     return {...refused(reason),...(typeof detail?.eventId==='string'&&/^[0-9a-f-]{36}$/.test(detail.eventId)?{eventId:detail.eventId}:{}),
      ...(detail?.reportUnavailable===true?{reportUnavailable:true}:{})};
    }
    if(signal.aborted||!await b.current())return refused('desktop_permission_changed');
    const journal=this.provider.journal;
+   if(journal?.requiresObservation(b)&&(name==='desktop.run'||args.requestControl===true))return refused('inspect_first');
    if(journal&&!session.receipt&&name==='desktop.run')return refused('receipt_unavailable');
    if(journal&&session.receipt&&name!=='desktop.run'){
     const receipt=await journal.reconcile(b,id=>session.receipt!(id));
@@ -238,7 +256,7 @@ export class DesktopTurn {
    // The device cannot attest a disk write. Only the provider's positive,
    // same-operation verification can settle a pending save-dialog receipt.
    const proof=r.fileEvidence;
-   if(name==='desktop.run'&&reply.status==='ok'&&r.status==='effect_unknown'&&
+   if(name==='desktop.run'&&!['R16','Rust'].includes(this.provider.delivery?.release??'')&&reply.status==='ok'&&r.status==='effect_unknown'&&
       r.reason==='pending_receipt'&&r.dispatch==='sent'&&typeof r.id==='string'&&r.id&&
       r.progress==='waiting_reopen'&&proof&&typeof proof==='object'&&
       'state' in proof&&proof.state==='disk_verified'){
@@ -249,6 +267,8 @@ export class DesktopTurn {
    }
    const status=reply.status==='ok'?r.status??'observed':reply.status;
    if(name==='desktop.run')this.pending=status==='effect_unknown'||r.effect==='unknown'||r.dispatch==='unknown';
+   if(name==='desktop.inspect'&&status==='observed'&&!args.requestControl&&r.access==='view'&&
+      typeof r.view==='string'&&r.view&&journal?.requiresObservation(b)&&!signal.aborted&&await b.current())journal.observed(b);
    if(name==='desktop.inspect'&&status==='observed'&&r.access==='control'&&typeof r.view==='string'){
     this.view=r.view;
     this.watchable=!!r.visual&&typeof r.visual==='object'&&'canWatch' in r.visual&&r.visual.canWatch===true;
@@ -324,7 +344,7 @@ export class DesktopTurn {
    const result=await session.checkResources?.('finish');
    if(result&&(!('reason' in result)||result.reason!=='inspect_first'))return result;
   }
-  if(!this.hasCommandResources||!this.commandProbe||!this.provider.resources||!await valid())return;
+  if(!isTestingBinding(b)||!this.hasCommandResources||!this.commandProbe||!this.provider.resources||!await valid())return;
   const work=this.provider.work?.(b);
   if(!work)return;
   const query=await this.provider.resources.probe(b);
@@ -334,15 +354,18 @@ export class DesktopTurn {
  }
  stopConfirmed(){
   if(!this.session||!this.provider.journal)return true;
-  const receipt=this.provider.journal.latest(this.binding);
+  const receipt=this.provider.journal.withdrawal(this.binding);
   return receipt?.confirmed===true&&receipt.displayReturned!==false&&
    (receipt.display==='not_requested'||receipt.display==='returned');
  }
+ private closing?:Promise<void>;
  async close(){
-  if(!this.session)return;
+  if(this.session)await (this.closing??=this.closeSession(this.session));
+ }
+ private async closeSession(session:NonNullable<DesktopTurn['session']>){
   let timer:ReturnType<typeof setTimeout>|undefined;
   try{
-   await Promise.race([this.session.then(s=>s.close()),new Promise<never>((_,reject)=>{
+   await Promise.race([session.then(s=>s.close()),new Promise<never>((_,reject)=>{
     timer=setTimeout(()=>reject(Error('desktop_stop_timeout')),15000);
    })]);
    if(this.stopConfirmed()){this.device?.();this.device=undefined;}

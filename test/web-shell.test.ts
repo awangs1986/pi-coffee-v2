@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { JSDOM } from 'jsdom';
 import { describe, expect, it } from 'vitest';
 
 const html = readFileSync('public/index.html', 'utf8');
@@ -45,8 +46,13 @@ describe('Gitea context strip', () => {
   it('keeps repository/branch context visible while collapsing management actions', () => {
     expect(html).toContain('class="project-context hidden"');
     expect(app).toContain("$('#project-controls').classList.remove('hidden')");
-    // One composer card: prompt, toolbar, then the repository/branch strip with Diff and PR.
-    expect(html).toMatch(/<div class="composer-card" id="composer-card">\s*<form class="composer"[\s\S]*<\/form>\s*<section id="project-controls"/);
+    // The private login is a separate form. Keep the repository strip next to the message composer.
+    const doc = new JSDOM(html).window.document;
+    const composer = doc.querySelector('#composer-card.composer-card > form#composer.composer')!;
+    expect(composer.previousElementSibling?.matches('form#once-login-form[hidden]')).toBe(true);
+    expect(composer.querySelector('input[type="password"]')).toBeNull();
+    expect(composer.querySelector('#prompt')).not.toBeNull();
+    expect(composer.nextElementSibling?.matches('section#project-controls')).toBe(true);
     for (const id of ['task-details-btn', 'task-details', 'branch-diff', 'pull-request', 'strip-kind', 'task-branch']) expect(html).toContain(`id="${id}"`);
     expect(html).not.toContain('class="project-manage"');
     expect(html).not.toContain('id="turn-diff"');

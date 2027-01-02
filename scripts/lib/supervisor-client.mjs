@@ -20,6 +20,10 @@ export function supervisorCli(argv,socketPath=controlSocket,serviceUid=0){
  if(action==='maintenance-preview'&&argv.length===2)input={action,key:first};
  if(action==='maintenance'&&argv.length===5&&argv[4]==='--confirm')
   input={action,key:first,planSha256:second,operationId:confirmation,confirmed:true};
+ if(action==='maintenance'&&argv.length===7&&argv[6]==='--confirm'&&/^\d{1,16}$/.test(argv[5]))
+  input={action,key:first,planSha256:second,operationId:confirmation,fingerprint:argv[4],expiresAt:Number(argv[5]),confirmed:true};
+ if(action==='maintenance'&&argv.length===8&&argv[6]==='--interrupt'&&argv[7]==='--confirm'&&/^\d{1,16}$/.test(argv[5]))
+  input={action,key:first,planSha256:second,operationId:confirmation,fingerprint:argv[4],expiresAt:Number(argv[5]),mode:'force',confirmed:true};
  if(action==='executor-preview'&&argv.length===2)input={action,key:first};
  if(action==='revocation-status'&&argv.length===2)input={action,key:first};
  if(action==='revoke-tools'&&argv.length===5&&argv[4]==='--confirm')

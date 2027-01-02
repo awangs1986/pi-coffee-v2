@@ -21,7 +21,8 @@ it('recovers a pending desktop stop without an event, ignores stale replies and 
  }
  vi.stubGlobal('WebSocket',Socket);
  const json=(body:unknown)=>({ok:true,status:200,json:async()=>body});
- const pending={revision:4,outcome:'effect_unknown',confirmed:true,display:'unconfirmed',private:'PRIVATE'};
+ const pending={revision:4,outcome:'effect_unknown',confirmed:true,display:'unconfirmed',private:'PRIVATE',
+  operation:{status:'effect_unknown',phase:'dispatch',reason:'receipt_unconfirmed',effect:'unknown'}};
  const reply=(receipt:object|null)=>json({receipt,binding:'binding',conversationId:task.id,userScope:null});
  const read=vi.fn(async()=>reply(pending));
  vi.stubGlobal('fetch',vi.fn(async(url:string,init?:RequestInit)=>{
@@ -42,13 +43,16 @@ it('recovers a pending desktop stop without an event, ignores stale replies and 
  expect(status.textContent).toContain('上次操作结果未知');
  expect(status.textContent).toContain('显示会话归还未确认');
  expect(status.textContent).not.toContain('PRIVATE');
+ expect(status.title).toContain('阶段 dispatch · 原因 receipt_unconfirmed · 效果 unknown');
  const notify=(revision:number,sessionId=task.id)=>ws.receive({type:'event',sessionId,event:{type:'desktop_stopped',revision,confirmed:true}});
  const before=read.mock.calls.length;
  notify(5,'unrelated');await tick();expect(read.mock.calls.length).toBe(before);
- read.mockResolvedValueOnce(reply({revision:5,outcome:'delivered',display:'returned',confirmed:false}));
+ read.mockResolvedValueOnce(reply({revision:5,purpose:'saved',outcome:'delivered',display:'returned',confirmed:false}));
  notify(5);await tick();
  expect(status.textContent).toContain('尚未确认桌面控制已停止');
  expect(status.textContent).toContain('输入已送达');
+ expect(status.textContent).toContain('已保存的 SSH 连接');
+ expect(status.textContent).not.toContain('上次操作已核验');
  expect(status.textContent).toContain('显示会话已归还');
  notify(4);await tick();expect(status.textContent).toContain('输入已送达');
  expect(document.querySelectorAll('#desktop-receipt-status')).toHaveLength(1);

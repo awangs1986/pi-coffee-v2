@@ -9,6 +9,12 @@ export async function confirmPersonalSource(child, verifyExternalWriters) {
   return confirmPrivateRequest(child, verifyExternalWriters, 'personal_source');
 }
 
+// Only the maintenance owner can confirm this handback, after it has
+// verified the original approval and drained all competing backup writers.
+export async function confirmBackupRollback(child, verifyRollback) {
+  return confirmPrivateRequest(child, verifyRollback, 'backup_rollback');
+}
+
 async function confirmPrivateRequest(child, verifyStopped, purpose) {
   const pipe = child.stdio[3];
   const refused = () => Error('Host handoff was not confirmed');

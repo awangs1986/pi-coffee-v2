@@ -24,9 +24,11 @@ export async function recoveryGuard(data,op,read){
   if(typeof read!=='function')throw Error('backup');
   const proof=await read(op);
   if(!proof||proof.before!==op.before||proof.target!==op.target||proof.passed!==true||
+    proof.format!==data.from.write||proof.operationId!==op.operationId||!digest(proof.planSha256)||
+    !Number.isSafeInteger(proof.expiresAt)||proof.expiresAt<=Date.now()||
     proof.protected!==true||!digest(proof.checkpoint)||!digest(proof.exercise)||
     ![data.from,data.to,data.rollback].every(r=>accepts(r,proof.format)))throw Error('backup');
-  const binding=JSON.stringify([proof.checkpoint,proof.exercise]);
+  const binding=JSON.stringify([proof.planSha256,proof.format,proof.expiresAt,proof.checkpoint,proof.exercise]);
   if(pin!==undefined&&pin!==binding)throw Error('backup');
   pin=binding;
  };

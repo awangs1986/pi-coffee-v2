@@ -421,7 +421,7 @@
   <message id="ui.next-page">下一页</message>
   <message id="ui.no">否</message>
   <message id="ui.ok">确定</message>
-  <message id="ui.ongoing-assistance-the-current-conversation-in-this-page-unt">连续协助 · 本页当前对话，直到结束协助</message>
+  <message id="ui.ongoing-assistance-the-current-conversation-in-this-page-unt">连续协助 · 仅当前对话，直到结束协助</message>
   <message id="ui.ongoing-goal">持续目标 ·</message>
   <message id="ui.ongoing-goal-2">持续目标</message>
   <message id="ui.ongoing-remote-assistance">连续远程协助</message>
@@ -543,9 +543,9 @@
   <message id="ui.view-repository-changes">查看改动的仓库</message>
   <message id="ui.what-should-i-do-on-this-computer">想让我在这台电脑上做什么？</message>
   <message id="ui.windows-computer">Windows 电脑</message>
-  <message id="ui.windows-working-directory-optional">Windows 工作目录（可选）</message>
+  <message id="ui.windows-working-directory-optional">工作目录（可选）</message>
   <message id="ui.work-gitea-project">Work · Gitea 项目</message>
-  <message id="ui.work-tasks-under-this-account-share-this-windows-computer-us">当前账号的 Work 任务共用这台 Windows 电脑，需要 Linux 时可使用其 WSL。Agent 按需调用远程工具，普通问答不会连接，Chat 不使用此配置。</message>
+  <message id="ui.work-tasks-under-this-account-share-this-windows-computer-us">这是本账号的专用测试机。Windows 电脑也可使用 WSL。在 Work 中可直接说明要在哪台电脑上测试。普通问答不会连接，Chat 不使用此配置。</message>
   <message id="ui.workbench">工作台</message>
   <message id="ui.workbench-settings">工作台设置</message>
   <message id="ui.workbench-settings-and-shortcuts">工作台设置与快捷键</message>

@@ -21,6 +21,9 @@ import type {AgentSessionFactory} from './agent-adapter.js';
 import type {Conversation, Workspaces} from './workspaces.js';
 import type {HistoryEntry} from '../shared/protocol.js';
 
+type HandoffScope={source:string;target:string;binding:string;membership:number;revision:number;assignment:string};
+interface ProjectPart {id:string;work:string;original:string}
+interface RegisteredGoal {operationId:string;text:string;state:string;revision:number;plan:string}
 interface Identity {id: string; title: string}
 interface DirectoryRow extends Identity {binding:string;engine:string;lastActivityAt:string}
 interface QueuedQuestion {askedAt:string; progress:string|null; actionScope:string|null; refused?:true}
@@ -46,6 +49,11 @@ interface MishuCore extends ProgressCore, WatchPolicy, WechatCore, SurveyCore, M
   foregroundContext(status:unknown, question:string, reading?:unknown):string;
   expressionForTurn(saved: unknown, text: string): {current: unknown; saved: unknown; changed: boolean};
   MISHU_HOST_API_VERSION: 1;
+  receiptHandoff?(scope:HandoffScope,receipt:HandoffScope&{original:string;work:string;restrictions:string[]},
+    lines:{role:'user'|'assistant';text:string;id:string;at:string}[],currentId:string,carried:string[]):unknown;
+  projectProgress?(tasks:readonly {state:string;outcome?:unknown;result?:string;nativeRunId?:string|null}[]):{state:string;states:string[]};
+  activityTimeline?(steps:{key:string;at:number;kind:string}[],workers:never[]):{key:string;at:number;kind:string}[];
+  projectPlan?(text:string,targets:Identity[]):{text:string;state:'registered';tasks:ProjectPart[]};
   recentTargets<T extends {id: string; lastCommunicationAt: number}>(rows: readonly T[], selectedIds?: readonly string[]): T[];
   attentionState(selectedIds: readonly string[], id: string, watchedIds?: readonly string[]): 1 | 2 | 3;
   isSupervisionRequest(text:string):boolean;
@@ -81,7 +89,11 @@ export function loadMishu(enabled: boolean, emergency: boolean): MishuInstallati
   let manifest: string;
   try {manifest = require.resolve('pi-coffee-mishu/package.json');}
   catch {return {reason: 'missing'};}
-  return loadMishuPackage(manifest,'0.5.0-r1.1');
+  try {
+    const version = require(manifest).version;
+    if (!['0.5.0-r1.1','0.5.0-r2.1.0','0.5.0-r2.1.1-p1.1'].includes(version)) return {reason:'incompatible'};
+    return loadMishuPackage(manifest,version);
+  } catch {return {reason:'incompatible'};}
 }
 
 /** Only the private release owner may supply another qualified root. */
@@ -102,6 +114,9 @@ export function loadMishuPackage(manifest:string,version:string):MishuInstallati
       'resolveIntervention','interventionAtStop','interventionDeliveryNotice','interventionNotice','wechatDecisionBrief',
       'assignmentNotice','wechatDecisionClarification','wechatDecisionReference','wechatDecisionProblem',
       'watchInstruction', 'observeWatch', 'isProgressQuestion','resolveProgressQuestion', 'resolveAssignment','singleTurnNotice'].some(key => typeof core[key] !== 'function')) return {reason: 'incompatible'};
+    if (version.startsWith('0.5.0-r2.') &&
+        ['receiptHandoff','activityTimeline','transcript'].some(k=>typeof core[k]!=='function')) return {reason:'incompatible'};
+    if (version==='0.5.0-r2.1.1-p1.1' && (typeof core.projectPlan!=='function'||typeof core.projectProgress!=='function')) return {reason:'incompatible'};
     return {plugin: {root, core,version:pkg.version}};
   } catch {return {reason: 'incompatible'};}
 }
@@ -136,6 +151,8 @@ export class MishuRoster {
   private readonly choices = new RosterChoices();
   private turn?: {session: HostSession; requestId: string; question: string; askedAt: string; revision: number;
     addition?: AdditionReceipt; queued?: QueuedQuestion;
+    handoffRole?:string;
+    selectedHandoff?:string;
     progress?: true;
     intervention?: 'armed'|'attempt'|'revoked'|'refused'|'expired';
     target?: Member; phoneAnswer?: PhoneAnswer; expression?: unknown; watch?: 'watch'|'stop'; timeZone?: string; survey?: 'posted'|'empty'; memory?: unknown};
@@ -401,6 +418,118 @@ export class MishuRoster {
     });
   }
 
+  get projectCapabilities(){
+    return {version:this.plugin.version,projects:typeof this.plugin.core.projectPlan==='function',cancel:false};
+  }
+
+  private goalList(source:Member,operationId?:string) {
+    const db=this.store.assignmentStorage();
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='secretary_projects' AND type='table'").get()) return [];
+    return db.prepare(`SELECT operationId,text,state,revision,plan FROM secretary_projects
+      WHERE secretary=? AND binding=? AND (? IS NULL OR operationId=?) ORDER BY rowid DESC LIMIT 20`)
+      .all(source.id,source.binding,operationId??null,operationId??null) as unknown as RegisteredGoal[];
+  }
+
+  private async projectView(record:RegisteredGoal,state:Selection,dispatch=false){
+    const {plan,...goal}=record;
+    const source=state.source!;
+    const parts=JSON.parse(plan) as (ProjectPart&{binding:string;epoch:number})[];
+    const tasks=[];
+    let hold=false;
+    for (const part of parts) {
+      const target=state.targets.find(t=>t.id===part.id&&t.binding===part.binding&&(t.epoch??0)===part.epoch);
+      if(!target) {
+        if(dispatch) throw Error('Selection changed');
+        return {...goal,state:'unavailable',tasks:[]};
+      }
+      const check=async()=>{
+        const task=await this.current(target);
+        if(!task||!this.enabled()||await this.secretaryId(state)!==source.id||this.locks.has(target.id)||
+           this.locks.has(source.id)||this.store.read().revision!==state.revision)throw Error('Selection changed');
+        return task;
+      };
+      const task=await check();
+      const requestId='project-'+digest([source.id,goal.operationId,part.id]);
+      // The common goal and constraints accompany each child. Never include
+      // another target's instruction in the worker prompt or its handoff.
+      const title=goal.text.trim().split(/\r?\n/,1)[0];
+      const auth={source,target,revision:state.revision,requestId,
+        original:title+'\n'+part.original,work:title+'\n'+part.work};
+      let result=await this.assignments.projectReceipt(auth);
+      if(!result && dispatch && !hold) {
+        await this.assignments.dispatch(auth,check);
+        result=await this.assignments.projectReceipt(auth);
+      }
+      await check();
+      if(result?.state!=='settled'||result.outcome!=='finished'||!result.result)hold=true;
+      const handoff=this.store.handoffStatus(source,target,state.revision,result?.assignment);
+      const {steps,...facts}=result??{steps:[],state:'not_sent'};
+      tasks.push({id:target.id,engine:task.engine??'pi',session:task.nativeBinding?.id??task.id,requestId,
+        timeline:this.plugin.core.activityTimeline!(steps,[]),handoff,...facts});
+    }
+    const summary=this.plugin.core.projectProgress!(tasks.map(t=>({
+      state:t.state,...('outcome' in t?{outcome:t.outcome,nativeRunId:t.nativeRunId,result:t.result}:{})
+    })));
+    const reportId=tasks.length?digest([source.binding,goal.operationId,summary.state,
+      tasks.map(t=>[t.id,t.session,t.requestId,'assignment' in t?t.assignment:null,'nativeRunId' in t?t.nativeRunId:null])]):undefined;
+    return {...goal,state:summary.state,reportId,tasks:tasks.map((t,i)=>({...t,state:summary.states[i]}))};
+  }
+
+  async goal(input:Record<string,unknown>){
+    // Delivery re-enters the serial owner to verify and consume the grant.
+    if(input.action==='dispatchGoal'){
+      const state=this.store.read(), source=state.source;
+      if(!source||!this.plugin.core.projectPlan||!validId(input.operationId)||
+        Object.keys(input).some(k=>!['action','operationId','expectedRevision'].includes(k))||
+        input.expectedRevision!==state.revision||await this.secretaryId(state)!==source.id||!this.enabled())
+        throw Error('Refresh roster');
+      const goal=this.goalList(source,input.operationId)[0];
+      if(!goal||goal.revision!==state.revision||this.store.read().revision!==state.revision)throw Error('Invalid goal');
+      return this.projectView(goal,state,true);
+    }
+    return this.serial(async()=>{
+      const {action,operationId,expectedRevision,text}=input;
+      const submit=action==='submitGoal', keys=submit ? ['action','operationId','expectedRevision','text'] : ['action','operationId'];
+      const state=this.store.read(), source=state.source;
+      if (!this.plugin.core.projectPlan || !validId(operationId) || Object.keys(input).some(k=>!keys.includes(k)) ||
+          !source || await this.secretaryId(state)!==source.id || !this.enabled() || this.locks.has(source.id) ||
+          this.store.read().revision!==state.revision) throw Error('Unavailable project');
+      const previous=this.goalList(source,operationId)[0];
+      if (!submit) {
+        if (!previous) throw Error('Unknown goal');
+        return this.projectView(previous,state);
+      }
+      if (typeof text!=='string' || !Number.isSafeInteger(expectedRevision)) throw Error('Invalid goal');
+      if (previous) {
+        if (previous.text!==text || previous.revision!==expectedRevision) throw Error('Goal conflict');
+        return this.projectView(previous,state);
+      }
+      if (expectedRevision!==state.revision || this.store.receipt(operationId)) throw Error('Refresh roster');
+      const rows=await this.directory('match-title');
+      const allowed=rows.filter(row=>state.targets.some(t=>t.id===row.id && t.binding===row.binding));
+      const plan=this.plugin.core.projectPlan(text,allowed.map(({id,title})=>({id,title})));
+      const parts=plan.tasks.map(part=>{
+        const target=state.targets.find(t=>t.id===part.id);
+        const line=this.plugin.core.resolveAssignment(allowed,part.original);
+        if(!target||!text.split(/\r?\n/).includes(part.original)||line?.action!=='dispatch'||
+           line.id!==part.id||line.work!==part.work)throw Error('Invalid task');
+        return {...part,binding:target.binding,epoch:target.epoch??0};
+      });
+      if(!this.enabled() || this.store.read().revision!==state.revision)throw Error('Selection changed');
+      if (plan.text!==text || plan.state!=='registered') throw Error('Invalid plan');
+      const release=this.workspaces.backupWriterFence?.beginWriter('platform');
+      try{
+        const db=this.store.assignmentStorage();
+        db.exec(`CREATE TABLE IF NOT EXISTS secretary_projects(
+          operationId TEXT PRIMARY KEY, secretary TEXT NOT NULL, binding TEXT NOT NULL,
+          revision INTEGER NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL, plan TEXT NOT NULL)`);
+        db.prepare('INSERT INTO secretary_projects VALUES(?,?,?,?,?,?,?)')
+          .run(operationId,source.id,source.binding,state.revision,text,plan.state,JSON.stringify(parts));
+        return this.projectView(this.goalList(source,operationId)[0],state);
+      }finally{release?.();}
+    });
+  }
+
   async openRoster(operationId?: unknown, fromId?: unknown) {
     return (await this.snapshot(operationId, fromId)).view;
   }
@@ -433,7 +562,8 @@ export class MishuRoster {
         ...(watch && watch.until && {watchUntil:watch.until,timeZone:watch.timeZone})};
     });
     const committedRevision = validId(operationId) ? this.store.receipt(operationId)?.revision ?? undefined : undefined;
-    return {bindings, from, view: {schemaVersion: 1, revision: state.revision, rosterToken, secretaryId, selectedIds, watchedIds, candidates,
+    return {bindings, from, view: {schemaVersion: 1, ...this.projectCapabilities,
+      ...(this.projectCapabilities.projects && secretaryId && state.source && {goals:await Promise.all(this.goalList(state.source).map(goal=>this.projectView(goal,state).catch(()=>({operationId:goal.operationId,state:'unavailable'}))))}), revision: state.revision, rosterToken, secretaryId, selectedIds, watchedIds, candidates,
       memoryChoices:secretaryId && state.source ? this.memory.choices(state.source,directory) : [],
       brainToken:secretaryId ? this.brainToken(state) : undefined, committedRevision}};
   }
@@ -476,11 +606,11 @@ export class MishuRoster {
         if (receipt.revision !== null) return this.openRoster();
       }
       const state = this.store.read();
-      if (state.revision !== expectedRevision || !state.source && !selectedIds.length) throw Error('Refresh MISHU roster');
+      if (state.revision !== expectedRevision || !state.source && !selectedIds.length && !this.projectCapabilities.projects) throw Error('Refresh MISHU roster');
       const {view, bindings, from} = await this.snapshot(undefined, fromId);
       if (!this.enabled() || view.rosterToken !== rosterToken || selectedIds.some(id => !bindings.has(id))) throw Error('Refresh MISHU roster');
       const existing = view.secretaryId;
-      if (!existing && !selectedIds.length) throw Error('Choose a target first');
+      if (!existing && !selectedIds.length && !this.projectCapabilities.projects) throw Error('Choose a target first');
       if (state.source && !existing) throw Error('Secretary binding changed');
       const id = existing ?? from?.id ?? receipt?.source ?? this.store.reserve(operationId, fingerprint, state);
       const release = holdTaskLifecycle(this.locks, [id, ...selectedIds, ...(from ? [from.id] : [])]);
@@ -635,6 +765,11 @@ export class MishuRoster {
     if (!turn) return;
     this.turn = undefined;
     this.inquiries.foregroundEnded(id,requestId,settled);
+    if(turn.handoffRole){
+      const release=this.workspaces.backupWriterFence?.beginWriter('platform');
+      try {this.store.endHandoff(turn.handoffRole,requestId,settled);}
+      finally {release?.();}
+    }
   }
 
   private matchesQueued(turn:NonNullable<MishuRoster['turn']>, proof:string|null) {
@@ -956,6 +1091,16 @@ export class MishuRoster {
     }
 
     const turn = this.turn, core = this.plugin.core;
+    if(turn?.handoffRole && turn.selectedHandoff && input.action==='progress' &&
+       turn.handoffRole===cap.source.roleId && turn.question===input.question && turn.revision===state.revision &&
+       turn.session.peerDispatchRun===turn.requestId && turn.target && !this.locks.has(turn.target.id) &&
+       !this.locks.has(cap.source.id)){
+      const target=targets.find(t=>t.id===turn.target!.id);
+      const row=this.store.handoff(cap.source,turn.target,state.revision);
+      if(target && row?.status==='pending' && row.request===turn.requestId)
+        return {...result,target,entries:[],handoff:turn.selectedHandoff};
+      throw Error('Handoff changed');
+    }
     if (!turn || turn.queued?.refused || turn.target || turn.survey || turn.intervention || core.isRosterRequest(turn.question) ||
         turn.revision !== state.revision || turn.question !== input.question ||
         turn.session.peerDispatchRun !== turn.requestId) throw Error('No matching foreground question');
@@ -1022,6 +1167,47 @@ export class MishuRoster {
         turn.phoneAnswer = {report,stop:{waitId,revision:turn.revision,readOnly}};
         if (waitId) this.wechat.confirmRead(turn.requestId,member);
         return {...result,target,...facts};
+      }
+    }
+    // Only a real, directly addressed user read can claim a lightweight
+    // handoff. Neither a status query nor a background inquiry can claim it.
+    if(cap.source.roleId && core.receiptHandoff && !turn.queued && !isWechatRequest(turn.requestId)){
+      await check();
+      const row=this.store.handoff(cap.source,member,state.revision);
+      if(row && row.status!=='consumed'){
+        const fingerprint=digest([cap.source.roleId,state.revision,id,row.assignment,turn.question]);
+        if(row.request===turn.requestId && row.fingerprint!==fingerprint)throw Error('Request conflict');
+        const gap={...result,target,entries:[],gap:'unknown'};
+        if(row.status!=='ready' || !row.nativeRunId || !['accepted','running','settled'].includes(String(row.state)))return gap;
+        const assignment=String(row.assignment);
+        const scope={source:cap.source.id,target:id,binding:member.binding,membership:member.epoch??0,revision:state.revision,assignment};
+        const db=this.store.assignmentStorage();
+        const steps=db.prepare("SELECT 1 FROM sqlite_schema WHERE name='assignment_steps' AND type='table'").get() ?
+          db.prepare("SELECT seq,at,state FROM assignment_steps WHERE assignmentId=? AND verifiedRun=1 ORDER BY seq DESC LIMIT 24")
+            .all(assignment).reverse():[];
+        const replies=await this.assignments.handoffEvidence(task,String(row.nativeRunId));
+        await check();
+        const live=this.store.handoff(cap.source,member,state.revision);
+        if(!live||live.status!=='ready'||live.assignment!==assignment||live.nativeRunId!==row.nativeRunId)return gap;
+        const original=clean(String(row.original)),work=clean(String(row.work));
+        const restrictions=String(row.requestId).startsWith('project-')?[original.split('\n',1)[0]]:[];
+        const lines=steps.map(s=>({id:assignment+'-'+s.seq,at:String(s.at),role:'assistant' as const,text:'委托状态 '+String(s.state)}));
+        for(const entry of replies) {
+          const text=clean(entry.text);
+          if(!entry.id||!text.trim())continue;
+          const match=facts.entries.find(e=>e.role==='assistant'&&e.text===text);
+          lines.push({id:entry.id,at:match?.at??'',role:'assistant',text});
+        }
+        const packet=core.receiptHandoff(scope,{...scope,original,work,restrictions},lines,turn.requestId,[]);
+        if(!packet)return gap;
+        const handoff=JSON.stringify(packet);
+        const release=this.workspaces.backupWriterFence?.beginWriter('platform');
+        try{
+          this.store.bindHandoff(cap.source.roleId,id,state.revision,assignment,turn.requestId,fingerprint,digest(handoff));
+          turn.handoffRole=cap.source.roleId;
+          turn.selectedHandoff=handoff;
+        }finally{release?.();}
+        return {...result,target,entries:[],handoff};
       }
     }
     const contact = facts.gap && facts.gap !== "unknown" ? await this.inquiries.ask({source:cap.source,direct:true,

@@ -5,7 +5,7 @@ import {sha} from './restore-files.js';
 
 /** A single bounded challenge on an inherited socketpair. No network listener,
  * reusable acceptance file, or control over the operation being performed. */
-export function openHostHandoff(instance:string, purpose:'host_handoff'|'personal_source' = 'host_handoff') {
+export function openHostHandoff(instance:string, purpose:'host_handoff'|'personal_source'|'backup_rollback' = 'host_handoff') {
   const expired = () => Error('Private Host handoff refused or expired');
   const timeout = Number(process.env.PI_COFFEE_HANDOFF_TIMEOUT_MS ?? 30000);
   const peer = kernelPeerCredentials(3);

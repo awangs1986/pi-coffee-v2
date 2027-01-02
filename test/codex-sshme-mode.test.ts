@@ -31,26 +31,26 @@ it.each(['coalesce','noise','drop-first'])('scopes SSHME with %s settings notice
   expect(history.filter(e=>e.kind==='user').map(e=>e.text)).toEqual(['report speech instructions','report speech instructions']);
   const replies=history.filter(e=>e.kind==='assistant').map(e=>JSON.parse(e.text));
   expect(replies).toHaveLength(2);
-  expect(replies[0].instructions).toMatch(/^NATIVE_DEFAULT\n\nThis confirmed SSHME/);
+  expect(replies[0].instructions).toBe('NATIVE_DEFAULT');
   expect(replies[1]).toMatchObject({threadId:replies[0].threadId,instructions:'NATIVE_DEFAULT'});
   const events=await log();
   expect(events.filter(e=>e.kind==='turn').map(e=>e.id)).toEqual([replies[0].threadId,replies[0].threadId]);
   expect(events.filter(e=>e.kind==='settings'&&!e.ephemeral)).toEqual([]);
-  const probes=events.filter(e=>e.kind==='probe');
-  expect(probes).toHaveLength(notices==='drop-first'?2:1);
-  expect(probes[0]).toMatchObject({sandbox:'read-only',approval:'never'});
-  expect(events.filter(e=>e.kind==='dispose').map(e=>e.id)).toEqual(probes.map(e=>e.id));
+  expect(events.filter(e=>e.kind==='probe')).toHaveLength(0);
+  const [explicit,next]=events.filter(e=>e.kind==='turn');
+  expect(explicit.context).toMatchObject({pi_coffee_input:{kind:'application'}});
+  expect(JSON.parse(explicit.context.pi_coffee_input.value)).toMatchObject({origin:'sshme',scope:'next-input-only',owner:'pi-coffee',revision:1});
+  expect(next.context?.pi_coffee_input).toBeUndefined();
  });
 },18000);
-it('does not deliver an unscoped request or strand the task after a missing native receipt',async()=>{
- await fixture('silence',async(session,log,states)=>{
-  await expect(send(session,true)).rejects.toThrow(/SSHME|mode instructions/);
-  expect((await log()).filter(e=>e.kind==='turn')).toHaveLength(0);
-  expect(states.at(-1)).toBe('cancelled');
-  expect(session.isBusy).toBe(false);
+it('does not depend on native mode receipts to deliver bound assistance',async()=>{
+ await fixture('silence',async(session,log)=>{
+  await send(session,true);
   await send(session,false);
-  const answers=(await session.getHistory()).entries.filter(e=>e.kind==='assistant');
-  expect(answers).toHaveLength(1);expect(JSON.parse(answers[0].text).instructions).toBe('NATIVE_DEFAULT');
+  const events=await log();
+  expect(events.filter(e=>e.kind==='turn')).toHaveLength(2);
+  expect(events.filter(e=>e.kind==='probe')).toHaveLength(0);
+  expect(session.isBusy).toBe(false);
  });
 },18000);
 

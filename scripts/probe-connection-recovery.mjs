@@ -38,7 +38,7 @@ const server=createServer(async(req,res)=>{
 const wsServer=new WebSocketServer({server,path:'/ws'});
 const modelFrame=id=>({v:1,type:'models',models:[{provider:'codex',id:models.get(id)}],current:{provider:'codex',id:models.get(id)},thinkingLevel:'medium',thinkingLevels:['medium']});
 wsServer.on('connection',ws=>{connections++;ws.on('message',raw=>{
-  const f=JSON.parse(String(raw));if(f.type==='ping'){if(!holdPong)ws.send(JSON.stringify({v:1,type:'pong',nonce:f.nonce}));server.emit('fixture-ping');}frames.push({type:f.type,sessionId:f.sessionId});
+  const f=JSON.parse(String(raw));if(f.type==='ping'){if(!holdPong)ws.send(JSON.stringify({v:1,type:'pong',nonce:f.nonce}));server.emit('fixture-ping',f.nonce);}frames.push({type:f.type,sessionId:f.sessionId});
   if(f.type==='prompt'&&ws.taskId==='a'){
     lostPromptId=f.requestId;
     ws.terminate();
@@ -61,6 +61,11 @@ try{
   const errors=[];
   context.on('page',tab=>tab.on('pageerror',error=>errors.push(error.stack||error.message)));
   const page=await context.newPage();
+  const pongs=new Set();
+  page.on('websocket',socket=>socket.on('framereceived',({payload})=>{
+    const frame=JSON.parse(String(payload));
+    if(frame.type==='pong')pongs.add(frame.nonce);
+  }));
   const base='http://127.0.0.1:'+server.address().port;
   const expectModel=async id=>{try{await page.waitForFunction(expected=>document.querySelector('#agent-name')?.textContent===expected,id,{timeout:5000});}catch{throw Error(JSON.stringify({expected:id,actual:await page.locator('#agent-name').textContent(),path:new URL(page.url()).pathname,frames:frames.slice(-20),errors}));}};
   await page.clock.install();
@@ -75,7 +80,12 @@ try{
   await page.getByRole('button',{name:'Fork（分叉）',exact:true}).click();
   const fork=once(server,'fixture-fork');await page.locator('#fork-confirm').click();await fork;
   const count=connections;
-  const ping=once(server,'fixture-ping');await page.clock.runFor(16000);await ping;
+  const ping=once(server,'fixture-ping');await page.clock.runFor(16000);
+  const [nonce]=await ping;
+  // The server send event does not mean Chromium has received the pong.
+  // Let real I/O finish before jumping past the virtual heartbeat deadline.
+  for(let i=0;i<100&&!pongs.has(nonce);i++)await new Promise(resolve=>setTimeout(resolve,20));
+  if(!pongs.has(nonce))throw Error('Matching heartbeat reply did not reach Chromium');
   await page.clock.runFor(10000);
   if(connections!==count)throw Error('Heartbeat interrupted a healthy Fork');
   if(!await page.locator('#send').isDisabled())throw Error('Fork operation lock was lost');

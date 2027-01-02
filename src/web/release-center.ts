@@ -12,6 +12,7 @@ const count=(value:unknown)=>Number.isSafeInteger(value)&&Number(value)>=0?Numbe
 const knownPlugins=['runner.inspect','desktop-runner'];
 const paths=['assets','web','business','plugin','executor','maintenance','snapshot','new-session'];
 const checks=new Set(['check-without-mishu','goalplus-workspace','goalplus-activation',
+  'build','lint','display-compatibility','layout','feedback',
   'stage-host','stage-web','stage-browser','http','http-r14','actual-client','pi-ack-0','codex-ack-0',
   'pi-ack-1','codex-ack-1','installed-goal','standalone-kit','startup','roles','native-boundaries',
   'cutover','codex-exit','mixed-new','mixed-neighbor','menu','network','recovery','browser-control',
@@ -124,7 +125,8 @@ export async function readReleaseCenter(input:CenterInput){
           &&!impact.includes('maintenance')?'switchable':'unknown';
       return [{key:String(row.key),...target,memberVersion:plugin?releaseVersion(row.memberVersion):undefined,generation:memberGeneration,webGeneration,planSha256,status,checks:outcomes,impact,plugin,
         reasons:rows(preview?.reasons,8).filter(reason=>['invalid_ready','baseline_mismatch','generation_unavailable',
-         'insufficient_space','stable_identity','maintenance_required','candidate_unavailable','role_unavailable','patch_required','preview_pending'].includes(reason)),
+         'insufficient_space','stable_identity','maintenance_required','candidate_unavailable','role_unavailable','patch_required','preview_pending',
+         'backup_schedule','backup_scope','backup_coverage','backup_expired','backup_repository','backup_changed','backup_protection','incompatible_data_format'].includes(reason)),
         qualified,eligibility,eligible:eligibility==='switchable'}];
     });
   }
@@ -160,4 +162,55 @@ export async function readReleaseCenter(input:CenterInput){
     executors:count(saved?.draining?.executors)};
   return {userScope,source,...(input.supervised?{remote:'unknown'}:{}),observedAt:count(saved?.observedAt),generation,mixed,aligned,roles,
     maintenance,plugins,members,draining,candidates,rollbacks,attempts:history,...(backup?{backup}:{})};
+}
+
+// The authenticated gateway forwards a plan key or a pinned confirmation.
+// Raw unit identities, task hashes, paths and requests stay on the private peer.
+export const maintenanceKey=(value:unknown):value is string=>typeof value==='string'&&/^[a-zA-Z0-9_-]{1,80}$/.test(value);
+export function maintenanceConfirmation(body:any){
+  if(!body||typeof body!=='object'||Array.isArray(body)||body.confirmed!==true||!digest(body.fingerprint))return false;
+  const keys=Object.keys(body).sort().join(',');
+  if(body.action==='force')return keys==='action,confirmed,fingerprint,operationId';
+  return keys===(body.mode==='force'?'confirmed,expiresAt,fingerprint,key,mode,operationId,planSha256':
+    'confirmed,expiresAt,fingerprint,key,operationId,planSha256')&&maintenanceKey(body.key)&&
+    digest(body.planSha256)&&Number.isSafeInteger(body.expiresAt)&&body.expiresAt>Date.now();
+}
+const maintenanceReason=(reason:unknown)=>typeof reason==='string'&&[
+  'owner','pending_device','pending_queue','active_tasks','pending_writes','unknown_delivery',
+  'preview_changed','qualification_changed','authorization_changed','deadline','observation_failed',
+  'health','verification','authorization','backup','rollback','patch_required','lock','interrupted_attempt'
+].includes(reason)?reason:null;
+
+export function publicMaintenancePreview(p:any,requested:string){
+  if(p?.level!=='L4'||p.role!=='host'||p.mode!=='ordinary'||p.key!==requested||
+     !digest(p.fingerprint)||!digest(p.planSha256)||!Number.isSafeInteger(p.expiresAt)||p.expiresAt<=Date.now()||
+     ![p.before,p.target].every(id=>typeof id==='string'&&/^[a-f0-9]{40}$/.test(id))||
+     ![p.busy,p.tasks,p.scopeCount,p.held,p.pending,p.waitingLimitMs,p.changed].every(n=>count(n)!==null)||
+     !['compatible','protected_change'].includes(p.protection)||typeof p.rollback!=='boolean'||
+     (p.reason!=null&&!maintenanceReason(p.reason)))return;
+  const {role,level,key,mode,before,target,planSha256,fingerprint,expiresAt,scopeCount,tasks,busy,held,pending,
+    waitingLimitMs,rollback,protection,changed}=p;
+  return {role,level,key,mode,before,target,planSha256,fingerprint,expiresAt,scopeCount,tasks,busy,held,pending,
+    waitingLimitMs,rollback,protection,changed,forceAvailable:p.forceAvailable===true,managed:count(p.managed),reason:maintenanceReason(p.reason)};
+}
+
+export function publicMaintenanceResult(op:any,operationId:string){
+  if(op?.action!=='maintenance'||op.operationId!==operationId)return;
+  const state=op.phase==='succeeded'?'published':op.phase==='failed'?'blocked':
+    ['accepted','running'].includes(op.phase)?'submitted':'unconfirmed';
+  const commit=releaseCommit(op.actualRoles?.host?.commit);
+  if(state==='published'&&commit.length!==40)return;
+  const work=op.work;
+  const canEscalate=op.phase==='running'&&op.step==='task-wait'&&op.forceAvailable===true&&
+    !op.forceAuthorized&&digest(op.fingerprint);
+  return {operationId,state,mode:['ordinary','force'].includes(op.mode)?op.mode:undefined,
+    ...(op.interruptGeneration?{cancelStatus:['acknowledged','reconciled','not_sent'].includes(op.cancelStatus)?op.cancelStatus:'unknown',
+      exitConfirmed:op.exitConfirmed===true,continuity:op.continuity==='verified'?'verified':'unknown'}:{}),
+    forceAuthorized:op.forceAuthorized===true,cancelMs:count(op.cancelMs),exitMs:count(op.exitMs),
+    ...(canEscalate?{forceAvailable:true,fingerprint:op.fingerprint}:{}),commit:commit.length===40?commit:undefined,
+    channel:['cli','web'].includes(op.channel)?op.channel:undefined,
+    reason:maintenanceReason(op.reason??op.waitingFor),
+    rollback:['succeeded','blocked','not_needed'].includes(op.rollback)?op.rollback:undefined,
+    waitMs:count(op.waitMs),healthMs:count(op.healthMs),downtimeMs:count(op.downtimeMs),rollbackMs:count(op.rollbackMs),
+    ...(work?{work:{scopes:count(work.scopes),tasks:count(work.tasks),busy:count(work.busy),held:count(work.held)}}:{})};
 }

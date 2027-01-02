@@ -18,7 +18,14 @@ const keyPattern=/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/;
 function reader(view){
  // The original format remains the only implicit contract. New formats
  // must be explicit and supported by the incumbent owner's live fences.
- return view.data??{write:1,read:[1,1],repositoryGuard:true};
+ const contract=view.data??{write:1,read:[1,1],repositoryGuard:true};
+ for(const part of Object.values(view.parts)){
+  const range=part.dataReadRange;
+  if(range===undefined&&part.dataWriteFormat===undefined)continue;
+  if(part.dataWriteFormat!==contract.write||!Array.isArray(range)||!Array.isArray(contract.read)||
+     range[0]>contract.read[0]||range[1]<contract.read[1])throw Error('Inconsistent release data format');
+ }
+ return contract;
 }
 // Only the assessment gets this annotation. Keep both the signed view and
 // the bytes used for its ledger digest untouched. Distinct source commits
@@ -176,7 +183,7 @@ export class RollingController {
   const tested=!aborted&&exact(false)&&await Promise.resolve().then(()=>this.probe(after)).catch(()=>false)===true;
   check();
   const verified=tested&&exact(false);
-  const result={operationId,generation:expectedGeneration+(aborted?0:1),status:aborted?'aborted':verified?'active':'review',
+  const result={operationId,...(pending.protection?{protection:pending.protection}:{}),generation:expectedGeneration+(aborted?0:1),status:aborted?'aborted':verified?'active':'review',
    side:rolledBackPlugins.length?'target':side,combination,view:sha256(JSON.stringify(after)),commit:after.commit,
    ...groupIdentity(receipt,observedSide),
    ...(plugin?{plugin}:{}),...(rolledBackPlugins.length?{rolledBackPlugins}:{}),
@@ -215,7 +222,9 @@ export class RollingController {
    if(impact.status!=='eligible')return impact;
    return await this.#transition({receipt,options,operationId:'preview',expectedGeneration,side,plugin},true);
   }catch(error){
-   const reason=/baseline/i.test(error.message)?'baseline_mismatch':/generation|pending/i.test(error.message)?'generation_unavailable':
+   const reason=/^backup_(schedule|scope|expired|coverage|repository|changed)$/.test(error.releaseCode)?error.releaseCode:
+    /data format|format change/i.test(error.message)?'incompatible_data_format':
+    /backup protection/i.test(error.message)?'backup_protection':/baseline/i.test(error.message)?'baseline_mismatch':/generation|pending/i.test(error.message)?'generation_unavailable':
     /space/i.test(error.message)?'insufficient_space':'candidate_unavailable';
    return {status:'blocked',reasons:[reason]};
   }
@@ -286,18 +295,20 @@ export class RollingController {
     }
     this.data.assertHeld();
     const owner=sha256(JSON.stringify(this.data.observe().ownerEpoch));
-    const journal={...current,pending:{...request,owner,combination:receipt.combinationSha256}};
+    const proof=window?.protection?{protection:window.protection}:{};
+    const journal={...current,pending:{...request,owner,...proof,combination:receipt.combinationSha256}};
     for(const member of pending)member.assertReady();
     if(preview){
      lock.assertHeld();
      window?.assertHeld();
      if(!baseline())throw Error('Running baseline changed');
      const impact=group?assessment(receipt,side):planImpact(withSources(before,beforeSelection),withSources(after,afterSelection));
-     return {...impact,...groupIdentity(receipt,side),
+     return {...impact,...proof,...groupIdentity(receipt,side),
       ...(group?{view:sha256(JSON.stringify(after)),sources:sourceStamp(afterSelection)}:{}),
       generation:current.generation,commit:after.commit,version:after.version,changed,combination:receipt.combinationSha256};
     }
     if(guard&&await guard({version:after.version,commit:after.commit})!==true)throw Error('Rollback blocked');
+    window?.assertHeld();
     await this.save(lock,journal);
     // No await from the final observation through publication. Admission and
     // all four routing pointers live on the same JS event loop.

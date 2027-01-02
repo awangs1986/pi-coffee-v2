@@ -1,3 +1,4 @@
+import {stageTree} from './lib/artifacts.mjs';
 import {build} from 'esbuild';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
@@ -12,7 +13,11 @@ await mkdir(resolve(root, "dist/public"), { recursive: true });
 await mkdir(resolve(root,'public/plugins/completion-speech'),{recursive:true});
 for(const name of ['browser.js','presentation.js'])await cp(resolve(root,'packages/completion-speech',name),resolve(root,'public/plugins/completion-speech',name));
 await build({entryPoints:[resolve(root,'public/completion-speech.js')],outfile:resolve(root,'public/completion-speech-module.js'),bundle:true,format:'esm',platform:'browser',external:['./render.js','./sync-digest.js','./ids.js']});
-await cp(resolve(root, "public"), resolve(root, "dist/public"), { recursive: true });
+const share=!!process.env.COFFEE_CONTENT_ROOT;
+await cp(resolve(root, "public"), resolve(root, "dist/public"), {
+  recursive:true,filter:file=>!share||file!==resolve(root,"public/vendor")
+});
+if(share)stageTree(resolve(root,'public'),resolve(root,'dist/public'),'vendor');
 
 // Browser-side libraries the shell imports as flat ES modules. They are copied
 // from node_modules at build time so the served `public/` needs no bundler and

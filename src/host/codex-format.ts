@@ -30,6 +30,20 @@ import {readFile} from 'node:fs/promises';
 import {isDeepStrictEqual} from 'node:util';
 import type {CodexStoreSnapshot} from './codex-recovery.js';
 
+// Capture and replacement must select the same JSONL bytes, including
+// line endings. Never put a neighboring task's text in the projected cut.
+export function projectCodexIndex(text:string,ids:ReadonlySet<string>){
+  const rows=[];
+  for(const line of text.split('\n')){
+    if(!line.trim())continue;
+    const item=JSON.parse(line);
+    const id=item.session_id??item.id;
+    if(typeof id!=='string'||!id)return;
+    if(ids.has(id))rows.push(line+'\n');
+  }
+  return rows.join('');
+}
+
 /** Verify the sealed schema before creating any restore target. The destination
  * is qualified separately by codex-store.py, including the WAL and FK checks. */
 export async function qualifiedCodexSnapshot(snapshot: CodexStoreSnapshot) {

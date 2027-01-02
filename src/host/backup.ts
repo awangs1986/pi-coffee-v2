@@ -195,7 +195,7 @@ async function checkedDirectory(path:string){const info=await lstat(path);if(!in
 async function durableBytes(path:string,data:Uint8Array){const handle=await open(path,'wx',0o400);try{await handle.writeFile(data);await handle.sync();}finally{await handle.close();}}
 async function durableWrite(path:string,text:string){await durableBytes(path,Buffer.from(text));}
 async function syncDirectory(path:string){const handle=await open(path,'r');try{await handle.sync();}finally{await handle.close();}}
-async function copySource(source:string,target:string,name:string,role:RecoverySource['role'],objects:CheckpointObject[],budget:{bytes:number;files:number},limits:{maxBytes:number;maxFiles:number},assert:()=>void,sourceRoot=source):Promise<void>{
+export async function copySource(source:string,target:string,name:string,role:RecoverySource['role'],objects:CheckpointObject[],budget:{bytes:number;files:number},limits:{maxBytes:number;maxFiles:number;exclude?:(name:string)=>boolean},assert:()=>void,sourceRoot=source):Promise<void>{
  assert();const info=await lstat(source);
  if(info.isSymbolicLink()){
   const original=await readlink(source),targetSource=resolve(dirname(source),original),inside=relative(sourceRoot,targetSource);
@@ -207,7 +207,9 @@ async function copySource(source:string,target:string,name:string,role:RecoveryS
  if(++budget.files>limits.maxFiles)throw new BackupError('resource_limit','Too many files');
  if(info.isDirectory()){
   await mkdir(target,{mode:0o700});objects.push({path:name,kind:'directory',mode:info.mode&0o777,size:0,role});
-  for(const child of (await readdir(source)).sort())await copySource(join(source,child),join(target,child),name+'/'+child,role,objects,budget,limits,assert,sourceRoot);
+  for(const child of (await readdir(source)).sort()){
+   if(!limits.exclude?.(child))await copySource(join(source,child),join(target,child),name+'/'+child,role,objects,budget,limits,assert,sourceRoot);
+  }
   await syncDirectory(target);return;
  }
  if(!info.isFile()||info.nlink!==1)throw new BackupError('unsafe_source','Unsupported source file');
@@ -248,10 +250,13 @@ export async function verifySealedCheckpoint(directory:string,expectedManifestSh
  if(digest(raw)!==seal||expectedManifestSha256&&digest(raw)!==expectedManifestSha256)throw new BackupError('checkpoint_damaged','Checkpoint manifest integrity failed');
  const manifest:CheckpointManifest=JSON.parse(raw);
  if(manifest.schemaVersion!==1||manifest.coverage!=='complete'||!Array.isArray(manifest.objects)||!Array.isArray(manifest.members)||!Number.isFinite(Date.parse(manifest.captureAt)))throw new BackupError('checkpoint_damaged','Checkpoint schema is not supported');
- await verifyObjects(directory,manifest.objects);
- const expected=new Set(manifest.objects.map(object=>object.path));
+ await verifySealedTree(directory,manifest.objects);
+ return manifest;
+}
+export async function verifySealedTree(directory:string,objects:CheckpointObject[]){
+ await verifyObjects(directory,objects);
+ const expected=new Set(objects.map(object=>object.path));
  async function walk(path:string,name:string):Promise<void>{for(const child of await readdir(path)){const entry=name+'/'+child,full=join(path,child);if(!expected.delete(entry))throw new BackupError('checkpoint_damaged','Checkpoint contains unsealed material');if((await lstat(full)).isDirectory())await walk(full,entry);}}
  const entries=await readdir(directory);if(entries.length!==3||!entries.every(entry=>['manifest.json','seal','objects'].includes(entry)))throw new BackupError('checkpoint_damaged','Checkpoint contains unsealed material');
  await walk(join(directory,'objects'),'objects');if(expected.size)throw new BackupError('checkpoint_damaged','Checkpoint material missing');
- return manifest;
 }

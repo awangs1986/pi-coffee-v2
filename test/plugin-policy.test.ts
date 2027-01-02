@@ -1,4 +1,4 @@
-import {expect,it} from 'vitest';
+import {expect,it,vi} from 'vitest';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -29,7 +29,7 @@ import {parseUserRoutes} from '../src/web/identity.js';
 it.each([false,true])('rechecks operator, origin and generation with Host-owned policy %s',async managed=>{
  const dir=await mkdtemp(join(tmpdir(),'plugin-http-')),file=join(dir,'plugins.json');
  await writeFile(file,JSON.stringify({instance:'test',generation:1,inspect:true,desktop:true}),{mode:0o600});
- const host=new HostServer({port:0,token:'fixture',pluginPolicyFile:file,requireUser:true,pluginOperators:managed?['id:1']:undefined,
+ const host=new HostServer({port:0,token:'fixture',pluginPolicyFile:file,requireUser:true,pluginOperators:['id:1'],
   factory:{create:async()=>{throw Error('unexpected');},list:async()=>[],delete:async()=>false},
   scopeForUser:()=>{throw Error('No workspace should open');}});
  await host.start();
@@ -76,6 +76,13 @@ it.each([false,true])('rechecks operator, origin and generation with Host-owned 
   expect((await post(cookie,'http://other.test')).status).toBe(403);
   expect((await post(cookie)).status).toBe(200);
   expect((await post(cookie)).status).toBe(409);
+  const disable=vi.spyOn(host['coffee'],'disableDesktop');
+  const stop=()=>fetch(base+'/api/plugins/selection',{method:'POST',
+   headers:{cookie,origin:'http://example.test','content-type':'application/json','x-coffee-expected-scope':'gitea-1'},
+   body:JSON.stringify({plugin:'desktop-runner',enabled:false,confirmed:true,expected:2,instance:'test'})});
+  expect((await stop()).status).toBe(200);
+  expect((await stop()).status).toBe(409);
+  expect(disable).toHaveBeenCalledTimes(1);
   const inventory=await (await fetch(base+'/api/plugins',{headers:{cookie}})).json();
   expect(inventory.plugins).toContainEqual(expect.objectContaining({id:'runner.inspect',state:'disabled'}));
   const health=await (await fetch(base+'/api/service-health',{headers:{cookie}})).json();

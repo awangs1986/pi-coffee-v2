@@ -28,7 +28,13 @@ export function renderPluginSelection(container,inventory,current,renderInventor
     const response=await fetch('/api/plugins/selection',{method:'POST',headers:{'content-type':'application/json',
      'x-coffee-expected-scope':encodeURIComponent(inventory.userScope)},
      body:JSON.stringify({expected:policy.generation,instance:policy.instance,confirmed:true,plugin,enabled}),signal:AbortSignal.timeout(6000)});
-    if(!response.ok)throw Error();
+    if(!response.ok){
+      const detail=await response.json().catch(()=>null);
+      if(current()&&detail?.error==='desktop_stop_unconfirmed'){
+       message.textContent='桌面控制停止或显示会话归还尚未确认。请核对原任务回执，勿重复操作。';return;
+      }
+      throw Error();
+    }
     const read=await fetch('/api/plugins',{cache:'no-store',signal:AbortSignal.timeout(6000)});
     const fresh=await read.json();
     if(!current())return;

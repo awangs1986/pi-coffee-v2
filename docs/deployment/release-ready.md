@@ -105,3 +105,17 @@ node scripts/release-ready.mjs status "${args[@]}" --forge "$FORGE_REPO"
 ### 受管站点边界
 
 参照[首次接管与退出](supervisor-handover.md)及[随版本交付的运维技能](../../deploy/supervisor/skills/coffee-supervisor/SKILL.md)。已接管的角色由唯一 Supervisor 接收作业，旧触发目录停止接单。尚未接管时沿用原流程。首次迁移、停服、隔离演练均单独授权，不能把候选或演练摘要视为已在本站生效。
+
+## 冻结前与推送前的双差异检查
+
+P0 固定发布入口先执行 `node scripts/release-closeout.mjs preflight PLAN.json`。沿用私有描述文件要求。仅输出只读证据，`PREFLIGHT` 不授予发布权限。描述文件使用以下字段。
+
+- `repo` 为绝对路径，`forge` 为对应 origin 的无凭据 Gitea 地址，`branch` 为 main。提供 `operationId`（UUID）、`reviewBase`（完整提交）与 `target` 的 commit、tree、version。候选须已在干净检出上解决合入问题。
+- `files.configuration` 和 `files.external` 为候选配置文件及外部依赖清单绝对路径。现场以 `scope=site` 和 `siteConfig` 指向 release-audit 的站点配置。该配置的 configuration、external 指向现用文件，提供 hostUnit、webUnit 和适用的 schedulerUnit。control 为 managed 时向已安装的 Supervisor 查询角色和接管状态。不能证实时阻断。禁止把控制器不可达认作旧控制方。
+- 隔离演练使用 `scope=isolated`，允许本地裸仓库并由 observation 提供隔离站点的 release-audit 原件。该输入不能证明生产身份。对每个实际角色分别核对树和变更路径，不能用评审差异替代。
+
+受管站点始终核对 Supervisor 的 `status` 和 `releases`。已登记调度器的提交、版本及代次进入冻结清单，即使描述文件遗漏了 `schedulerUnit`。提供该字段时还须核对该单元实际进程的提交和版本。身份不符或证据不足时，预检报告 `unknown_scheduler` 并阻断长验收。
+
+保留输出原件。将该结果作为同一描述文件的 frozen，在推送前用 `before-push` 复核原主线，实际切换前用 `before-switch` 核对目标提交已是主线。两次都重新核实候选、配置、外置依赖和观察到的角色。缺少本地历史时先找回对应历史，解决冲突或改动最终提交时重新冻结。原签收、现场授权、控制方及互斥检查仍适用。计时记录的 events 可嵌套，wallMs 取首尾区间。未进入阶段标记 not_run。
+
+独立小补丁从[获批提交到站点读回](release-pipeline.md)沿用本页的签发与现场边界。

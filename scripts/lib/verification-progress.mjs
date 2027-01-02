@@ -6,6 +6,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {artifacts,dependencyArtifacts,sha256} from './artifacts.mjs';
 import {observedVerification} from './process-observation.mjs';
 import {sourceIdentity} from './source-identity.mjs';
+import {scoped} from './verification-risk.mjs';
 import {remoteRuns} from './remote-p0.mjs';
 
 const hash=value=>sha256(JSON.stringify(value));
@@ -26,6 +27,35 @@ async function runtimeDigest(remote){
  const binary=createHash('sha256');
  for await(const chunk of createReadStream(process.execPath))binary.update(chunk);
  return hash([process.platform,process.arch,process.version,binary.digest('hex'),remote]);
+}
+
+// These boundaries come from the supervising process, never a grep of
+// untrusted child output. Every successful step owns a contiguous byte range.
+export function verifyStepLogs(receipt,log){
+ check(Array.isArray(receipt.stepLogs)&&receipt.stepLogs.length===receipt.steps.length,'step_logs');
+ let offset=0;
+ for(const [index,step] of receipt.steps.entries()){
+  const row=receipt.stepLogs[index];
+  check(row.name===step.name&&step.exitCode===0&&row.start===offset&&
+   Number.isSafeInteger(row.end)&&row.end>offset&&row.end<=log.length,'step_boundary');
+  const bytes=log.subarray(offset,row.end);
+  check(sha256(bytes)===row.sha256&&bytes.toString().startsWith('VERIFY '+step.name+'\n'),'step_log');
+  let payload=bytes.toString().slice(('VERIFY '+step.name+'\n').length);
+  if(scoped(receipt.risk)||row.mode){
+   const choice=Object.fromEntries(Object.entries(row).filter(([key])=>!['name','start','end','sha256'].includes(key)));
+   const marker='DECISION '+hash(choice)+'\n';
+   check(payload.startsWith(marker),'decision_digest');
+   payload=payload.slice(marker.length);
+   if(row.mode==='executed')check(!row.source&&['candidate_specific','different_baseline','no_previous_source','no_direct_execution',
+    'environment_changed','dependencies_changed','scope_changed'].includes(row.reason),'invalid_execution');
+   else check(row.mode==='reused'&&row.reason==='identical_inputs','invalid_reuse');
+  }
+
+  if(row.mode==='reused')check(row.name==='goalplus-workspace'&&payload==='REUSE '+row.source?.receiptSha256+'\n','reused_step');
+  else check(!payload.startsWith('REUSE '),'missing_reuse_reference');
+  offset=row.end;
+ }
+ check(offset===log.length,'trailing_step_bytes');
 }
 
 // Re-open every cited original when resuming, archiving and qualifying.
@@ -56,12 +86,13 @@ export async function verifyOriginals(current,full,read){
 // holds its candidate lock throughout. Never infer a boundary from text
 // printed by a child or treat an abandoned running receipt as a failure.
 export async function acceptanceProgress({file,archive,repo,reviewFile,receipt,plan,result}){
- check(process.platform==='linux'&&reviewFile&&result.risk==='complete','profile');
+ check(process.platform==='linux'&&reviewFile&&(result.risk==='complete'||scoped(result.risk)&&result.risk===plan.risk),'profile');
  const review=await regular(resolve(reviewFile));
  const approval=JSON.parse(review);
  check(sha256(review)===result.reviewSha256&&approval.commit===result.commit&&approval.tree===result.tree,'review');
  const remote=process.env.PI_COFFEE_REMOTE_P0==='1';
  const runtime=await runtimeDigest(remote);
+ const requireRemote=remote&&result.risk==='complete';
  const identity={commit:result.commit,tree:result.tree,sourceFingerprint:result.sourceFingerprint};
  const inputs={...identity,version:result.version,risk:result.risk,planSha256:result.planSha256,
   node:result.node,reviewSha256:result.reviewSha256,runtime};
@@ -70,6 +101,7 @@ export async function acceptanceProgress({file,archive,repo,reviewFile,receipt,p
   check(sha256(await regular(resolve(reviewFile)))===result.reviewSha256,'review');
  };
  let prefix=Buffer.alloc(0),checkpoint;
+ result.stepLogs=[];
  if(archive){
   const raw=await regular(receipt),prior=JSON.parse(raw);
   const {resumeSeal,...record}=prior;
@@ -96,7 +128,9 @@ export async function acceptanceProgress({file,archive,repo,reviewFile,receipt,p
    check(Number.isSafeInteger(checkpoint.bytes)&&checkpoint.bytes>0&&checkpoint.bytes<=log.length,'log_boundary');
    prefix=log.subarray(0,checkpoint.bytes);
    check(sha256(prefix)===checkpoint.logSha256,'prefix_log');
-   if(remote)remoteRuns(prefix);
+   if(requireRemote)remoteRuns(prefix);
+   result.stepLogs=prior.stepLogs;
+   verifyStepLogs({steps:completed,stepLogs:result.stepLogs},prefix);
    const current=await inventory(repo);
    for(const key of ['artifacts','dependencies'])check(current[key]===checkpoint[key],key);
   }
@@ -119,12 +153,14 @@ export async function acceptanceProgress({file,archive,repo,reviewFile,receipt,p
  }catch(e){await output.close();throw e;}
  return {
   output,
-  async passed(){
+  async passed(choice={}){
+   const log=await regular(file);
+   const start=result.stepLogs.at(-1)?.end??0;
+   result.stepLogs.push({name:result.steps.at(-1).name,...choice,start,end:log.length,sha256:sha256(log.subarray(start))});
    if(result.steps.length===plan.steps.length)return;
    await unchanged();
-   const log=await regular(file);
    if(checkpoint)check(sha256(log.subarray(0,checkpoint.bytes))===checkpoint.logSha256,'prefix_log');
-   if(remote)remoteRuns(log);
+   if(requireRemote)remoteRuns(log);
    checkpoint={count:result.steps.length,bytes:log.length,logSha256:sha256(log),...await inventory(repo)};
   },
   async finish(){
@@ -133,12 +169,13 @@ export async function acceptanceProgress({file,archive,repo,reviewFile,receipt,p
    if(checkpoint)check(sha256(log.subarray(0,checkpoint.bytes))===checkpoint.logSha256,'prefix_log');
    result.fullLogSha256=sha256(log);
    if(result.status==='passed'){
+    verifyStepLogs(result,log);
     await unchanged();
     if(checkpoint){
      check(hash(result.artifacts)===checkpoint.artifacts,'artifacts');
      check(hash(result.dependencies)===checkpoint.dependencies,'dependencies');
     }
-    if(remote)remoteRuns(log);
+    if(requireRemote)remoteRuns(log);
    }else{
     if(checkpoint)result.checkpoint=checkpoint;
     result.resumeSeal=hash(result);

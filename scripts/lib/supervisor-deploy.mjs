@@ -43,6 +43,8 @@ function unchanged(before,after){
   before.web.status.web?.activeDigest===after.web.status.web?.activeDigest;
 }
 
+const browserMember=browser=>({id:'browser',digest:browser.id,version:browser.version});
+
 function actualRoles({actual,host,web}){
  const identity=(row,generation)=>({version:row.version,commit:row.commit,generation});
  return {browser:identity(web.status.browserIdentity,web.status.current.generation),
@@ -99,7 +101,7 @@ async function reconcileBrowser({config,service,deadline,request,operation,priva
   const {localRolesAccepted}=await import('./supervisor-bootstrap.mjs');
   if(!await localRolesAccepted(config,service,final.actual,deadline))return;
  }
- return {phase:'succeeded',step:'signed',effective:true,generation:current.generation,actualRoles:actualRoles(final),
+ return {phase:'succeeded',step:'signed',member:browserMember(browser),effective:true,generation:current.generation,actualRoles:actualRoles(final),
   version:browser.version,commit:browser.commit,...(side==='active'?{rollback:'verified'}:{})};
 }
 
@@ -162,7 +164,7 @@ export async function switchBrowser(context,plan){
   const {acceptLocalRoles}=await import('./supervisor-bootstrap.mjs');
   await acceptLocalRoles(config,service,deadline,authorize);
  }
- return {phase:'succeeded',intent:null,step:'signed',actualRoles:actualRoles(final),
+ return {phase:'succeeded',intent:null,step:'signed',member:browserMember(browser),actualRoles:actualRoles(final),
   ...(plan.side==='active'?{rollback:'verified'}:{})};
 }
 

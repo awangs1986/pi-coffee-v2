@@ -1,11 +1,8 @@
 import {it,expect} from 'vitest';
-import {readFile,writeFile,mkdir,rm} from 'node:fs/promises';
+import {mkdir,rm} from 'node:fs/promises';
 import {join} from 'node:path';
-import {randomUUID} from 'node:crypto';
-import {execFileSync} from 'node:child_process';
-import {codexFixture} from './codex-recovery-fixture.js';
-import {CodexNativeRecoveryAdapter,codexStore} from '../src/host/codex-recovery.js';
-import {Workspaces} from '../src/host/workspaces.js';
+import {codexFixture, secondCodexAccount} from './codex-recovery-fixture.js';
+import {codexStore} from '../src/host/codex-recovery.js';
 import {BackupCoordinator} from '../src/host/backup.js';
 import {GroupedRecoveryAdapter} from '../src/host/grouped-recovery.js';
 import {BackupRepository} from '../src/host/backup-repository.js';
@@ -16,12 +13,7 @@ import {PersonalRecoveryCollection} from '../src/host/personal-recovery-collecti
 it.skipIf(!process.env.PI_COFFEE_TEST_RESTIC)('restores two accounts when their shared Codex database is entirely missing',async()=>{
  const f=await codexFixture({personalConfiguration:true});
  try{
-  const bob=new Workspaces(join(f.root,'bob','projects'));await bob.createChatConversation('bob-task','codex');const bobId=randomUUID();await bob.setNativeBinding('bob-task',{state:'bound',id:bobId});const bobTask=(await bob.lookup('bob-task'))!;
-  const rollout=f.rollout.replace(f.id,bobId);await writeFile(rollout,(await readFile(f.rollout,'utf8')).replaceAll(f.id,bobId).replaceAll(f.task.cwd,bobTask.cwd));
-  execFileSync('/usr/bin/python3',['-c',`import sqlite3,sys
-c=sqlite3.connect(sys.argv[1]);c.execute('INSERT INTO threads(id,rollout_path,created_at,updated_at,source,model_provider,cwd,title,sandbox_policy,approval_mode,cli_version,history_mode) VALUES (?,?,1,1,?,?,?,?,?,?,?,?)',(sys.argv[2],sys.argv[3],'cli','fixture',sys.argv[4],'Bob','{"type":"read-only"}','never','0.159.1','paginated'));c.commit();c.close()
-`,join(f.sql,'state_5.sqlite'),bobId,rollout,bobTask.cwd]);
-  const bobAdapter=new CodexNativeRecoveryAdapter({scope:'bob',workspaces:bob,codexHome:f.home,sqliteHome:f.sql,cliVersion:'0.159.1',restoreConfiguration:true,fence:f.fence,sourceCustody:async()=>({known:true})});
+  const {bob,bobId,bobTask,rollout,bobAdapter}=await secondCodexAccount(f);
   const coordinator=new BackupCoordinator({root:join(f.root,'group-checkpoints'),adapter:new GroupedRecoveryAdapter({groupId:'shared-codex',fence:f.fence,inventory:async()=>[{scope:'alice',taskId:f.task.id,engine:'codex'},{scope:'bob',taskId:bobTask.id,engine:'codex'}],resolve:(scope,id)=>scope==='alice'?f.adapter.resolve(scope,id):bobAdapter.resolve(scope,id)})});
   expect(await coordinator.capture('alice',f.task.id,'codex')).toMatchObject({state:'protected'});
   const disk=join(f.root,'disk');await mkdir(disk,{mode:0o700});const repository=new BackupRepository({root:join(f.root,'repository'),coordinator});await repository.configure({destination:disk,binary:process.env.PI_COFFEE_TEST_RESTIC!});await repository.verifyRecoveryPackage(await repository.exportRecoveryPackage());

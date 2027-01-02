@@ -36,8 +36,9 @@ export function mishuEyeIcon(watched = false) {
 
 // The menu creates a Chat. The command nominates the current window only
 // when the account has no secretary yet. Both edit one confirmed roster.
-export function initMishuRoster({overlay, dialogs, request, onRead, onSaved}) {
+export function initMishuRoster({overlay, dialogs, scope, request, onRead, onSaved}) {
   const body = overlay.querySelector('.mishu-setup-body');
+  const projects = overlay.querySelector('.mishu-projects');
   const wechat = overlay.querySelector('.mishu-wechat');
   const status = overlay.querySelector('[role="status"]');
   const cancel = overlay.querySelector('#mishu-roster-cancel');
@@ -52,7 +53,7 @@ export function initMishuRoster({overlay, dialogs, request, onRead, onSaved}) {
   const previous = pages.querySelector('#mishu-previous');
   const next = pages.querySelector('#mishu-next');
   let page = 0;
-  let controller, roster, fromId;
+  let controller, roster, fromId, owner;
 
   function showPage(index) {
     page = index;
@@ -79,13 +80,16 @@ export function initMishuRoster({overlay, dialogs, request, onRead, onSaved}) {
     cancel.disabled = false;
     dialogs.hide(overlay);
     body.replaceChildren();
+    projects?.replaceChildren();
+    if (projects) projects.hidden=true;
     wechat?.replaceChildren();
     status.textContent = '';
   }
   cancel.addEventListener('click', close);
 
   const selection = () => [...body.querySelectorAll('input:checked')].map(input => input.value);
-  const call = (input, signal) => request(input, AbortSignal.any([signal, AbortSignal.timeout(20000)]));
+  // A late status lookup belongs to the page that opened the roster.
+  const call = (input, signal) => request(input, AbortSignal.any([signal, AbortSignal.timeout(20000)]), owner);
   async function commit(submission, signal) {
     try {
       return await call(submission, signal);
@@ -151,10 +155,11 @@ export function initMishuRoster({overlay, dialogs, request, onRead, onSaved}) {
   }
   function updateSelection() {
     const count = selection().length;
-    save.disabled = !roster || (!roster.secretaryId && !count);
+    save.disabled = !roster || (!roster.secretaryId && !count && !roster.projects);
     const hint = fromId && !roster.secretaryId ? '确定后，当前对话将成为置顶秘书 MISHU。' :
       '勾选后，MISHU 可在你询问时查阅进展。';
-    status.textContent = !roster.candidates.length ? '暂无可关注的对话。' :
+    status.textContent = !roster.candidates.length ? (roster.projects && !roster.secretaryId ?
+      '确定后即可登记目标，无须先选择对话。' : '暂无可关注的对话。') :
       '已选 ' + count + ' / 10。' + hint + (count === 10 ? '如需更换，请先取消一项。' : '');
   }
   body.addEventListener('change', event => {
@@ -189,6 +194,7 @@ export function initMishuRoster({overlay, dialogs, request, onRead, onSaved}) {
 
   async function open(origin) {
     if (controller) return;
+    owner = scope?.();
     fromId = origin;
     controller = new AbortController();
     const {signal} = controller;
@@ -203,7 +209,11 @@ export function initMishuRoster({overlay, dialogs, request, onRead, onSaved}) {
       roster = data;
       pending.hidden = !roster.memoryChoices?.length;
       onRead(roster);
-      if (roster.secretaryId && wechat) wechatPanel(wechat,request,roster.secretaryId,signal);
+      if (projects && roster.projects && roster.secretaryId) {
+        projects.hidden=false;
+        projectPanel(projects,roster,call,signal);
+      }
+      if (roster.secretaryId && wechat) wechatPanel(wechat,call,roster.secretaryId,signal);
       for (const task of roster.candidates) {
         const row = document.createElement('div');
         row.className = 'mishu-contact';
@@ -245,4 +255,110 @@ export function initMishuRoster({overlay, dialogs, request, onRead, onSaved}) {
     }
   }
   return {open, close};
+}
+
+function projectPanel(container,roster,call,signal) {
+  const panel=document.createElement('details');
+  const add=(tag,text,parent=panel)=>{
+    const node=document.createElement(tag);
+    node.textContent=text;
+    parent.append(node);
+    return node;
+  };
+  add('summary','任务目标');
+  const input=add('textarea','');
+  input.placeholder='第一行写目标。需要派工时，每行写“交给对话名：具体任务”，登记后再确认。';
+  input.setAttribute('aria-label','任务目标');
+  input.maxLength=4000;
+  const submit=add('button','登记目标');
+  submit.type='button';
+  submit.className='btn';
+  const feedback=add('p','');
+  feedback.setAttribute('role','status');
+  const list=add('div','');
+  const render=goal=>{
+    const row=add('article','',list);
+    const label=state=>({registered:'已登记',not_sent:'尚未派发',reserved:'已登记',held:'待核实',unavailable:'授权或绑定待核实',
+      accepted:'已接收',queued:'排队中',running:'执行中',waiting:'等待确认',blocked:'受阻',failed:'失败',cancelled:'已取消',
+      uncertain:'结果未知',settled:'轮次结束',unverified:'待核实结果',completed:'执行完成'})[state]??'待核实';
+    add('strong',goal.text??'目标暂不可用',row);
+    add('small',label(goal.state)+' · '+goal.operationId,row);
+    for (const task of goal.tasks??[]) {
+      const detail=add('details','',row);
+      add('summary',task.engine+' · '+task.id+' · '+label(task.state),detail);
+      add('small','会话 '+task.session+' · '+(task.assignment??task.requestId),detail);
+      for (const step of task.timeline??[]) add('div',new Date(step.at).toLocaleString()+' · '+label(step.kind),detail);
+      if (task.result && task.result==='/api/conversations/'+encodeURIComponent(task.id)+'/commands?requestId='+encodeURIComponent(task.assignment)) {
+        const link=add('a','核对原号回执',detail);
+        link.href=task.result;
+        link.target='_blank';
+        link.rel='noopener';
+      }
+    }
+    if (goal.tasks?.length) {
+      const note=add('span','',row);
+      note.setAttribute('role','status');
+      const update=async(action,button)=>{
+        if(button.disabled)return;
+        const controls=row.querySelectorAll('button');
+        for(const control of controls)control.disabled=true;
+        try{
+          const current=await call({action,operationId:goal.operationId,
+            ...(action==='dispatchGoal'&&{expectedRevision:goal.revision})},signal);
+          if(signal.aborted)return;
+          if(current.operationId!==goal.operationId)throw Error();
+          row.replaceWith(render(current));
+        }catch{
+          if(!signal.aborted){
+            note.textContent='派工结果待核实，请按原号查询。';
+            read.disabled=false;
+          }
+        }
+      };
+      const read=add('button','按原号查询',row);
+      read.type='button';
+      read.onclick=()=>update('goalStatus',read);
+      if (goal.revision===roster.revision && goal.tasks.some(t=>t.state==='not_sent') &&
+          goal.tasks.every(t=>['completed','not_sent'].includes(t.state))) {
+        const send=add('button','确认派发未发送的任务',row);
+        send.type='button';
+        send.onclick=()=>update('dispatchGoal',send);
+      }
+    }
+    return row;
+  };
+  for (const goal of roster.goals) render(goal);
+  let pending;
+  submit.onclick=async()=>{
+    if(submit.disabled || !input.value.trim()) return;
+    const operationId=pending??randomId();
+    input.disabled=submit.disabled=true;
+    feedback.textContent='正在核对目标…';
+    try{
+      let result;
+      if (!pending) {
+        try {result=await call({action:'submitGoal',operationId,expectedRevision:roster.revision,text:input.value},signal);}
+        catch(error) {
+          if (signal.aborted) return;
+          if (error.status===409) {input.disabled=false;feedback.textContent='目标未确认，请重新打开核对名单和目标。';return;}
+        }
+      }
+      result??=await call({action:'goalStatus',operationId},signal);
+      if (signal.aborted) return;
+      if (result.operationId!==operationId || result.text!==input.value) throw Error();
+      list.prepend(render(result));
+      pending=undefined;
+      input.value='';
+      input.disabled=false;
+      submit.textContent='登记目标';
+      feedback.textContent='';
+    }catch{
+      if (!signal.aborted) {
+        pending=operationId;
+        submit.textContent='按原号查询';
+        feedback.textContent='登记结果待核实 · '+operationId;
+      }
+    }finally{if(!signal.aborted)submit.disabled=false;}
+  };
+  container.replaceChildren(panel);
 }

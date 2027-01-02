@@ -467,7 +467,7 @@ it.each([true,false])('uploads scoped attachments and refreshes expired grants (
   // 1. Existing task with authenticated hashed scope (`scope !== activeId`), unreachable direct URL -> same-origin fallback, and expired 401 token -> auto-refresh
   app.sockets.at(-1).receive({type:'transfer',sessionId:'task-1',scope:'hashed-user-scope-task-1',url:'http://unreachable.vm:53317',token:'stale-tok',maxFileBytes:10_000_000,maxBatchBytes:50_000_000});
   vi.stubGlobal('FileReader',class{result='data:image/png;base64,aGVsbG8=';onload:any;readAsDataURL(){queueMicrotask(()=>this.onload());}});
-  vi.stubGlobal('Image',class{width=10;height=10;onload:any;set src(_v:string){queueMicrotask(()=>this.onload());}});
+  vi.stubGlobal('Image',class{width=10;height=10;naturalWidth=10;naturalHeight=10;onload:any;set src(_v:string){queueMicrotask(()=>this.onload());}});
   const file1=new File(['spec'],'paste.png',{type:'image/png'});
   Object.defineProperty(file1,'arrayBuffer',{value:async()=>new ArrayBuffer(4)});
   const input=q<HTMLInputElement>('#file');

@@ -22,6 +22,22 @@ export function codexStore<T=CodexStoreSnapshot>(request:unknown,transport?:{pub
  child.stdout!.on('data',chunk=>{bytes+=chunk.length;if(bytes>65*1024*1024){refused=true;child.kill('SIGKILL');return;}pending+=String(chunk);let newline;while((newline=pending.indexOf('\n'))>=0){const line=pending.slice(0,newline);pending=pending.slice(newline+1);try{const value=JSON.parse(line);if(value.event==='committed'){void Promise.resolve(transport?.onDatabaseCommit?.(String(value.database))).then(()=>child.stdin!.write('continue\n'),()=>{refused=true;child.kill('SIGKILL');});}else result=value;}catch{refused=true;child.kill('SIGKILL');}}});
  child.once('error',()=>{clearTimeout(timer);fail(new BackupError('native_store_refused','Native Codex store refused'));});child.once('close',code=>{clearTimeout(timer);if(code===0&&!refused&&result)ok(result);else{const value=error.trim();fail(new BackupError(/^[a-z_]{1,64}$/.test(value)?value:'native_store_refused','Native Codex store refused'));}});child.stdin!.on('error',()=>undefined);child.stdin!.write(JSON.stringify(request)+'\n');
 });}
+// Scope the logical SQLite read to the exact writer cut. Per-member native
+// ownership and lineage checks still run. A different lease cannot reuse it.
+const snapshots=new WeakMap<CaptureLease,Map<string,Promise<{snapshot:CodexStoreSnapshot;bytes:Buffer}>>>();
+function readSnapshot(lease:CaptureLease,o:CodexRecoveryOptions){
+ const request={operation:'snapshot',cliVersion:o.cliVersion,home:resolve(o.codexHome),sqliteHome:o.sqliteHome,environmentSqliteHome:o.environmentSqliteHome};
+ const key=JSON.stringify(request);
+ let cut=snapshots.get(lease);
+ if(!cut){cut=new Map();snapshots.set(lease,cut);}
+ let result=cut.get(key);
+ if(!result){
+  result=codexStore(request).then(snapshot=>({snapshot,bytes:Buffer.from(JSON.stringify(snapshot))}));
+  cut.set(key,result);
+ }
+ return result;
+}
+
 export class CodexNativeRecoveryAdapter implements NativeRecoveryAdapter {
  get version(){return codexFormat(this.options.cliVersion)?.adapter??'codex-unqualified';}
  constructor(readonly options:CodexRecoveryOptions){}
@@ -43,7 +59,7 @@ export class CodexNativeRecoveryAdapter implements NativeRecoveryAdapter {
  }
  private async materialize(scope:string,task:Conversation,lease:CaptureLease,history?:NativeBindingHistory):Promise<NativeRecoveryGroup>{
   const o=this.options,taskId=task.id;await o.workspaces.file(taskId,'');lease.assertValid();
-  const snapshot=await codexStore({operation:'snapshot',cliVersion:o.cliVersion,home:resolve(o.codexHome),sqliteHome:o.sqliteHome,environmentSqliteHome:o.environmentSqliteHome});lease.assertValid();let sources:RecoverySource[];let fingerprint:string;
+  const {snapshot,bytes}=await readSnapshot(lease,o);lease.assertValid();let sources:RecoverySource[];let fingerprint:string;
    const rollouts=await discoverRollouts(snapshot.nativeHome),byId=new Map<string,{path:string;meta:Record<string,any>}>();
    for(const path of rollouts){const raw=await readFile(path,'utf8'),row=JSON.parse(raw.split('\n')[0]);if(row.type!=='session_meta'||typeof row.payload?.id!=='string'||byId.has(row.payload.id))throw new BackupError('closure_incomplete','Unknown Codex graph');byId.set(row.payload.id,{path,meta:row.payload});}
    const required=new Set(history?history.bindings.codex:[task.nativeBinding!.id!,...task.retainedNativeIds??[],...task.takeoverSegments?.flatMap(s=>s.nativeId?[s.nativeId]:[])??[]]),selected=new Set<string>(),pending=[...required],visiting=new Set<string>();
@@ -53,7 +69,7 @@ export class CodexNativeRecoveryAdapter implements NativeRecoveryAdapter {
    for(const edge of state.thread_spawn_edges??[])if(selected.has(String(edge.parent_thread_id))!==selected.has(String(edge.child_thread_id)))throw new BackupError('closure_incomplete','Native spawn dependency outside task');
    if((state.thread_attachments??[]).some(row=>selected.has(String(row.thread_id))))throw new BackupError('closure_incomplete','Attachment resource mapping is not qualified');
    const all=await o.workspaces.list(),ownedIds=new Set<string>();for(const owner of all.conversations){const candidates=[...(owner.engine==='codex'&&owner.nativeBinding?.id?[owner.nativeBinding.id]:[]),...owner.retainedNativeIds??[],...owner.retainedNativeBindings?.filter(binding=>binding.engine==='codex').map(binding=>binding.nativeId)??[],...owner.takeoverSegments?.filter(segment=>segment.from==='codex').flatMap(segment=>segment.nativeId?[segment.nativeId]:[])??[]];for(const id of candidates){const native=byId.get(id);if(native&&typeof native.meta.cwd==='string'&&await o.workspaces.recoveryOwnsNativeCwd(native.meta.cwd)&&state.threads.some(row=>row.id===id&&row.rollout_path===native.path))ownedIds.add(id);}}if((snapshot.databases['memories_1.sqlite']?.tables.stage1_outputs??[]).some(row=>!ownedIds.has(String(row.thread_id))))throw new BackupError('closure_incomplete','Shared memory has an unmapped native owner');const project=all.projects.find(p=>p.id===task.projectId);
-   sources=[{id:'registry',recoveryKey:'registry',role:'registry',data:Buffer.from(JSON.stringify({schemaVersion:1,scope,conversation:task,project}))},{id:'workspace',recoveryKey:'workspace',role:'workspace',path:task.cwd},{id:'task-data',recoveryKey:'task-data',role:'task-data',path:task.taskRoot??task.cwd},{id:'codex-group',recoveryKey:'codex/group-v1',role:'native',data:Buffer.from(JSON.stringify(snapshot))}];
+   sources=[{id:'registry',recoveryKey:'registry',role:'registry',data:Buffer.from(JSON.stringify({schemaVersion:1,scope,conversation:task,project}))},{id:'workspace',recoveryKey:'workspace',role:'workspace',path:task.cwd},{id:'task-data',recoveryKey:'task-data',role:'task-data',path:task.taskRoot??task.cwd},{id:'codex-group',recoveryKey:'codex/group-v1',role:'native',data:bytes}];
    for(const id of selected)sources.push({id:'codex-'+sha(id).slice(0,24),recoveryKey:'codex/rollout/'+id,role:'native',path:byId.get(id)!.path});
    for(const name of ['session_index.jsonl','history.jsonl','memories','skills','prompts','AGENTS.md','config.toml',...(o.restoreConfiguration?['auth.json']:[])])if(await present(join(snapshot.nativeHome,name)))sources.push({id:'codex-resource-'+sha(name).slice(0,16),recoveryKey:'codex/resource/'+name,role:'native',path:join(snapshot.nativeHome,name)});
    fingerprint=await sourceFingerprint(snapshot.nativeHome,snapshot.sqliteHome);lease.assertValid();

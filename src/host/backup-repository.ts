@@ -17,7 +17,7 @@ interface DestinationIdentity {path:string;dev:number;ino:number;uid:number;moun
 interface RepositoryConfig {schema:1;binary:string;destination:DestinationIdentity;repository?:DestinationIdentity;repositoryId:string;keyId:string;enabled:boolean;exported:boolean;passwordName?:string;retiredKeys?:{id:string;passwordName:string}[];}
 export interface BackupSelection {scope:string;taskId:string;expectedCheckpointId?:string;}
 export interface RepositoryPoint extends BackupSelection {checkpointId:string;captureAt:string;engine:string;manifestSha256:string;}
-export interface RepositoryJob {kind?:'service';schema:1;id:string;state:'running'|'succeeded'|'failed';startedAt:string;finishedAt?:string;selection:BackupSelection[];points:RepositoryPoint[];snapshotId?:string;dataBlobs?:number;verification:'none'|'repository-read';errorCode?:string;retiredAt?:string;retentionId?:string;}
+export interface RepositoryJob {kind?:'service';schema:1;id:string;state:'running'|'succeeded'|'failed';startedAt:string;finishedAt?:string;selection:BackupSelection[];points:RepositoryPoint[];snapshotId?:string;dataBlobs?:number;verification:'none'|'repository-read'|'snapshot-read';errorCode?:string;retiredAt?:string;retentionId?:string;}
 interface RecoveryPackage {schema:1;backend:typeof RESTIC_PIN;repositoryId:string;keyId:string;password:string;repository:{path:string;identity:DestinationIdentity};recoveryInstructions:string[];}
 const idPattern=/^[0-9a-f-]{36}$/;
 const fail=(code:string)=>new BackupError(code,({offline_copy_required:'Export and independently verify the offline recovery copy before enabling backup',destination_unavailable:'Configured backup destination is unavailable',destination_changed:'Configured backup destination identity changed',repository_busy:'Another backup repository operation owns the lock',backend_untrusted:'Restic executable does not match the reviewed pin',checkpoint_unavailable:'No intact sealed checkpoint is available',recovery_verification_failed:'Offline recovery copy could not decrypt this repository',repository_failed:'Backup repository operation failed; previous successful points retained'} as Record<string,string>)[code]??'Backup repository operation refused');
@@ -196,6 +196,21 @@ export class BackupRepository {
  async jobs():Promise<RepositoryJob[]>{await this.initialize();const jobs:RepositoryJob[]=[];for(const name of await readdir(join(this.root,'jobs'))){if(!/^[0-9a-f-]{36}\.json$/.test(name))continue;try{const job=JSON.parse(await privateText(join(this.root,'jobs',name),32*1024*1024));if(job.schema===1&&Array.isArray(job.points))jobs.push(job);}catch{/* Corrupt journal never becomes success. */}}return jobs.sort((a,b)=>b.startedAt.localeCompare(a.startedAt)||b.id.localeCompare(a.id));}
  async recoveryPoints(scope:string,query:RecoveryPointQuery={}){return recoveryPointPage(await this.jobs(),scope,query);}
  async recoveryJob(jobId:string,scope?:string):Promise<RepositoryJob|undefined>{await this.initialize();if(!idPattern.test(jobId))throw fail('invalid_recovery_job');let job:RepositoryJob;try{job=JSON.parse(await privateText(join(this.root,'jobs',jobId+'.json'),32*1024*1024));}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw error;}if(job.schema!==1||job.id!==jobId||job.state!=='succeeded'||job.verification!=='repository-read'||job.retiredAt||!Array.isArray(job.points)||!Array.isArray(job.selection)||!job.snapshotId)return undefined;if(scope===undefined)return job;const points=job.points.filter(point=>point.scope===scope);return points.length?{...job,points,selection:job.selection.filter(item=>item.scope===scope)}:undefined;}
+ /** Read the already verified job on the original destination. No snapshot,
+  * restore, retention, password export or repository write is requested. */
+ async releasePoint(jobId:string,scope:string,watch:(path:string)=>void){
+  if(!idPattern.test(jobId))throw fail('invalid_recovery_job');
+  watch(join(this.root,'config.json'));
+  watch(join(this.root,'jobs',jobId+'.json'));
+  const config=await this.config();
+  if(!config.enabled||!config.repository)throw fail('destination_unavailable');
+  watch(config.destination.path);
+  watch(config.repository.path);
+  await this.destination(config);
+  if(JSON.stringify(await identify(config.repository.path))!==JSON.stringify(config.repository))throw fail('destination_changed');
+  await capacity(config.destination.path,0);
+  return this.recoveryJob(jobId,scope);
+ }
  async status(scope:string){
   let config:RepositoryConfig|undefined;try{config=await this.config();}catch{/* No key/path details in status. */}
   const jobs=(await this.jobs()).filter(job=>job.selection?.some(item=>item.scope===scope)||job.points.some(point=>point.scope===scope)).map(job=>({...job,selection:job.selection?.filter(item=>item.scope===scope)??[],points:job.points.filter(point=>point.scope===scope)}));

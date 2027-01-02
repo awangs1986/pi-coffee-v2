@@ -254,3 +254,26 @@ it('distinguishes a slow display RPC from waiting for a permit and frees the set
  expect(await result).toMatchObject({message:'history_read_busy',pressure:'slow_read',retryAfterMs:1000});
  expect((await pager(scope,async()=>page('next')).page('compact')).entries).toEqual(displayed('next'));
 });
+
+it('pins the window across an in-flight read and a native continuation but coalesces like readers',async()=>{
+ const wait=gate(),entries=Array.from({length:4},(_,i)=>({id:'m'+i,kind:'assistant' as const,text:String(i)}));
+ let size=4;
+ const getHistoryPage=vi.fn(async(cursor?:string)=>{
+  if(!cursor)await wait.ready;
+  return {entries,leafId:'m3',coverage:'recent' as const,olderCursor:cursor?null:'before'};
+ });
+ const reader=new RecentHistoryPager({getHistoryPage,getHistoryBinding:()=> 'one'} as unknown as AgentSession,
+  Symbol(),()=>0,()=>size);
+ pagers.push(reader);
+ const old=reader.page('compact');
+ size=2;
+ const next=reader.page('compact'),twin=reader.page('compact');
+ wait.release();
+ const [a,b,c]=await Promise.all([old,next,twin]);
+ expect(a.entries).toHaveLength(4);
+ expect(b.entries).toHaveLength(2);
+ expect(b).toEqual(c);
+ expect(getHistoryPage).toHaveBeenCalledTimes(2);
+ expect((await reader.page('compact',a.olderCursor!)).entries).toHaveLength(4);
+ expect(getHistoryPage).toHaveBeenCalledTimes(3);
+});

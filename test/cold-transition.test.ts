@@ -261,7 +261,7 @@ it('rejects a change in the independent recovery proof before stopping the origi
  const gate=new MaintenanceGate(file);
  gate.publish({operationId:'init',generation:1,scope:'host',phase:'ready',observedAt:1,deadline:1});
  const before='1'.repeat(40),target='2'.repeat(40),stop=vi.fn(),select=vi.fn();
- const evidence={before,target,checkpoint:'a'.repeat(64),exercise:'b'.repeat(64),passed:true,protected:true,format:1};
+ const evidence={before,target,operationId:'go',planSha256:'f'.repeat(64),expiresAt:Date.now()+60000,checkpoint:'a'.repeat(64),exercise:'b'.repeat(64),passed:true,protected:true,format:1};
  const data={from:{write:1,read:[1,2]},to:{write:2,read:[1,2]},rollback:{write:1,read:[1,2]}};
  let changed=false;
  try{
@@ -284,4 +284,48 @@ it('keeps incompatible rollback readers out of the automatic maintenance path',a
  const data={from:old,to:next,rollback:old};
  expect(migrationPreview(data)).toMatchObject({state:'separate_migration',recoveryRequired:true});
  await expect(recoveryGuard(data,{},async()=>({passed:true}))).rejects.toThrow('backup');
+});
+
+it('binds format-change recovery proof to the original format, operation and lifetime',async()=>{
+ const {recoveryGuard}=await import('../scripts/lib/migration-protection.mjs');
+ const old={read:[1,2],write:1},next={read:[1,2],write:2};
+ const data={from:old,to:next,rollback:old},op={operationId:'change',before:'a'.repeat(40),target:'b'.repeat(40)};
+ const original={...op,format:1,protected:true,passed:true,checkpoint:'1'.repeat(64),exercise:'2'.repeat(64),
+  planSha256:'f'.repeat(64),expiresAt:Date.now()+60000};
+ for(const fault of [{format:2},{operationId:'another'},{expiresAt:Date.now()-1},{expiresAt:'Infinity'}]){
+  await expect(recoveryGuard(data,op,async()=>({...original,...fault}))).rejects.toThrow('backup');
+ }
+ let current=original;
+ const verify=await recoveryGuard(data,op,async()=>current);
+ current={...original,expiresAt:original.expiresAt+60000};
+ await expect(verify()).rejects.toThrow('backup');
+});
+
+it.each(['selection','readback'])('rechecks migration protection after %s before starting or signing off',async phase=>{
+ const root=await mkdtemp(join(tmpdir(),'cold-recovery-')),file=join(root,'gate');
+ const gate=new MaintenanceGate(file);
+ gate.publish({operationId:'init',generation:1,scope:'host',phase:'ready',observedAt:1,deadline:1});
+ const before='a'.repeat(40),target='b'.repeat(40),operationId='change',deadline=Date.now()+30000;
+ const old={read:[1,2],write:1},next={read:[1,2],write:2};
+ const data={from:old,to:next,rollback:old};
+ const proof={operationId,before,target,format:1,protected:true,passed:true,checkpoint:'1'.repeat(64),
+  exercise:'2'.repeat(64),planSha256:'f'.repeat(64),expiresAt:deadline};
+ let current=before;
+ const accept=vi.fn(),start=vi.fn(async()=>true);
+ try{
+  const result=await coldTransition({root,file,op:{operationId,before,target,mode:'ordinary',deadline},adapter:{
+   authorize:async()=>true,current:async()=>current,canRecover:async()=>true,start,accept,
+   qualify:async()=>({status:'READY',commit:target,previous:before,compatible:true,data}),
+   recoveryEvidence:async()=>proof,
+   inspect:async()=>({busy:0,writes:false,devices:false,queues:queueEvidence([])}),
+   pause:async()=>true,resume:async()=>true,stop:async()=>true,quiescent:async()=>true,
+   select:async(id:string)=>{current=id;if(phase==='selection')proof.protected=false;return true;},
+   listen:async()=>true,business:async()=>true,
+   check:async()=>{proof.protected=false;return {host:current,web:true,assets:true,monitoring:true,schedulers:1,workspace:true};},
+  }});
+  expect(result).toMatchObject({outcome:'unknown',reasonCode:'backup'});
+  expect(gate.blocked()).toBe(true);
+  expect(start).toHaveBeenCalledTimes(phase==='selection'?0:1);
+  expect(accept).not.toHaveBeenCalled();
+ }finally{await rm(root,{recursive:true,force:true});}
 });

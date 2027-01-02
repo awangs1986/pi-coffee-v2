@@ -17,9 +17,9 @@ const server=createServer(async(req,res)=>{
  if(path==='/api/workspace'){
   let raw='';for await(const chunk of req)raw+=chunk;const input=raw?JSON.parse(raw):{};
   if(input.action==='conversation'){creates.push(input);const task={...input,cwd:'/synthetic/chats/'+input.id,branch:'',createdAt:new Date().toISOString(),creationState:'ready'};tasks.push(task);return reply(res,task);}
-  if(holdAuxiliary&&(!input.action||input.action==='files')){held.push(()=>reply(res,input.action?{state:'local',files:[]}:{projects:[],conversations:tasks,capabilities:{chatWorkspaces:true}}));return;}
+  if(holdAuxiliary&&(!input.action||input.action==='files')){held.push(()=>reply(res,input.action?{state:'local',files:[]}:{projects:[],conversations:tasks,capabilities:{workConnections:true,chatWorkspaces:true}}));return;}
   if(input.action)return reply(res,{state:'local',files:[]});
-  return reply(res,{projects:[],conversations:tasks,capabilities:{chatWorkspaces:true},sidebar:{showGroups:false,assignments:{},collapsed:[]}});
+  return reply(res,{projects:[],conversations:tasks,capabilities:{workConnections:true,chatWorkspaces:true},sidebar:{showGroups:false,assignments:{},collapsed:[]}});
  }
  if(path.startsWith('/api/'))return reply(res,{});
  const file=path==='/'?'index.html':path.slice(1);
@@ -57,7 +57,10 @@ try{
   const prompt=prompts.at(-1),create=creates.at(-1);
   if(prompts.length!==before+1||prompt?.model!=='gpt-6-luna'||create?.engine!=='codex'||create?.workspaceKind!=='chat'||create?.projectId)throw Error('Repository-free Luna draft was not submitted once: '+JSON.stringify({create,prompt}));
   if(!await page.locator('#sp-chat-actions').isVisible()&&await page.locator('#sp-chat-actions').evaluate(node=>node.classList.contains('hidden')))throw Error('Codex Chat clear action missing');
-  evidence.push({width,engine:create.engine,workspaceKind:create.workspaceKind,model:prompt.model,noProject:true,promptCount:1,auxiliaryRefreshDidNotBlock:true});await page.close();
+  const workHidden=await page.locator('#work-ssh-btn,#work-ssh-dialog').count()===0&&
+   await page.locator('#once-login-btn').isHidden();
+  if(!workHidden)throw Error('Chat must not expose Work login controls');
+  evidence.push({width,workHidden,engine:create.engine,workspaceKind:create.workspaceKind,model:prompt.model,noProject:true,promptCount:1,auxiliaryRefreshDidNotBlock:true});await page.close();
  }
  if(errors.length)throw Error(JSON.stringify(errors));
  const result={passed:true,evidence,errors};console.log(JSON.stringify(result));

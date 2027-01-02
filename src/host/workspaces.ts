@@ -727,11 +727,14 @@ export class Workspaces {
     const c=await this.lookup(id);const root=await this.dataRoot(id);
     return join(root,c?.taskRoot?'attachments':'inbox');
   }
-  async exportHistory(id:string,history:AgentHistory):Promise<void> {return this.backupWriterFence?this.backupWriterFence.runWriter('platform',()=>this.exportHistoryAdmitted(id,history)):this.exportHistoryAdmitted(id,history);}
-  private async exportHistoryAdmitted(id:string,history:AgentHistory) {
+  async exportHistory(id:string,history:AgentHistory,durable=false):Promise<void> {return this.backupWriterFence?this.backupWriterFence.runWriter('platform',()=>this.exportHistoryAdmitted(id,history,durable)):this.exportHistoryAdmitted(id,history,durable);}
+  private async exportHistoryAdmitted(id:string,history:AgentHistory,durable:boolean) {
     const c=await this.lookup(id);if(!c?.taskRoot || c.workspaceRemoved || c.cleanupStarted)return;
     await checkedTaskRoot(c.taskRoot);
-    await writeTaskJson(join(c.taskRoot,'history'),'conversation.json',{schemaVersion:1,role:'display-export-only',conversationId:id,engine:c.engine ?? 'pi',exportedAt:new Date().toISOString(),...history});
+    const folder=join(c.taskRoot,'history');
+    const snapshot={schemaVersion:1,role:'display-export-only',conversationId:id,engine:c.engine ?? 'pi',exportedAt:new Date().toISOString(),...history};
+    if(durable)await durableJson(join(await checkedTaskRoot(folder),'conversation.json'),snapshot);
+    else await writeTaskJson(folder,'conversation.json',snapshot);
   }
   /** Preserve typed native provenance before lifecycle records are replaced.
    * These records identify required sources; adapters still require actual
@@ -952,12 +955,12 @@ export class Workspaces {
       c.creationState='failed';c.creationError=`Creation failed; retained directory: ${cwd}. ${error instanceof Error ? error.message.slice(0,500) : 'Inspect before retrying'}`;await this.save();throw new Error(c.creationError);
     }
   },()=>this.conversationLock(id));}
-  async resolveWorkPromptLinks(id:string,text:string):Promise<string> {
-    if(!/https?:\/\//i.test(text))return text;
+  async resolveWorkPromptLinks(id:string,text:string):Promise<import("./gitea-work-links.js").FileLink[]> {
+    if(!/https?:\/\//i.test(text))return [];
     const task=await this.lookup(id);
-    if(task?.workspaceKind!=='project'||task.archived||task.workspaceRemoved)return text;
+    if(task?.workspaceKind!=='project'||task.archived||task.workspaceRemoved)return [];
     const project=this.state.projects.find(item=>item.id===task.projectId);
-    if(project?.forge!=='gitea'||!project.repoUrl)return text;
+    if(project?.forge!=='gitea'||!project.repoUrl)return [];
     const refs=new Set([task.startBranch,task.branch].filter((ref):ref is string=>Boolean(ref)));
     return resolveGiteaWorkLinks(text,project.repoUrl,refs,async path=>{
       if(!displayPath(path))return false;

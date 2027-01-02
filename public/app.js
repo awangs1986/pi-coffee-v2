@@ -20,6 +20,7 @@ import {mountOptionalSpeech} from './speech-bootstrap.js';
 import {initBackupControls} from './backup.js';
 import {storageDialog} from './storage-usage.js';
 import {CODEX_COMMANDS,parseCodexCommand} from './codex-commands.js';
+import {administratorTestDescription} from './administrator-test.js';
 import {goalSummary,initGoalControls} from './goal-controls.js';
 import {recentHistoryPanel,createRecentContent,historyRetry} from './recent-history.js';
 import {isProcessEvent,isTranscriptEvent} from './display-events.js';
@@ -36,6 +37,7 @@ import {randomId} from './ids.js';
 import {createConversationNavigation,conversationHref} from './conversation-navigation.js';
 import {ConversationDisplay} from './conversation-display.js';
 import {ConversationModels} from './conversation-models.js';
+import {balancePreviews,canPreview,encodeImage,fileProof,frameLimit,maxInlineImages,messageParts} from './inline-images.js';
 import {splitUploadedFilesText as parseUploadedFiles,uploadManifest} from './uploaded-files.js';
 const splitUploadedFilesText = text => parseUploadedFiles(text, downloadUrl);
 import {bindWorkspaceArtifactLinks} from './workspace-artifacts.js';
@@ -58,6 +60,7 @@ import {initTakeoverControls} from "./takeover-controls.js";
 import {initQueueControls} from './queue-controls.js';
 import {initRunners} from "./runners.js";
 import {initSshme,parseSshme,SSHME_COMMAND} from './sshme.js';
+import {bindOnceLogin,temporaryConnections} from './temporary-ssh.js';
 import {createRestartController,isRestart,RESTART_COMMAND} from './restart.js';
 import { initSkills } from "./skills.js";
 // PI Coffee browser shell — controller. The browser is a view: conversations,
@@ -189,12 +192,71 @@ const navigation=createConversationNavigation({onSelect:id=>applyConversationSel
 function rememberTask(id){navigation.adopt(id);if(id){sessionStorage.setItem(ACTIVE_KEY,id);localStorage.setItem(ACTIVE_KEY,id);}else{sessionStorage.removeItem(ACTIVE_KEY);localStorage.removeItem(ACTIVE_KEY);}}
 let pendingOpenId = null, queuedPrompt = null, prepareNew = false;
 const textDrafts=createComposerDrafts();
+const temporaryVault=temporaryConnections();
+let temporaryPending,onceLoginEditor;
+// Only a private form can attach a single-use login. Composer text is opaque.
+let onceLogins;
+function currentLogins(){
+  const item=onceLogins;
+  if(item&&(item.task!==activeId||item.user!==currentUser||item.epoch!==taskSelectionEpoch||
+    item.binding!==activeBindingEpoch||item.connection!==connectionEpoch))cancelTemporary();
+  return onceLogins;
+}
+function addOnceLogin(login){
+  if(!opened||!historyReady||!activeId||currentTask()?.workspaceKind!=='project'||
+     temporaryPending||queuedPrompt||workspaceState?.capabilities?.workConnections!==true)return false;
+  const targets=currentLogins()?.targets??[];
+  if(targets.length>=8||targets.some(row=>row.host.toLowerCase()===login.host.toLowerCase()&&
+    row.username===login.username&&row.port===login.port))return false;
+  onceLogins={task:activeId,user:currentUser,epoch:taskSelectionEpoch,binding:activeBindingEpoch,
+    connection:connectionEpoch,targets:[...targets,login]};
+  promptEditRevision++;
+  refreshSshRetention();
+  return true;
+}
+function refreshSshRetention(){
+  onceLoginEditor?.refresh();
+  const targets=currentLogins()?.targets??[];
+  const list=$('#work-ssh-retention');
+  list.hidden=!targets.length;
+  list.replaceChildren(...targets.map((login,i)=>{
+    const row=document.createElement('div'),notice=document.createElement('span'),button=document.createElement('button');
+    row.className='goal-status';
+    notice.textContent=login.username+'@'+login.host+':'+login.port+' · 仅下一条消息，不保存登录';
+    button.type='button';button.className='context-action';
+    button.textContent='移除';
+    if(!i){notice.id='work-ssh-notice';button.id='work-ssh-once';}
+    button.onclick=()=>{
+      if(currentLogins()?.targets!==targets)return;
+      cancelTemporary();
+      for(const other of targets)if(other!==login)addOnceLogin(other);
+      promptEditRevision++;refreshSshRetention();ui.prompt.focus();
+    };
+    row.append(notice,button);
+    return row;
+  }));
+}
+function maskConnectionFields(field) {
+  const original=field.value;
+  const safe=temporaryVault.mask(original,currentUser,activeId);
+  if(safe===original)return;
+  const cursor=Math.max(0,field.selectionEnd+safe.length-original.length);
+  field.value=safe;
+  field.setSelectionRange(cursor,cursor);
+}
+function cancelTemporary(){
+  onceLoginEditor?.reset();
+  onceLogins=undefined;
+  temporaryPending?.controller.abort();
+  temporaryPending=undefined;
+}
 const attachmentDrafts=new Map();
 const draftKey=()=>JSON.stringify([currentUser,activeId]);
 function queuedDraft(){return queuedPrompt?.sshmeDraft??queuedPrompt?.text;}
 function rememberTextDraft(){
-  const pending=queuedDraft();
-  const entered=ui.prompt.value;
+  const pending=queuedDraft()??(temporaryPending?.first&&temporaryPending.task===activeId?temporaryPending.draft:undefined);
+  // A restored draft can be edited as ordinary text, never as past authority.
+  const entered=administratorTestDescription(ui.prompt.value)??ui.prompt.value;
   textDrafts.set(activeId,pending&&pending!==entered?[pending,entered].filter(Boolean).join('\n\n'):entered);
 }
 function flushTextDraft(){rememberTextDraft();textDrafts.flush();}
@@ -252,6 +314,7 @@ function releaseAccess(allowed){
 }
 let draftFiles = [];
 const decodingFiles=new Map();
+let imageBatch;
 const imagesDecoding=()=>draftFiles.some(file=>decodingFiles.has(file));
 let draftContextPreset='272k', contextToApply=null, contextPending=null;
 let draftSpeed='standard',speedToApply=null,speedPending=null,speedTimer=null;
@@ -266,7 +329,7 @@ function restoreModelPreview(){
   modelPreview=activeId&&previewAllowed(activeId)?conversationModels.get(activeId,{engine:task?.engine,fingerprint:previewFingerprint(activeId)}):null;
 }
 function rememberModelPreview(){
-  if(opened&&activeId&&previewAllowed(activeId)&&!modelPending&&!thinkingPending&&!thinkingToApply&&!contextPending&&!contextToApply&&!speedPending&&!speedToApply)
+  if(workspaceState&&opened&&activeId&&previewAllowed(activeId)&&!modelPending&&!thinkingPending&&!thinkingToApply&&!contextPending&&!contextToApply&&!speedPending&&!speedToApply)
     conversationModels.put(activeId,models,{engine,fingerprint:previewFingerprint(activeId)});
 }
 let catalogRequest = null, draftModel = null, historyReady = false;
@@ -280,10 +343,8 @@ let previewVisible=false, visiblePreviewFingerprint, historyPrefix=[], historyTr
 const CACHE_CLEAR_KEY='pi-coffee.preview-clear.v1';
 function announceCacheClear(kind='identity'){try{localStorage.setItem(CACHE_CLEAR_KEY,`${kind}:${Date.now()}:${Math.random()}`);}catch{}}
 const previewKey=id=>JSON.stringify([currentUser,id]);
-const previewFingerprint=id=>{
-  const task=workspaceState?.conversations.find(c=>c.id===id);
-  return task?JSON.stringify([task.engine||'pi',task.nativeBinding?.id||task.nativeBinding?.requestedId||null,task.takeover?.id||null]):undefined;
-};
+const bindingFingerprint=task=>task?JSON.stringify([task.engine||'pi',task.nativeBinding?.id||task.nativeBinding?.requestedId||null,task.takeover?.id||null]):undefined;
+const previewFingerprint=id=>bindingFingerprint(workspaceState?.conversations.find(c=>c.id===id));
 function previewAllowed(id){
   const task=workspaceState?.conversations.find(c=>c.id===id);
   return !task?.archived&&!task?.workspaceRemoved&&!task?.cleanupStarted&&!workspaceState?.legacyArchived?.includes(id);
@@ -303,7 +364,7 @@ function clearPreviews(){
   clearTimeout(previewTimer);previewTimer=null;recentConversations.clear();return Promise.all([previewStore.clear(),conversationRepository.clear()]);
 }
 function rememberRecentThread(){
-  if(!activeId || !historyReady || takeoverBusy() || !previewAllowed(activeId))return;
+  if(!workspaceState || !activeId || !historyReady || takeoverBusy() || !previewAllowed(activeId))return;
   // Project source strings, never serialize the outgoing DOM or persist file-grant URLs.
   const safe=entries.slice(-40).filter(entry=>!entry.cacheOmit&&!entry.pendingRequestId).map(entry=>({kind:entry.k,name:entry.name,text:entry.k==='tool'?String(entry.result||''):String(entry.text||'')}));
   const bounded=boundedTranscriptWindow(safe);
@@ -544,8 +605,19 @@ function renderUncertainPrompts(){
     recover.onclick=()=>{
       if(item.user!==currentUser||item.task!==activeId)return;
       if(ui.prompt.value.trim()||attachments.length||draftFiles.length||uploads.length){toast('请先处理输入框中现有的内容');return;}
-      ui.prompt.value=id.startsWith('web-sshme-')&&!id.startsWith('web-sshme-continue-')?'/sshme '+splitUploadedFilesText(item.text).text:item.text;
-      attachments=item.images.slice();renderAttachments();autoGrow();refreshComposer();ui.prompt.focus();
+      const explicit=id.startsWith('web-sshme-')&&!id.startsWith('web-sshme-continue-');
+      if(item.originals){
+        // A fresh SSHME proof requires the original files, not a previous
+        // grant, a pasted manifest, or only the smaller inline previews.
+        ui.prompt.value=(explicit?'/sshme ':'')+item.originals.text;
+        attachments=item.originals.standalone.slice();
+        for(const file of item.originals.files)file.__inlineAttached=false;
+        void addFiles(item.originals.files);
+      }else{
+        ui.prompt.value=explicit?'/sshme '+splitUploadedFilesText(item.text).text:item.text;
+        attachments=item.images.slice();
+      }
+      renderAttachments();autoGrow();refreshComposer();ui.prompt.focus();
     };
     const dismiss=document.createElement('button');dismiss.type='button';dismiss.textContent='已核查，移除此提示';
     dismiss.onclick=()=>{promptOutbox.delete(id);if(item.savedFirst)persistFirstPrompts();card.remove();};card.append(recover,dismiss);
@@ -697,6 +769,10 @@ function toast(text, ms = 1800) {
   clearTimeout(toast.timer);
   toast.timer = setTimeout(() => ui.toast.classList.add('hidden'), ms);
 }
+function withBinding(frame){
+  return opened&&activeBindingEpoch&&activeId&&frame.type!=='open'
+    ?{...frame,conversationId:activeId,bindingEpoch:activeBindingEpoch}:frame;
+}
 function send(frame) {
   if(maintenanceError)return false;
   if(frame.type==='abort'){
@@ -711,12 +787,12 @@ function send(frame) {
   }
   if(frame.type==='prompt'&&frame.mode==='steer'&&activeControlEpoch)frame={...frame,controlEpoch:activeControlEpoch};
   if(frame.type==='queue_action'&&activeRecoveryGeneration)frame={...frame,recoveryGeneration:activeRecoveryGeneration};
-  if(opened&&activeBindingEpoch&&activeId&&frame.type!=='open')frame={...frame,conversationId:activeId,bindingEpoch:activeBindingEpoch};
+  frame=withBinding(frame);
   if(takeoverBusy() && !['list_sessions','get_state','get_queue'].includes(frame.type))return false;
   if (!socket || socket.readyState !== WebSocket.OPEN) return false;
   try {
     const encoded=JSON.stringify(frame);
-    if(new TextEncoder().encode(encoded).byteLength>1024*1024){toast('消息超过 1 MiB 传输上限，内容仍保留，请拆分或改为附件',6000);return false;}
+    if(new TextEncoder().encode(encoded).byteLength>frameLimit){toast('消息超过 1 MiB 传输上限，内容仍保留，请拆分或改为附件',6000);return false;}
     socket.send(encoded);return true;
   }catch{return false;}
 }
@@ -802,9 +878,17 @@ function loadDraftModels() {
 function flushFirstPrompt() {
   if (!historyReady || modelPending || thinkingPending || thinkingToApply || contextPending || contextToApply || speedPending || speedToApply || queuedPrompt === null || uploadsBusy() || uploads.some(u=>u.state==='failed')) return;
   const q=queuedPrompt;queuedPrompt=null;
+  if(q.afterUpload){
+    // XHR and the socket may complete the same upload. Consume the intent
+    // once, before asking for the association bound to the finished files.
+    if(q.afterUpload()&&!draftFiles.length&&!imagesDecoding())ui.composer.requestSubmit();
+    else toast('附件已上传，输入或连接已变化。请确认后发送。');
+    return;
+  }
   const draft=ui.prompt.value,laterImages=attachments.filter(image=>!q.images?.includes(image));
   const files=completedUploads();
-  if(submitPrompt(q.text || (files.length ? '（附件）' : '（图片）'),q.images,q.sshmeId)===false){queuedPrompt=q;restoreQueuedPrompt();}
+  if(submitPrompt(q.text || (files.length ? '（附件）' : '（图片）'),q.images,q.sshmeId,undefined,true,undefined,q.administratorTest)===false){queuedPrompt=q;restoreQueuedPrompt();}
+  else if(temporaryPending?.first)temporaryPending.laterImages=laterImages;
   else {ui.prompt.value=draft;attachments=laterImages;renderAttachments();autoGrow();refreshComposer();}
 }
 function sourceLabel(source) {
@@ -992,10 +1076,10 @@ async function switchMishuBrain(d) {
   const submission={action:'switchBrain',operationId,secretaryId:d.id,expectedRevision:d.revision,brainToken:d.brainToken,
     engine:d.engine,provider:d.model.provider,model:d.model.id};
   let result;
-  try {result=await mishuRequest(submission,AbortSignal.timeout(30000));}
+  try {result=await mishuRequest(submission,AbortSignal.timeout(30000),d.user);}
   catch(error) {
     if(error.status>=400 && error.status<500)throw error;
-    result=await mishuRequest({action:'openRoster',operationId},AbortSignal.timeout(15000));
+    result=await mishuRequest({action:'openRoster',operationId},AbortSignal.timeout(15000),d.user);
     if(result.committedRevision!==d.revision+1)throw Error('无法确认切换结果，请重新打开 MISHU 核对。');
   }
   if(d.user!==currentUser||d.id!==activeId||d.epoch!==taskSelectionEpoch)return;
@@ -2141,7 +2225,10 @@ function setStreaming(active) {
   renderSessionList();
 }
 function refreshComposer() {
-  sshmePanel?.renderSession({activeId,user:currentUser});
+  refreshSshRetention();
+  sshmePanel?.renderSession({activeId,user:currentUser,epoch:taskSelectionEpoch,connection:connectionEpoch,
+    restore:opened&&connected&&workspaceState?.capabilities?.sshmeResume===true,
+    active:workspaceState?.sshmeActive?.includes(activeId)===true});
   goalControls.availability(opened&&connected&&engine==='codex'&&!compacting&&!takeoverBusy());
   mishuControls?.updateAvailability();
   const clearChat=currentTask();
@@ -2225,6 +2312,8 @@ async function whoAmI(epoch, signal, live=false) {
     if(previousUser!==verified)serviceHealth.close();
     currentUser = verified;
     if(previousUser!==currentUser){
+      closeMishuPanels();
+      cancelTemporary();temporaryVault.clear();
       sshmePanel?.reset();
       if(!ui.pluginsModal.classList.contains('hidden'))closePlugins();
       clearRecovery();detachedAnswers.clear();maintenanceProgress.clear();
@@ -2287,7 +2376,7 @@ function revokeCachedIdentity({discardDrafts=false}={}){
   loginCoffee.reset();sidebarOrder.clear();completionReads.setScope(null);conversationRepository.setScope(null);conversationDisplay.dispose();navigation.reset();syncedView.clear();syncStatus.select(null);clearAttachmentDrafts();ui.prompt.value='';
   backupControls.close();
   storageControls.close();serviceHealth.close();
-  sshmePanel?.reset();
+  cancelTemporary();temporaryVault.clear();sshmePanel?.reset();
   opened=false;historyReady=false;connected=false;activeBindingEpoch=null;currentUser=null;completionSpeech?.scopeChanged();activeId=null;workspaceState=null;sessions=[];workspaceRequestSeq++;
   if (!ui.modal.classList.contains('hidden')) ui.modalCancel.click();
   ui.userBtn.classList.add('hidden');ui.userBtn.disabled=true;ui.userName.textContent='';
@@ -2652,6 +2741,7 @@ function socketDisconnected(ws,event) {
 
 function restoreQueuedPrompt() {
   if (queuedPrompt === null) return;
+  if(queuedPrompt.afterUpload){queuedPrompt=null;return;}
   const draft=queuedDraft();
   ui.prompt.value = [draft,ui.prompt.value!==draft?ui.prompt.value:''].filter(Boolean).join('\n\n');
   attachments = [...new Set([...(queuedPrompt.images || []),...attachments])];
@@ -2704,7 +2794,8 @@ async function openSession(id) {
       if(!isCurrent())return;
       if(preparation&&c?.id!==preparation.id)throw Error('创建结果与原任务不一致，首条消息已保留');
       textDrafts.set(activeId,'');attachmentDrafts.delete(draftKey());
-      id=c.id;activeId=id;rememberTask(id);workspaceSync=null;
+      id=c.id;
+      activeId=id;rememberTask(id);workspaceSync=null;
       if(preparation)preparation.ready=true;
       else {applyCreationSettings(settings,selectedEngine);creationRequest=null;saveCreation();}
       rememberTextDraft();
@@ -3180,7 +3271,8 @@ function desktopSummary(receipt){
     (doc?.progress==='reopened'?'上次保存的文件已落盘，重开内容已核验。':
      doc?.progress==='waiting_reopen'?'上次保存的文件已落盘，尚未核验重开内容。':'文件已独立核验。'):
     fileFailed?'上次文件核验未通过。':check==='observed'||check==='changed'?'已观察到文件，内容未核验。':'';
-  return {text:stop+result+file+screen,pending:uncertain||receipt.confirmed!==true||display==='unconfirmed'||display==='failed'||fileFailed};
+  const source=receipt.purpose==='saved'?'已保存的 SSH 连接 · ':receipt.purpose==='sshme'?'个人协助 · ':'';
+  return {text:source+stop+result+file+screen,pending:uncertain||receipt.confirmed!==true||display==='unconfirmed'||display==='failed'||fileFailed};
 }
 function renderDesktopReceipt(){
   if(!desktopReceipt)return;
@@ -3192,7 +3284,10 @@ function renderDesktopReceipt(){
   const id=receipt.operation?.operationId;
   const fileId=receipt.document?.operationId;
   const validId=value=>typeof value==='string'&&/^[a-f0-9-]{36}$/i.test(value);
-  desktopStatus.title=[validId(id)?'操作号 '+id:'',validId(fileId)&&fileId!==id?'文档操作号 '+fileId:''].filter(Boolean).join(' · ');
+  const op=receipt.operation;
+  const fact=(label,value)=>typeof value==='string'&&/^[a-z_]{1,48}$/.test(value)?label+' '+value:'';
+  desktopStatus.title=[validId(id)?'操作号 '+id:'',validId(fileId)&&fileId!==id?'文档操作号 '+fileId:'',
+    fact('阶段',op?.phase),fact('原因',op?.reason),fact('效果',op?.effect)].filter(Boolean).join(' · ');
 }
 async function refreshDesktopReceipt(force=false){
   const task=currentTask();
@@ -3713,7 +3808,8 @@ ui.pluginsClose.addEventListener('click', closePlugins);
 ui.pluginsModal.addEventListener('click', (e) => { if (e.target === ui.pluginsModal) closePlugins(); });
 
 // ---------- queue strip ----------
-const queueControls=initQueueControls({container:ui.queue,send,requestId,toast,canPromote:()=>!streaming||supports('steer')});
+const queueControls=initQueueControls({container:ui.queue,send,requestId,toast,canPromote:()=>!streaming||supports('steer'),
+  allowsEdit:text=>!text.includes('〔SSH·')});
 function renderQueue(event){queueControls.native(event);refreshComposer();}
 
 // ---------- models ----------
@@ -4002,8 +4098,6 @@ function applySlash(command) {
 }
 
 // ---------- attachments: inline images + direct file transfer ----------
-const MAX_IMAGE_BYTES = 600 * 1024;
-const INLINE_IMAGE_LIMIT = 4 * 1024 * 1024; // larger images travel as files
 const HASH_LIMIT = 32 * 1024 * 1024;         // sha256 in the browser only for files this small
 
 async function workspaceFileGrant(id){
@@ -4040,27 +4134,43 @@ async function addFiles(files) {
 }
 async function decodeDraftImages(files) {
   const epoch=taskSelectionEpoch,user=currentUser;
-  const images=opened&&!supports('images') ? [] : files.filter(file=>file.type.startsWith('image/')&&file.size<=INLINE_IMAGE_LIMIT&&!attachments.some(image=>image.file===file));
+  const images=opened&&!supports('images') ? [] : files.filter(file=>canPreview(file)&&!attachments.some(image=>image.file===file));
   for(const file of images)decodingFiles.set(file,(decodingFiles.get(file)||0)+1);
   renderAttachments();refreshComposer();
-  for(const file of images){
-    try {
-      if(epoch!==taskSelectionEpoch||user!==currentUser||!draftFiles.includes(file))continue;
-      if(attachments.length>=8){toast('最多 8 张内联图片，其余作为文件上传');continue;}
-      let encoding=imageEncodings.get(file);
-      if(!encoding){
-        encoding=encodeImage(file);imageEncodings.set(file,encoding);
-        void encoding.finally(()=>{if(imageEncodings.get(file)===encoding)imageEncodings.delete(file);}).catch(()=>{});
-      }
-      const image=await encoding;
-      if(epoch!==taskSelectionEpoch||user!==currentUser||!draftFiles.includes(file)||attachments.some(image=>image.file===file)||attachments.length>=8)continue;
-      if(!image.file)Object.defineProperty(image,'file',{value:file});
-      attachments.push(image);file.__inlineAttached=true;
-    } catch {if(epoch===taskSelectionEpoch&&user===currentUser&&draftFiles.includes(file))toast('无法解码图片，将作为原始文件发送');}
-    finally {const remaining=(decodingFiles.get(file)||0)-1;if(remaining>0)decodingFiles.set(file,remaining);else decodingFiles.delete(file);}
+  if(!images.length)return;
+  // Separate paste and file-picker events can overlap. Queue only within
+  // this selection, so a slow decode cannot block a different conversation.
+  const prior=imageBatch?.epoch===epoch&&imageBatch.user===user?imageBatch.done:undefined;
+  const batch=imageBatch={epoch,user};
+  const current=()=>epoch===taskSelectionEpoch&&user===currentUser;
+  batch.done=(async()=>{
+    if(prior)await prior;
+    for(const file of images){
+      try {
+        if(epoch!==taskSelectionEpoch||user!==currentUser||!draftFiles.includes(file))continue;
+        if(attachments.length>=maxInlineImages){toast('最多 8 张内联图片，其余作为文件上传');continue;}
+        let encoding=imageEncodings.get(file);
+        if(!encoding){
+          encoding=encodeImage(file);imageEncodings.set(file,encoding);
+          void encoding.finally(()=>{if(imageEncodings.get(file)===encoding)imageEncodings.delete(file);}).catch(()=>{});
+        }
+        const image=await encoding;
+        if(epoch!==taskSelectionEpoch||user!==currentUser||!draftFiles.includes(file)||attachments.some(image=>image.file===file)||attachments.length>=maxInlineImages)continue;
+        attachments.push(image);file.__inlineAttached=true;
+      } catch {if(epoch===taskSelectionEpoch&&user===currentUser&&draftFiles.includes(file))toast('无法解码图片，将作为原始文件发送');}
+    }
+    if(current()&&imageBatch===batch&&!queuedPrompt&&!temporaryPending&&!uploadsBusy())
+      await balancePreviews(attachments.slice(),()=>current()&&imageBatch===batch);
+  })();
+  try{await batch.done;}
+  finally{
+    for(const file of images){
+      const remaining=(decodingFiles.get(file)||0)-1;
+      if(remaining>0)decodingFiles.set(file,remaining);else decodingFiles.delete(file);
+    }
+    if(imageBatch===batch)imageBatch=undefined;
+    if(current()){renderAttachments();refreshComposer();}
   }
-  if(epoch!==taskSelectionEpoch||user!==currentUser)return;
-  renderAttachments();refreshComposer();
 }
 function currentUpload(u){return u.epoch===taskSelectionEpoch && u.user===currentUser && u.taskId===activeId && uploads.includes(u) && u.state!=='cancelled';}
 
@@ -4313,32 +4423,6 @@ function addToolDownloadLink(entry) {
   link.addEventListener('click', (e) => e.stopPropagation());
   summary.insertBefore(link, summary.querySelector('.state'));
 }
-function encodeImage(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('read failed'));
-    reader.onload = () => {
-      const dataUrl = String(reader.result);
-      const img = new Image();
-      img.onload = () => {
-        const scale = Math.min(1, 1600 / Math.max(img.width, img.height));
-        if (file.size <= MAX_IMAGE_BYTES && scale === 1) {
-          resolve({ type: 'image', mimeType: file.type, data: dataUrl.split(',')[1] });
-          return;
-        }
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.round(img.width * scale);
-        canvas.height = Math.round(img.height * scale);
-        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-        const out = canvas.toDataURL('image/jpeg', 0.85);
-        resolve({ type: 'image', mimeType: 'image/jpeg', data: out.split(',')[1] });
-      };
-      img.onerror = () => reject(new Error('decode failed'));
-      img.src = dataUrl;
-    };
-    reader.readAsDataURL(file);
-  });
-}
 function renderAttachments() {
   ui.attachments.innerHTML = '';
   const visibleQueued = [...draftFiles,...filesAwaitingTransfer].filter((f) => !f.__inlineAttached);
@@ -4430,6 +4514,9 @@ for (const type of ['dragenter', 'dragover']) document.addEventListener(type, (e
 for (const type of ['dragleave', 'drop']) document.addEventListener(type, (e) => { if (type === 'drop') { e.preventDefault(); addFiles([...(e.dataTransfer?.files || [])]); } ui.app.classList.remove('dragging'); });
 
 // ---------- composer ----------
+for(const field of [$('#sshme-request')]){
+  field.addEventListener('input',()=>maskConnectionFields(field),{capture:true});
+}
 function autoGrow() {
   rememberTextDraft();
   ui.prompt.style.height = 'auto';
@@ -4465,6 +4552,8 @@ ui.prompt.addEventListener('keydown', (event) => {
 });
 $('#composer').addEventListener('submit', (event) => {
   event.preventDefault();
+  if(onceLoginEditor?.editing()){toast('请先附加或取消本次登录。');return;}
+  if(temporaryPending){toast('正在核对临时 SSH 目标，请勿重复发送。');return;}
   if(maintenanceError){toast('发送已暂停，草稿已保留。');return;}
   if(uploads.some(u=>u.uncertain)){toast('请核对保存结果未知的附件，或移除后继续。');return;}
   const assistance=sshmeSubmission,sshmeRequestId=assistance?.requestId;
@@ -4478,7 +4567,14 @@ $('#composer').addEventListener('submit', (event) => {
   if(assistance&&((streaming&&!assistance.followUp)||compacting||pendingOpenId||draftFiles.length||filesAwaitingTransfer.length))return;
   if(imagesDecoding()){toast('正在读取图片，请稍后发送');return;}
   if(!opened && draftModelEngine() && !models){toast('正在加载模型和思考强度，请稍后发送');return;}
-  const entered = assistance?.prompt??ui.prompt.value.trim();
+  // Classify slash commands separately. Never normalize a user's Work or Chat body.
+  const rawInput=ui.prompt.value;
+  const entered=assistance?.prompt??(rawInput.trimStart().startsWith('/')?rawInput.trim():rawInput.trim()?rawInput:'');
+  const temporary=!assistance&&!!currentLogins();
+  if(!assistance&&entered.includes('〔SSH·')){toast('旧版私密占位符已失效，请移除后再发送。');return;}
+  if(temporary&&(entered.startsWith('/')||(activeId?currentTask()?.workspaceKind:$('#task-kind').value)==='chat')){
+    toast('请先移除本次登录，或在 Work 发送普通任务。');return;
+  }
   pendingSkillSend=null;
   if (/^\/setup-mishu(?:\s|$)/i.test(entered)) {
     if (!mishuRosterEnabled) return toast('当前 Host 未启用新版 MISHU');
@@ -4494,8 +4590,17 @@ $('#composer').addEventListener('submit', (event) => {
     toast('请从左上角的 MISHU 菜单选择关注的对话。');
     return;
   }
-  if(!assistance&&handleCodexSlash(entered))return;
-  const text = assistance?entered:codexSkillPrompt(entered);
+  const description=administratorTestDescription(entered);
+  if(description==='')return toast('请输入 /administrator test 和测试任务描述，请勿嵌套命令。');
+  if(description!==null){
+    if(assistance||temporary)return toast('管理员测试不能与临时登录或 SSHME 混用。');
+    if(streaming||compacting)return toast('请在当前任务结束后直接发送管理员测试命令。');
+    if((activeId?currentTask()?.workspaceKind:$('#task-kind').value)!=='project'||isSecretary())
+      return toast('管理员测试仅适用于普通 Work 对话。');
+  }
+  if(description===null&&!assistance&&handleCodexSlash(entered))return;
+  const text = description??(assistance?entered:codexSkillPrompt(entered));
+  const administratorTest=description!==null?{user:currentUser,connection:connectionEpoch}:undefined;
   if(text===null)return;
   const files = completedUploads();
   const pendingNewTaskFiles = !opened && filesAwaitingTransfer.length > 0;
@@ -4510,14 +4615,26 @@ $('#composer').addEventListener('submit', (event) => {
   const activeUploadsBusy = uploads.some((u) => u.state === 'uploading' || u.state === 'finishing') || (opened && filesAwaitingTransfer.length > 0);
   if (activeUploadsBusy || uploads.some(u=>u.state==='failed')) { toast('请等待原始附件上传成功，或移除失败附件'); return; }
   const images = attachments.slice();
-  if(!assistance&&activeId&&!entered.startsWith('/')&&sshmePanel.hasSession({activeId,user:currentUser})){
-    if(!opened||draftFiles.length||!historyReady){toast('请等待附件上传或对话同步完成');return;}
-    void sshmePanel.follow({activeId,user:currentUser,epoch:taskSelectionEpoch,connection:connectionEpoch,
-      text:entered,request:text||(files.length?'（附件）':'（图片）'),followUp:true,proof:assistanceProof(images)});
+  const follow=!assistance&&!temporary&&activeId&&!entered.startsWith('/')&&sshmePanel.hasSession({activeId,user:currentUser});
+  if(follow&&(!opened||!historyReady)){toast('请等待对话同步完成');return;}
+  if(draftFiles.length&&opened&&(follow||temporary||sshmeRequest!==null)){
+    const current=captureSelection(),revision=promptEditRevision,binding=activeBindingEpoch,recovery=activeRecoveryGeneration;
+    const editor=ui.prompt.value,wasStreaming=streaming;
+    queuedPrompt={afterUpload:()=>current()&&opened&&binding===activeBindingEpoch&&recovery===activeRecoveryGeneration&&
+      revision===promptEditRevision&&editor===ui.prompt.value&&wasStreaming===streaming&&
+      (!follow||workspaceState?.capabilities?.sshmePlainInput&&currentTask()?.workspaceKind==='project'||sshmePanel.hasSession({activeId,user:currentUser}))};
+    const pending=draftFiles;draftFiles=[];
+    void uploadFiles(pending).then(()=>flushFirstPrompt());
+    return;
+  }
+  if(follow){
+    void sshmePanel.follow({activeId,user:currentUser,epoch:taskSelectionEpoch,connection:connectionEpoch,workspaceKind:currentTask()?.workspaceKind,
+      plainInput:workspaceState?.capabilities?.sshmePlainInput===true,
+      text:entered,request:text||(files.length?'（附件）':'（图片）'),followUp:true,proof:assistanceProof(images,text||(files.length?'（附件）':'（图片）'))});
     return;
   }
   if(draftFiles.length){
-    queuedPrompt={text,images,sshmeId:sshmeRequestId};
+    queuedPrompt={text,images,sshmeId:sshmeRequestId,administratorTest};
     const pending=draftFiles;draftFiles=[];
     ui.prompt.value='';autoGrow();refreshComposer();
     void uploadFiles(pending).then(()=>flushFirstPrompt());
@@ -4527,7 +4644,7 @@ $('#composer').addEventListener('submit', (event) => {
   if (!opened) {
     // First message of a brand-new conversation: (re)use the in-flight open
     // and send once `history` confirms the Session.
-    queuedPrompt = { text, images,sshmeId:sshmeRequestId,sshmeDraft:assistance?.draft };
+    queuedPrompt = { text, images,sshmeId:sshmeRequestId,sshmeDraft:assistance?.draft,administratorTest };
     if(assistance)assistance.accepted=true;
     attachments = [];
     renderAttachments();
@@ -4538,7 +4655,7 @@ $('#composer').addEventListener('submit', (event) => {
     if (!pendingOpenId) openSession(null);
     return;
   }
-  const accepted=submitPrompt(text || (files.length ? '（附件）' : '（图片）'), images,sshmeRequestId);
+  const accepted=submitPrompt(text || (files.length ? '（附件）' : '（图片）'), images,sshmeRequestId,undefined,false,undefined,administratorTest);
   if(assistance)assistance.accepted=accepted===true;
 });
 const restartControls=createRestartController({notify:toast,scope:()=>currentUser,accepted:text=>{if(ui.prompt.value===text){ui.prompt.value='';ui.slash.classList.add('hidden');autoGrow();refreshComposer();}}});
@@ -4547,20 +4664,70 @@ $('#restart-btn')?.addEventListener('click',()=>{
   restartControls.fromMenu();
 });
 void restartControls.restore();
-function assistanceProof(images){
-  const inline=opened&&supports('images');
-  const files=completedUploads().filter(u=>!inline||!u.file?.__inlineAttached);
-  const proof=files.map(({path,size,sha256,sessionId})=>({path,size,sha256,uploadId:sessionId}));
-  return {manifest:uploadManifest(files),...(proof.length?{files:proof}:{}),
-    images:inline?(images||[]).map(({type,data,mimeType})=>({type,data,mimeType})):[]};
+function assistanceProof(images,request=ui.prompt.value.trim()){
+  const parts=messageParts(parseSshme(request)??request,images,completedUploads(),opened&&supports('images'));
+  const proof=parts.files.map(fileProof);
+  return {manifest:uploadManifest(parts.files),...(proof.length?{files:proof}:{}),
+    images:parts.images.map(({type,data,mimeType})=>({type,data,mimeType}))};
 }
 function openAssistance(request,text,images){
   const conversationId=activeId || creationRequest?.id || sshmeDraftId || randomId();if(!activeId)sshmeDraftId=conversationId;
   const workspaceKind=currentTask()?.workspaceKind??(!activeId?$('#task-kind').value:undefined);
-  void sshmePanel.open({request,conversationId,context:{activeId,workspaceKind,user:currentUser,epoch:taskSelectionEpoch,text,proof:assistanceProof(images)}});
+  void sshmePanel.open({request,conversationId,context:{activeId,workspaceKind,user:currentUser,epoch:taskSelectionEpoch,text,
+    restore:workspaceState?.capabilities?.sshmeResume===true,proof:assistanceProof(images,request)}});
 }
-function submitPrompt(text, images,sshmeId) {
+async function reserveTemporary(split,draft,images,wireText,first) {
+  const current=captureSelection(),binding=activeBindingEpoch,recovery=activeRecoveryGeneration;
+  const editor=ui.prompt.value,revision=promptEditRevision,follow=streaming;
+  const retention=workspaceState?.capabilities?.workConnections===true?split.retention:undefined;
+  const attempt={controller:new AbortController(),task:activeId,user:currentUser,draft,first};
+  const attachmentsAtSend=JSON.stringify(assistanceProof(attachments));
+  const inline=supports('images')?(images??[]).map(({type,data,mimeType})=>({type,data,mimeType})):[];
+  temporaryPending=attempt;
+  const timer=setTimeout(()=>attempt.controller.abort(),12000);
+  let sent=false;
+  try{
+    const res=await fetch('/api/runners',{method:'POST',signal:attempt.controller.signal,
+      headers:{'content-type':'application/json','x-coffee-expected-scope':encodeURIComponent(attempt.user??'')},
+      body:JSON.stringify({action:'temporary',conversationId:attempt.task,retention,targets:split.targets,text:wireText,images:inline})});
+    if(!res.ok)throw Error();
+    const ticket=await res.json();
+    if((ticket.retention!==undefined||retention==='conversation'||Array.isArray(retention))&&
+        JSON.stringify(ticket.retention)!==JSON.stringify(retention)||typeof ticket.requestId!=='string'||!/^web-temporary-[a-f0-9-]{36}$/.test(ticket.requestId)||
+       !Array.isArray(ticket.targets)||ticket.targets.length!==split.targets.length||
+       !ticket.targets.every((label,i)=>label==='T'+(i+1)))throw Error();
+    // A reservation never sends a prompt on its own. A stale reply can
+    // expire unused, but cannot be attached to a different selection.
+    if(temporaryPending!==attempt||!current()||!opened||!historyReady||binding!==activeBindingEpoch||
+       recovery!==activeRecoveryGeneration||follow!==streaming||revision!==promptEditRevision||
+       editor!==ui.prompt.value||attachmentsAtSend!==JSON.stringify(assistanceProof(attachments))||
+       JSON.stringify(inline)!==JSON.stringify(supports('images')?(images??[]).map(({type,data,mimeType})=>({type,data,mimeType})):[])||
+       attempt.controller.signal.aborted||maintenanceError||uploadsBusy())return;
+    temporaryPending=undefined;
+    sent=submitPrompt(split.text,images,undefined,{requestId:ticket.requestId,wireText})===true;
+    if(sent){
+      split.forget();
+      if(first){ui.prompt.value=editor;attachments=attempt.laterImages??[];renderAttachments();autoGrow();refreshComposer();}
+    }
+  }catch{
+    if(current())toast('临时 SSH 目标未确认。消息未发送，请核对连接资料。');
+  }finally{
+    clearTimeout(timer);
+    if(temporaryPending===attempt){temporaryPending=undefined;onceLoginEditor?.refresh();}
+    if(!sent&&first&&current()&&!ui.prompt.value.includes(draft)){
+      ui.prompt.value=[draft,ui.prompt.value].filter(Boolean).join('\n\n');
+      autoGrow();refreshComposer();
+    }
+  }
+}
+function submitPrompt(text, images,sshmeId,temporary,firstQueued=false,sshmeRelation,administratorTest) {
   if(maintenanceError)return false;
+  // Neither regenerated history nor another command may mint a fresh request.
+  if(administratorTestDescription(text)!==null)return false;
+  if(administratorTest&&(administratorTest.user!==currentUser||administratorTest.connection!==connectionEpoch||
+     !opened||!activeId||streaming||sshmeId||temporary||sshmeRelation||currentLogins())){
+    toast('任务或连接已变化，请核对后重新输入管理员测试命令。');return false;
+  }
   const assistance=sshmeId?null:parseSshme(text);
   if(assistance!==null){openAssistance(assistance,text,images);return false;}
   if (!mishuEnabled && /^\/mishu(?:-|\s|$)/i.test(text.trim())) {
@@ -4580,22 +4747,48 @@ function submitPrompt(text, images,sshmeId) {
     toast('当前会话不支持内联图片，请将图片作为文件添加。');return false;
   }
   const mode = streaming ? 'follow_up' : 'prompt';
-  const files = uploaded.filter(u=>!inlineImages||!u.file?.__inlineAttached).map((u) => ({ name: u.name, size: u.size, path: u.path, href: downloadUrl(u.path) }));
-  // Files are already on the User VM's disk; the model gets their paths, not their bytes.
-  const wireText = text + uploadManifest(files);
-  const frame = { v: 1, type: 'prompt', requestId: sshmeId??'web-'+randomId(), text: wireText,...(activeRecoveryGeneration?{recoveryGeneration:activeRecoveryGeneration}:{}) };
+  let split;
+  const login=currentLogins();
+  if(!temporary&&!sshmeId&&login){
+    if(!opened||!activeId||currentTask()?.workspaceKind!=='project'||temporaryPending||
+      workspaceState?.capabilities?.workConnections!==true||text.startsWith('/'))return false;
+    split={text,targets:login.targets,retention:'once',forget:()=>{
+      if(onceLogins===login)onceLogins=undefined;
+      refreshSshRetention();
+    }};
+  }
+  const parts=messageParts(split?.text??text,images,uploaded,inlineImages);
+  images=parts.images;
+  const files = parts.files.map((u) => ({ name: u.name, size: u.size, path: u.path, href: downloadUrl(u.path) }));
+  // Keep the full-resolution source available when the model gets a preview.
+  const manifest=uploadManifest(files);
+  if(split){
+    void reserveTemporary(split,text,images,split.text+manifest,firstQueued);
+    return true;
+  }
+  const wireText = text + manifest;
+  if(temporary&&temporary.wireText!==wireText)return false;
+  // Only the authenticated submission carries the command. The outbox,
+  // optimistic history and regeneration controls retain the task body alone.
+  const frame = { v: 1, type: 'prompt', requestId: temporary?.requestId??sshmeId??'web-'+randomId(), text: administratorTest?'/administrator test '+wireText:wireText,...(activeRecoveryGeneration?{recoveryGeneration:activeRecoveryGeneration}:{}) };
+  if(!temporary&&!sshmeId&&!images?.length&&!files.length&&sshmeRelation)
+    frame.sshmeRelation=sshmeRelation;
   // Only the secretary's direct text prompts can establish a timed watch.
   // The browser supplies the local time zone. The plugin interprets the text.
-  if (isSecretary() && !sshmeId && !images?.length && !files.length && !text.trimStart().startsWith('/'))
+  if (isSecretary() && !temporary && !sshmeId && !images?.length && !files.length && !text.trimStart().startsWith('/'))
     frame.timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   if (images?.length && inlineImages) frame.images = images;
   if (mode !== 'prompt') frame.mode = mode;
-  const bytes=new TextEncoder().encode(JSON.stringify(frame)).byteLength;
-  if(bytes>1024*1024){toast('消息或图片超出发送上限，请缩小图片或拆分内容；内容仍保留在输入框',6000);return false;}
+  const bytes=new TextEncoder().encode(JSON.stringify(withBinding(frame))).byteLength;
+  if(bytes>frameLimit){toast('消息或图片超出发送上限，请缩小图片或拆分内容；内容仍保留在输入框',6000);return false;}
   if(promptOutbox.size>=20 || [...promptOutbox.values()].reduce((sum,item)=>sum+item.bytes,bytes)>8*1024*1024){toast('请先核查并处理未确认消息，内容仍保留在输入框',6000);return false;}
   const first=Boolean(currentUser&&activeId&&creationRequest?.owner===currentUser&&creationRequest.id===activeId);
   const savedFirst=first&&mode==='prompt'&&!files.length&&!images?.length;
-  promptOutbox.set(frame.requestId,{task:activeId,user:currentUser,text:wireText,images:(frame.images||[]).map(({type,data,mimeType})=>({type,data,mimeType})),bytes,uncertain:false,recoveryGeneration:activeRecoveryGeneration,bindingEpoch:activeBindingEpoch,savedFirst});
+  // Keep browser File handles only until ACK or explicit dismissal. They
+  // never enter a frame, local storage, or another account's draft.
+  const originals=sshmeId&&uploaded.length?{text,files:uploaded.map(u=>u.file),
+    standalone:images.filter(i=>!i.file)}:undefined;
+  promptOutbox.set(frame.requestId,{task:activeId,user:currentUser,text:wireText,originals,images:(frame.images||[]).map(({type,data,mimeType})=>({type,data,mimeType})),bytes,uncertain:false,recoveryGeneration:activeRecoveryGeneration,bindingEpoch:activeBindingEpoch,savedFirst});
   if(savedFirst&&!persistFirstPrompts()){
     promptOutbox.delete(frame.requestId);toast('无法保存首条消息的发送凭据，内容仍保留在输入框');return false;
   }
@@ -4649,14 +4842,18 @@ mountOptionalSpeech({
  onReady:instance=>{completionSpeech=instance;void instance.refresh();},
  onError:error=>{const button=$('#speech-master');button.disabled=true;button.hidden=false;button.textContent=error.kind==='compatibility'?'完成播报（组件不兼容，请更新页面）':'完成播报（组件暂不可用，自动重试中）';}
 });
-async function mishuRequest(body,signal) {
-  const response=await fetch('/api/mishu',{method:'POST',signal,headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+async function mishuRequest(body,signal,owner=currentUser) {
+  const check=()=>{if(owner!==currentUser)throw Object.assign(Error('账号已改变，请重新打开 MISHU。'),{status:409});};
+  check();
+  const response=await fetch('/api/mishu',{method:'POST',signal,headers:{'content-type':'application/json',
+    'x-coffee-expected-scope':encodeURIComponent(owner??'')},body:JSON.stringify(body)});
   const value=await response.json();
+  check();
   if(!response.ok)throw Object.assign(Error(value.error||'MISHU 设置失败'), {status:response.status});
   return value;
 }
 const mishuRoster=initMishuRoster({
-  overlay:$('#mishu-roster'), dialogs, request:mishuRequest, onRead:setMishuSecretary,
+  overlay:$('#mishu-roster'), dialogs, scope:()=>currentUser, request:mishuRequest, onRead:setMishuSecretary,
   onSaved(snapshot, attached) {
     showArchived=false;
     setMishuSecretary(snapshot);
@@ -4684,10 +4881,31 @@ const githubAccountManager=initGitHubAccounts({scope:()=>currentUser,onOpen:()=>
   const task=currentTask(),project=workspaceState?.projects.find(p=>p.id===task?.projectId);
   return workspaceState?.capabilities?.taskGitHubAccounts&&task?.workspaceKind==='project'&&!task.archived&&project&&projectForge(project)==='gitea'?{id:task.id,name:sessionTitle(sessions.find(s=>s.id===task.id)||{id:task.id}),githubAccountId:task.githubAccountId}:null;
 },bindTask:async(id,accountId)=>{if(activeId!==id)throw Error('当前对话已切换，请刷新后再操作');await workspaceApi({action:'github_task_bind',id,accountId});await loadWorkspace();},bind:async(projectId,accountId)=>{await workspaceApi({action:'github_bind',projectId,accountId});await loadWorkspace();}});
-initRunners({onOpen:()=>{closeBrandMenu();closeSidebarOnMobile();}});
-function sendAssistance(prompt,context,requestId){
-  const ordinary=context.followUp===true&&requestId===undefined&&!context.proof?.manifest&&!context.proof?.images?.length;
+onceLoginEditor=bindOnceLogin({
+  attach:addOnceLogin,notify:toast,
+  scope:()=>{
+    const task=currentTask();
+    if(!connected||!opened||!historyReady||!activeId||task?.workspaceKind!=='project'||task.archived||
+       workspaceState?.capabilities?.workConnections!==true||takeoverBusy()||temporaryPending||queuedPrompt)return;
+    return JSON.stringify([currentUser,activeId,taskSelectionEpoch,activeBindingEpoch,connectionEpoch]);
+  }
+});
+initRunners({
+ onOpen:()=>{closeBrandMenu();closeSidebarOnMobile();},
+ workContext:()=>activeId&&workspaceState?.capabilities?.workConnections===true&&currentTask()?.workspaceKind==='project'&&!currentTask()?.archived?
+  {id:activeId,owner:currentUser,epoch:taskSelectionEpoch}:undefined
+});
+function sendAssistance(prompt,context,requestId,relation){
+  const ordinary=context.followUp===true&&requestId===undefined;
   if(sshmeSubmission||!ordinary&&(typeof requestId!=='string'||!requestId.startsWith('web-sshme-'))||typeof prompt!=='string'||!prompt.trim())return false;
+  // Chromium ignores requestSubmit() inside a trusted form submission,
+  // even from its microtask checkpoint. follow() just checked the draft
+  // and its full upload proof. Dispatch once through the ordinary outbox.
+  if(ordinary&&context.plainInput===true){
+    if(draftFiles.length||filesAwaitingTransfer.length||uploads.some(u=>u.state!=='done')||temporaryPending||currentLogins())return false;
+    return submitPrompt(prompt,attachments.slice(),undefined,undefined,false,relation);
+  }
+  if(ordinary&&(context.proof?.manifest||context.proof?.images?.length||context.proof?.files?.length))return false;
   // Only the synchronous submit receives the prepared body. A blocked submit
   // leaves the original /sshme command in the composer, never plain text.
   const submission={prompt,requestId,draft:context.text,followUp:context.followUp===true,accepted:false};
@@ -4698,8 +4916,11 @@ function sendAssistance(prompt,context,requestId){
 sshmePanel=initSshme({
   notify:toast,
   onOpen:()=>{closeBrandMenu();closeAgentMenu();closeSidebarOnMobile();ui.slash.classList.add('hidden');},
-  isCurrent:context=>context.activeId===activeId&&context.user===currentUser&&context.epoch===taskSelectionEpoch&&context.text===ui.prompt.value.trim()&&JSON.stringify(context.proof)===JSON.stringify(assistanceProof(attachments))&&connected&&(context.followUp?opened&&historyReady&&context.connection===connectionEpoch:!streaming)&&!compacting&&!pendingOpenId&&!modelPending&&!contextPending,
+  isCurrent:context=>context.activeId===activeId&&context.user===currentUser&&context.epoch===taskSelectionEpoch&&context.text===(context.followUp?ui.prompt.value:ui.prompt.value.trim())&&JSON.stringify(context.proof)===JSON.stringify(assistanceProof(attachments,context.request??context.text))&&connected&&(context.followUp?opened&&historyReady&&context.connection===connectionEpoch:!streaming)&&!compacting&&!pendingOpenId&&!modelPending&&!contextPending,
   beforeSend:(context,request)=>{
+    if(temporaryVault.mask(request,currentUser,activeId)!==request||request.includes('〔SSH·')){
+      return '请在本机协助表单填写登录信息。临时测试机请直接在 Work 输入框指定。';
+    }
     // Only the original, still-current composer may adopt an edited request.
     // Keep the slash prefix if preparation fails or the first prompt is restored.
     if(parseSshme(context.text)!==request){
@@ -4740,7 +4961,7 @@ function applyConversationSelection(id) {
   repositoryControls?.close();if(repositoryPicked)closeGitHubPicker();
   closeMenu();sshmeDraftId=null;
   if(!ui.pluginsModal.classList.contains('hidden'))closePlugins();
-  saveComposerDraft();disconnectExecution();clearPromptReceiptStatus();clearRecovery();
+  saveComposerDraft();cancelTemporary();disconnectExecution();clearPromptReceiptStatus();clearRecovery();
   preparingCreation=null;
   skillPanel.close();resetSlashCommands();skillReloadScope=null;
   setSearchOpen(false);closeTaskDetails();setWorkspaceOpen(false);closeDiffDialog();clearExtensionUi();
@@ -4846,6 +5067,7 @@ document.addEventListener('keydown', (event) => {
     if (!ui.slash.classList.contains('hidden')) { ui.slash.classList.add('hidden'); return; }
     if ($('#diff-dialog').open) { closeDiffDialog(true); return; }
     if(document.querySelector('dialog[open]'))return; // Escape belongs to the open dialog, including queue and SSHME forms.
+    if(onceLoginEditor?.editing()){onceLoginEditor.cancel();return;}
     if (workspaceDetailOpen) { closeWorkspaceDetail(); return; }
     if(skillPanel.isOpen()){skillPanel.close();return;}
     if(searchOpen){setSearchOpen(false);$('#search-open').focus();return;}
@@ -4859,7 +5081,7 @@ document.addEventListener('visibilitychange', () => {
   maybeReadCompletion();
   resumeLiveSubscription();
 });
-window.addEventListener('pagehide', flushTextDraft);
+window.addEventListener('pagehide',()=>{flushTextDraft();cancelTemporary();refreshSshRetention();});
 window.addEventListener('online', resumeLiveSubscription);
 window.addEventListener('focus', resumeLiveSubscription);
 window.addEventListener('pageshow', resumeLiveSubscription);
@@ -4947,10 +5169,26 @@ async function loadWorkspace() {
     }
     if(opened)void refreshDesktopReceipt();
     for(const task of previous?.conversations||[])if(!data.conversations.some(c=>c.id===task.id))invalidatePreview(task.id);
-    for(const task of data.conversations||[]){const saved=recentConversations.get(previewKey(task.id));if(saved&&saved.fingerprint!==previewFingerprint(task.id))invalidatePreview(task.id);}
+    for(const task of data.conversations||[]){
+      // Indexed history can be live even when no preview has been written.
+      const saved=recentConversations.get(previewKey(task.id));
+      const previousBinding=task.id===activeId&&before?bindingFingerprint(before):undefined;
+      if((saved&&saved.fingerprint!==bindingFingerprint(task))||
+         (previousBinding&&previousBinding!==bindingFingerprint(task)))invalidatePreview(task.id);
+    }
     if(previewVisible&&(visiblePreviewFingerprint||previewFingerprint(activeId))&&visiblePreviewFingerprint!==previewFingerprint(activeId))invalidatePreview(activeId);
     for(const task of data.conversations||[])if(task.archived||task.workspaceRemoved||task.cleanupStarted)invalidatePreview(task.id);
     for(const id of data.legacyArchived||[])invalidatePreview(id);
+    // After authentication the live socket can win the race with the first
+    // workspace response. Cache its confirmed view only once we can identify
+    // its binding. Never promote a preview or a different engine's reply.
+    if(!previous&&opened&&currentTask()&&!previewVisible&&previewAllowed(activeId)){
+      if((currentTask().engine||'pi')!==engine)invalidatePreview(activeId);
+      else{
+        if(historyReady&&!conversationDisplay.indexed)rememberRecentThread();
+        if(models)rememberModelPreview();
+      }
+    }
     for(const task of data.conversations||[])conversationModels.get(task.id,{engine:task.engine||'pi',fingerprint:previewFingerprint(task.id)});
     if(!models){restoreModelPreview();renderAgentSettings();}
     $('#project-controls').classList.remove('hidden');$('#files-toggle').classList.remove('hidden');

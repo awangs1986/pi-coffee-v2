@@ -10,7 +10,8 @@ const digest=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
 const count=value=>Number.isSafeInteger(value)&&value>=0?value:null;
 const identity=(value,generation)=>({version:releaseVersion(value?.version),commit:releaseCommit(value?.commit),generation});
 const paths=['assets','web','business','plugin','executor','maintenance','snapshot','new-session'];
-const reasons=['invalid_ready','baseline_mismatch','generation_unavailable','insufficient_space','candidate_unavailable'];
+const reasons=['invalid_ready','baseline_mismatch','generation_unavailable','insufficient_space','candidate_unavailable',
+ 'backup_schedule','backup_scope','backup_coverage','backup_expired','backup_repository','backup_changed','backup_protection','incompatible_data_format'];
 const blocked=reason=>({preview:{status:'blocked',reasons:[reason]}});
 
 export function releasePlans(config){
@@ -19,8 +20,23 @@ export function releasePlans(config){
    plans.some(p=>!key(p.key)||!['host','web','pair'].includes(p.role)||!['target','active'].includes(p.side)||
     p.role==='pair'&&['host','web'].some(name=>!key(p[name]?.key)||!digest(p[name].combinationSha256))||
     p.plugin!==undefined&&(p.role!=='host'||!['runner.inspect','desktop-runner'].includes(p.plugin))||
-    !digest(p.combinationSha256)))throw Error('invalid_plans');
+    p.notBefore!==undefined&&count(p.notBefore)===null||p.expiresAt!==undefined&&
+    (count(p.expiresAt)===null||p.expiresAt<=(p.notBefore??0))||
+   !digest(p.combinationSha256)))throw Error('invalid_plans');
  return plans;
+}
+
+// Older registrations may be permanent. A bounded one cannot be extended
+// by a cached preview, using the other client or reusing a prior operation.
+export function inReleaseWindow(plan,now=Date.now()){
+ return (plan.notBefore===undefined||plan.notBefore<=now)&&(plan.expiresAt===undefined||now<plan.expiresAt);
+}
+export function checkReleaseWindow(config,action,request){
+ const side=action==='deploy'||action.startsWith('upgrade-')?'target':'active';
+ for(const plan of releasePlans(config)){
+  if(plan.key===request.key&&plan.side===side&&plan.combinationSha256===request.planSha256&&
+     (plan.plugin??null)===(request.plugin??null)&&!inReleaseWindow(plan))throw Error('revoked');
+ }
 }
 
 export function pairResidents(host,web){
@@ -90,7 +106,7 @@ export async function preview(plan,role){
   const verified=exactMember&&result.status==='eligible'&&result.generation===expectedGeneration&&
    result.combination===plan.combinationSha256&&Array.isArray(result.paths)&&
    result.paths.length>0&&result.paths.every(p=>paths.includes(p));
-  const warning=reasons.find(code=>result.reasons?.includes(code));
+  const warning=reasons.find(code=>Array.isArray(result.reasons)&&result.reasons.includes(code));
   return {
    businessTarget:verified&&result.businessTarget?.id===plan.role&&digest(result.businessTarget.digest)&&
     releaseCommit(result.businessTarget.commit).length===40&&releaseVersion(result.businessTarget.version)!=='unknown'?
@@ -155,6 +171,7 @@ export async function observeReleases({config,actor,service=systemdRecovery(),op
  roles.browser=identity(web?.status.browserIdentity,count(web?.status.current.generation));
  roles.scheduler=identity(actual.scheduler,count(actual.scheduler?.generation));
  for(const plan of releasePlans(config)){
+  if(!inReleaseWindow(plan))continue;
   const candidate=await readPreview(plan,plan.role==='pair'?pairResidents(host,web):residents[plan.role]);
   const details=candidate.preview?.commit&&!planAllowed(config,plan,candidate.preview.commit)
     ?{...candidate,preview:{...candidate.preview,status:'blocked',paths:[],reasons:['patch_required']}}:candidate;
@@ -183,7 +200,11 @@ export async function observeReleases({config,actor,service=systemdRecovery(),op
   }
  }
  const sampleTimes=[...candidates,...rollbacks].map(row=>row.sampledAt).filter(Number.isSafeInteger);
- return {...observation,members,lastDeployment:['deploy','upgrade-plugin','upgrade-web','upgrade-host','upgrade-pair'].includes(operation?.action)?operation.operationId:undefined,
+ const maintenanceKeys=config.operators?.find(o=>o.actor===actor)?.permissions?.includes('maintenance-preview')?
+  (config.maintenance?.candidates??[]).filter(p=>inReleaseWindow(p)&&p.commit!==roles.host.commit).map(p=>p.key):[];
+ return {...observation,members,maintenanceKeys,
+  lastMaintenance:operation?.action==='maintenance'?operation.operationId:undefined,
+  lastDeployment:['deploy','upgrade-plugin','upgrade-web','upgrade-host','upgrade-pair'].includes(operation?.action)?operation.operationId:undefined,
   lastRollback:['rollback','rollback-plugin','rollback-web','rollback-host','rollback-pair'].includes(operation?.action)?operation.operationId:undefined,
   observedAt:Math.min(observedAt,...sampleTimes),generation,remote:'unknown',blocked:busy||!stable};
 }

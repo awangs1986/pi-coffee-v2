@@ -220,3 +220,21 @@ it.each(['confirmed','stop_lost','display_lost','revoked','unproven'])('renews o
   expect(saves).toBe(1);
  }finally{await turn.close();journal.close();await f.dispose();}
 });
+
+it('retains bounded provider facts on an original-id query without persisting arbitrary text',async()=>{
+ const f=await fixture();
+ try{
+  const b=binding(),a=await f.start(b,'request1');
+  f.reply({status:'effect_unknown',phase:'dispatch',reason:'receipt_unconfirmed',
+   result:{status:'effect_unknown',dispatch:'sent',effect:'unknown',detail:'private-window-title'}});
+  await a.inspect();await a.run();
+  const facts={status:'effect_unknown',phase:'dispatch',reason:'receipt_unconfirmed',effect:'unknown',
+   operationId:f.sends[0],dispatch:'sent',canReplay:false};
+  expect(a.journal.latest(b)?.operation).toMatchObject(facts);
+  expect(await a.run('b')).toMatchObject({...facts,replay:true});
+  expect(f.sends).toHaveLength(1);
+  a.journal.close();
+  const bytes=await readFile(join(f.root,'host-receipts','desktop.sqlite'));
+  expect(bytes.includes('private-window-title')).toBe(false);
+ }finally{await f.dispose();}
+});

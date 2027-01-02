@@ -26,8 +26,8 @@ async function main(){
   return;
  }
  const repo=process.cwd(),root=resolve(values.candidate);
- const candidate=await inspectCandidate(repo,root,resolve(values.packages));
  const records=resolve(values.records??join(homedir(),'.local/state/pi-coffee/release-ready'));
+ const candidate=await inspectCandidate(repo,root,resolve(values.packages),{records});
  console.log(JSON.stringify(await recordRelease({mode,repo,candidate,records,root,forge:values.forge})));
 }
 main().catch(error=>{

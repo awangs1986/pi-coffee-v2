@@ -1,4 +1,5 @@
-import {it,expect} from 'vitest';
+import {beforeAll,it,expect,vi} from 'vitest';
+import {backupActor,requireBackupIdentity,requireBackupAccess} from './ordinary-backup-identity.js';
 import {tmpdir} from 'node:os';
 import {spawn,execFileSync} from 'node:child_process';import {once} from 'node:events';
 import {mkdtemp,mkdir,writeFile,readFile,rm,stat,readdir,realpath} from 'node:fs/promises';import {join,resolve} from 'node:path';
@@ -12,6 +13,11 @@ import {Workspaces} from '../src/host/workspaces.js';
 import {SessionManager} from '@earendil-works/pi-coding-agent';
 async function identity(pid:number){const raw=await readFile('/proc/'+pid+'/stat','utf8');return {pid,uid:process.getuid!(),boot:(await readFile('/proc/sys/kernel/random/boot_id','utf8')).trim(),birth:raw.slice(raw.lastIndexOf(')')+2).split(' ')[19]};}
 async function fixture(seed=false,existing=false,wrongRoots=false,enrollmentMode:'fresh'|'existing'='fresh',codex=false,coldPi=false,extraEnv:Record<string,string>={},neighbor=false,scheduled=false){
+ const policy={schema:1,revision:1,administrator:'fixtureadmin',scopes:[LEGACY_BACKUP_SCOPE],actors:{fixtureadmin:{role:'administrator',scopes:[LEGACY_BACKUP_SCOPE]}},hostClients:[] as Awaited<ReturnType<typeof identity>>[]};
+ const owner={administrator:'fixtureadmin',operatingAssumption:'all-source-producers-use-admission-v1'};
+ const enrollment={mode:enrollmentMode,actor:'fixtureadmin'};
+ const broker={schema:1,actor:'fixtureadmin',dataScope:LEGACY_BACKUP_SCOPE,authorityRevision:1};
+ requireBackupIdentity({policy,owner,enrollment,client:broker,request:backupActor});
  const native=codex?await codexFixture():undefined;
  const root=await mkdtemp(join(tmpdir(),'ordinary-main-')),data=native?.root??join(root,'data'),control=join(root,'control'),disk=join(root,'disk'),keys=join(root,'keys');for(const dir of [control,disk,keys])await mkdir(dir,{mode:0o700});
  if(existing){await mkdir(data,{mode:0o700,recursive:true});await writeFile(join(data,'preserve'),'existing synthetic source');}
@@ -19,20 +25,21 @@ async function fixture(seed=false,existing=false,wrongRoots=false,enrollmentMode
  if(native&&neighbor){const task=await native.store.createChatConversation('codex-neighbor','codex'),id=randomUUID(),rollout=join(native.home,'sessions','2026','10','25','rollout-2026-10-25T12-00-00-'+id+'.jsonl');await native.store.setNativeBinding(task.id,{state:'bound',id});await writeFile(rollout,(await readFile(native.rollout,'utf8')).replaceAll(native.id,id).replaceAll(native.task.cwd,task.cwd).replaceAll('The ordinary question','Surviving Codex neighbor question').replaceAll('The ordinary answer','Surviving Codex neighbor answer'));execFileSync('/usr/bin/python3',['-c',"import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);c.row_factory=sqlite3.Row;row=dict(c.execute('SELECT * FROM threads WHERE id=?',(sys.argv[2],)).fetchone());row.update(id=sys.argv[3],rollout_path=sys.argv[4],cwd=sys.argv[5]);c.execute('INSERT INTO threads ('+','.join(row)+') VALUES ('+','.join('?' for _ in row)+')',list(row.values()));c.commit();c.close()",join(native.sql,'state_5.sqlite'),native.id,id,rollout,task.cwd]);}
  if(scheduled){const reserved=createServer();reserved.listen(0,'127.0.0.1');await once(reserved,'listening');const port=(reserved.address() as import('node:net').AddressInfo).port;await new Promise<void>((done,error)=>reserved.close(reason=>reason?error(reason):done()));const tokenFile=join(control,'inventory-token');await writeFile(tokenFile,'fixture',{mode:0o600});extraEnv={...extraEnv,PI_COFFEE_HOST_PORT:String(port),PI_COFFEE_BACKUP_INVENTORY_URL:'http://127.0.0.1:'+port,PI_COFFEE_BACKUP_INVENTORY_TOKEN_FILE:tokenFile};}
  const keySocket=join(root,'key.sock'),sourceSocket=join(root,'source.sock'),keyConfig=join(control,'key.json'),keyPolicy=join(control,'key-policy.json'),sourcePolicy=join(control,'source-policy.json'),profile=join(control,'ordinary.json'),client=join(control,'client.json'),gate=join(control,'start'),preload=join(control,'gate.mjs');
- const policy={schema:1,revision:1,administrator:'fixtureadmin',scopes:[LEGACY_BACKUP_SCOPE],actors:{fixtureadmin:{role:'administrator',scopes:[LEGACY_BACKUP_SCOPE]}},hostClients:[] as Awaited<ReturnType<typeof identity>>[]};
  await writeFile(keyPolicy,JSON.stringify(policy),{mode:0o600});const command=[process.execPath,resolve('dist/src/backup-key-worker.js'),keyConfig];
  await writeFile(keyConfig,JSON.stringify({schema:1,trustModel:'host-root',socket:keySocket,serviceUid:process.getuid!(),hostUid:process.getuid!(),sourceUid:process.getuid!(),privateRoot:keys,authorityFile:keyPolicy,sourceSocket,binary:process.env.PI_COFFEE_TEST_RESTIC,destination:disk,node:command[0],handler:command[1]}),{mode:0o600});
- const key=spawn(await realpath('/usr/bin/python3'),[resolve('dist/src/host/backup-unix-peer.py'),'serve',keyConfig],{stdio:'ignore'});await expect.poll(()=>stat(keySocket).then(()=>true,()=>false)).toBe(true);
+ const key=spawn(await realpath('/usr/bin/python3'),[resolve('dist/src/host/backup-unix-peer.py'),'serve',keyConfig],{stdio:'ignore'});try{
+  await vi.waitFor(async()=>expect((await stat(keySocket)).isSocket()).toBe(true),{timeout:15000});
+ }catch(error){key.kill('SIGTERM');throw error;}
  await writeFile(sourcePolicy,JSON.stringify({...policy,sourceProducers:[{listener:await identity(key.pid!),workerCommand:command}]}),{mode:0o600});
  const configuration=join(control,'source-configuration.json'),graph=join(control,'source-graph.json');
- await writeFile(configuration,JSON.stringify({schema:1,groupId:'ordinary-shared',owner:{administrator:'fixtureadmin',operatingAssumption:'all-source-producers-use-admission-v1'},roots:[{id:'domain',path:wrongRoots?join(root,'unrelated'):data}],producers:[{id:'host',kind:'host'}]}),{mode:0o600});
+ await writeFile(configuration,JSON.stringify({schema:1,groupId:'ordinary-shared',owner,roots:[{id:'domain',path:wrongRoots?join(root,'unrelated'):data}],producers:[{id:'host',kind:'host'}]}),{mode:0o600});
  await writeFile(graph,JSON.stringify({schema:1,groupId:'ordinary-shared',roots:[{id:'domain',scope:LEGACY_BACKUP_SCOPE,engine:'shared'}]}),{mode:0o600});
- await writeFile(profile,JSON.stringify({schema:1,root:join(control,'authority'),configuration,graph,sourceSocket,sourcePolicy,enrollment:{mode:enrollmentMode,actor:'fixtureadmin'}}),{mode:0o600});
- await writeFile(client,JSON.stringify({schema:1,socket:keySocket,serviceUid:process.getuid!(),actor:'fixtureadmin',dataScope:LEGACY_BACKUP_SCOPE,authorityRevision:1}),{mode:0o600});
+ await writeFile(profile,JSON.stringify({schema:1,root:join(control,'authority'),configuration,graph,sourceSocket,sourcePolicy,enrollment}),{mode:0o600});
+ await writeFile(client,JSON.stringify({...broker,socket:keySocket,serviceUid:process.getuid!()}),{mode:0o600});
  await writeFile(preload,"import {access} from 'node:fs/promises';import {setTimeout} from 'node:timers/promises';const deadline=Date.now()+10000;while(!(await access("+JSON.stringify(gate)+").then(()=>true,()=>false))){if(Date.now()>deadline)throw Error('gate timeout');await setTimeout(10);}");
  const seedExtension=join(control,'seed.mjs');if(seed)await writeFile(seedExtension,"export default pi=>pi.registerCommand('fixture-seed',{handler:async(text,ctx)=>{ctx.sessionManager.appendMessage({role:'user',content:text,timestamp:Date.now()});const leaf=ctx.sessionManager.appendCustomEntry('fixture-seed',{});ctx.sessionManager.appendCustomEntry('fixture-end',{});await ctx.navigateTree(leaf,{summarize:false});}});",{mode:0o400});
  let child:ReturnType<typeof spawn>,output='',base='';
- const launch=async(coldHandoff=false,confirmation?:string):Promise<void>=>{output='';await rm(gate,{force:true});child=spawn(process.execPath,['--import',preload,resolve('dist/src/main.js'),'host',...(confirmation?['--confirm-stopped-host-group-scheduler-and-writers',confirmation]:[])],{env:{PATH:process.env.PATH,HOME:root,PI_OFFLINE:'1',PI_COFFEE_WORKDIR:native?join(data,'alice'):join(data,'work'),...(native?{PI_COFFEE_CODEX_COMMAND:join(process.env.PI_COFFEE_TEST_CODEX_ROOT!,'node_modules','.bin','codex'),PI_COFFEE_CODEX_HOME:native.home,CODEX_SQLITE_HOME:native.sql}:{}),PI_COFFEE_SESSION_DIR:join(data,'sessions'),PI_COFFEE_AGENT_DIR:join(data,'pi'),PI_COFFEE_BACKUP_ROOT:join(root,'backup'),PI_COFFEE_ORDINARY_SOURCE_PROFILE:profile,PI_COFFEE_BACKUP_BROKER_CLIENT:client,PI_COFFEE_TMP_ROOT:join(root,'tmp'),PI_COFFEE_HOST_BIND:'127.0.0.1',PI_COFFEE_HOST_PORT:'0',PI_COFFEE_HOST_TOKEN:'fixture',PI_COFFEE_TRANSFER_BIND:'127.0.0.1',PI_COFFEE_TRANSFER_PORT:'0',PI_COFFEE_EXTENSIONS:[resolve('node_modules/pi-coffee-harness'),...seed?[seedExtension]:[]].join(':'),PI_COFFEE_IDLE_TIMEOUT_MS:'100',...extraEnv},stdio:['ignore','pipe','pipe']});child.stdout!.on('data',chunk=>output+=chunk);child.stderr!.on('data',chunk=>output+=chunk);
+ const launch=async(coldHandoff=false,confirmation?:string):Promise<void>=>{output='';await rm(gate,{force:true});child=spawn(process.execPath,['--import',preload,resolve('dist/src/main.js'),'host',...(confirmation?['--confirm-stopped-host-group-scheduler-and-writers',confirmation]:[])],{env:{PATH:process.env.PATH,HOME:root,PI_OFFLINE:'1',PI_COFFEE_WORKDIR:native?join(data,'alice'):join(data,'work'),...(native?{PI_COFFEE_CODEX_COMMAND:join(process.env.PI_COFFEE_TEST_CODEX_ROOT!,'node_modules','.bin','codex'),PI_COFFEE_CODEX_HOME:native.home,CODEX_SQLITE_HOME:native.sql}:{}),PI_COFFEE_SESSION_DIR:join(data,'sessions'),PI_COFFEE_AGENT_DIR:join(data,'pi'),PI_COFFEE_BACKUP_ROOT:join(root,'backup'),PI_COFFEE_BACKUP_ADMIN:backupActor,PI_COFFEE_ORDINARY_SOURCE_PROFILE:profile,PI_COFFEE_BACKUP_BROKER_CLIENT:client,PI_COFFEE_TMP_ROOT:join(root,'tmp'),PI_COFFEE_HOST_BIND:'127.0.0.1',PI_COFFEE_HOST_PORT:'0',PI_COFFEE_HOST_TOKEN:'fixture',PI_COFFEE_TRANSFER_BIND:'127.0.0.1',PI_COFFEE_TRANSFER_PORT:'0',PI_COFFEE_EXTENSIONS:[resolve('node_modules/pi-coffee-harness'),...seed?[seedExtension]:[]].join(':'),PI_COFFEE_IDLE_TIMEOUT_MS:'100',...extraEnv},stdio:['ignore','pipe','pipe']});child.stdout!.on('data',chunk=>output+=chunk);child.stderr!.on('data',chunk=>output+=chunk);
  policy.hostClients=[await identity(child.pid!),await identity(process.pid)];await writeFile(keyPolicy,JSON.stringify(policy));await writeFile(gate,'enrolled');
  // The fixture owns these pre-seeded stores and the previously killed Host.
  // Require the same maintenance boundary as a real cold migration.
@@ -47,7 +54,7 @@ async function fixture(seed=false,existing=false,wrongRoots=false,enrollmentMode
  // A cold source must finish the bounded native audit (up to 30s)
  // before Host.listen(). This is startup readiness, not a capture deadline.
  const startupMs=enrollmentMode==='existing' ? 35000 : 15000;
- try{await expect.poll(()=>output.match(/Host ws:\/\/127\.0\.0\.1:(\d+)\/host/)?.[1]??(child.exitCode!==null?output:''),{timeout:startupMs}).toMatch(/^\d+$/);}catch(error){await stop();throw error;}
+ try{await vi.waitFor(()=>expect(output.match(/Host ws:\/\/127\.0\.0\.1:(\d+)\/host/)?.[1]??(child.exitCode!==null?output:'')).toMatch(/^\d+$/),{timeout:startupMs});}catch(error){await stop();throw error;}
  base='http://127.0.0.1:'+output.match(/Host ws:\/\/127\.0\.0\.1:(\d+)\/host/)![1];
  };
  const stopProcess=async(process:ReturnType<typeof spawn>)=>{if(process.exitCode===null&&process.signalCode===null){const done=once(process,'exit');let forced=false;const timer=setTimeout(()=>{forced=true;process.kill('SIGKILL');},15000);process.kill('SIGTERM');try{await done;if(forced)throw Error('Synthetic Host did not shut down within its test budget');}finally{clearTimeout(timer);}}};
@@ -55,9 +62,24 @@ async function fixture(seed=false,existing=false,wrongRoots=false,enrollmentMode
  await launch(Boolean(native||coldPi));
  const restart=async(beforeStart?:()=>Promise<void>)=>{await stopProcess(child);await beforeStart?.();await launch();};
  const crashRestart=async()=>{const done=once(child,'exit');child.kill('SIGKILL');await done;await launch(true);};
- const post=async(path:string,body:unknown)=>{const response=await fetch(base+path,{method:'POST',signal:AbortSignal.timeout(30000),headers:{authorization:'Bearer fixture','x-pi-coffee-actor':'fixtureadmin','content-type':'application/json'},body:JSON.stringify(body)});return {status:response.status,body:await response.json()};};
- return {root,data,control,sourceSocket,post,get base(){return base;},stop,restart,crashRestart,native,client:new BackupRepositoryClient({socket:keySocket,serviceUid:process.getuid!(),actor:'fixtureadmin',dataScope:LEGACY_BACKUP_SCOPE,authorityRevision:1}),output:()=>output};
+ const post=async(path:string,body:unknown,actor=backupActor)=>{const response=await fetch(base+path,{method:'POST',signal:AbortSignal.timeout(30000),headers:{authorization:'Bearer fixture','x-pi-coffee-actor':actor,'content-type':'application/json'},body:JSON.stringify(body)});return {status:response.status,body:await response.json()};};
+ return {root,data,control,sourceSocket,post,get base(){return base;},stop,restart,crashRestart,native,client:new BackupRepositoryClient({socket:keySocket,serviceUid:process.getuid!(),actor:backupActor,dataScope:LEGACY_BACKUP_SCOPE,authorityRevision:1}),output:()=>output};
 }
+// Probe the real independent Host once, before any capture or repository setup.
+// A rejected admin or a permitted reader is a product failure, never a skip.
+beforeAll(async()=>{
+ if(!process.env.PI_COFFEE_TEST_RESTIC)return;
+ const started=performance.now();
+ let access;
+ try{
+  const f=await fixture();
+  try{access=await requireBackupAccess(f.post,LEGACY_BACKUP_SCOPE);}
+  finally{await f.stop();}
+ }finally{
+  console.info('COFFEE_BACKUP_PREFLIGHT '+JSON.stringify({...access,ms:Math.round(performance.now()-started)}));
+ }
+},45000);
+
 async function captureReady(f:Awaited<ReturnType<typeof fixture>>,taskId:string){
  const observations:{status:number;state?:string;error?:string}[]=[];
  await expect.poll(async()=>{const response=await f.post('/api/backup',{action:'capture',taskId});observations.push({status:response.status,state:response.body.state,error:response.body.error});return response;},{timeout:15000,interval:500}).toMatchObject({status:200,body:{state:'protected'}});

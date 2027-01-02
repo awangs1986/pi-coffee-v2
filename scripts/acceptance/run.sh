@@ -27,7 +27,9 @@ export HOME="$b/candidate-home" npm_config_cache="$cache"
 export PLAYWRIGHT_BROWSERS_PATH="$root/cpu-browser" PI_COFFEE_TEST_CODEX_ROOT="$root/cli159"
 export PI_COFFEE_MODE_TEST_CLI="$root/cli177/node_modules/.bin/codex"
 export PI_COFFEE_TEST_GITEA="$root/cut-tools/gitea-1.27.3-linux-amd64" PI_COFFEE_TEST_RESTIC="$root/cut-tools/restic"
-export PI_COFFEE_REMOTE_P0=1
+export PI_COFFEE_REMOTE_P0=1 PI_COFFEE_TEST_SSH_RECEIVERS=1
+export PI_COFFEE_TEST_SSHPASS=${PI_COFFEE_TEST_SSHPASS:-$root/sshpass/usr/bin/sshpass}
+if [[ ! -x "$PI_COFFEE_TEST_SSHPASS" && -x /usr/bin/sshpass ]]; then export PI_COFFEE_TEST_SSHPASS=/usr/bin/sshpass; fi
 export PI_COFFEE_TEST_WORKERS="$workers" PI_COFFEE_TEST_TIMEOUT_MS=30000
 export PI_COFFEE_MISHU=off PI_COFFEE_XAI_OAUTH=off PI_COFFEE_DESKTOP_SSH=off PI_OFFLINE=1 NO_COLOR=1
 export LANG=C.UTF-8 LC_ALL=C.UTF-8 GIT_TERMINAL_PROMPT=0
@@ -55,6 +57,9 @@ input_digest(){
 input_digest candidate.bundle "$bundle_digest"
 input_digest review.md "$review_digest"
 grep -Fq "$sha" review.md || die 'review.md must name the exact approved commit'
+export PI_COFFEE_R16_TEST_ASSETS="$b/r16" PI_COFFEE_R14_TEST_ASSETS="$b/assets"
+input_digest r16/SHA256SUMS 470434c10ceec9fde57b06d581021823f8fa4400a79d198023371616a3a93a02
+(cd r16 && sha256sum --strict --quiet -c SHA256SUMS)
 input_digest assets/coffee-094.zip 9d999d8c72c02d8a35262553ac15664e9fcb36b4bdfee5dabe914c41a86e1d16
 [[ $(node --version) == v22.23.2 && -f $(dirname "$(command -v node)")/../include/node/node_api.h ]] || die 'Node 22.23.2 headers and runtime required'
 
@@ -86,7 +91,11 @@ prepare(){
     node --version; npm --version; git --version
     sha256sum candidate.bundle review.md candidate/package-lock.json candidate/scripts/verification-plan.json assets/coffee-094.zip run.sh post.sh check.mjs
   } > identity.txt
-  (cd candidate && npm ci "--$mode" --ignore-scripts --no-audit --no-fund) > install.log 2>&1
+  if [[ -n ${COFFEE_CONTENT_ROOT:-} ]];then
+    (cd candidate && node scripts/release-content.mjs prepare "$mode") > install.log 2>&1
+  else
+    (cd candidate && npm ci "--$mode" --ignore-scripts --no-audit --no-fund) > install.log 2>&1
+  fi
   check_head
   sha256sum identity.txt > prepared.ok
 }
@@ -99,7 +108,8 @@ check_prepared(){
 require_tools(){
   local cmd tool
   for cmd in cc git tar gzip npm python3 ionice systemd-run; do command -v "$cmd" >/dev/null || die "missing tool $cmd"; done
-  for tool in "$PI_COFFEE_TEST_GITEA" "$PI_COFFEE_TEST_RESTIC" "$root/cli159/coffee-codex" "$root/cli159/node_modules/.bin/codex" "$PI_COFFEE_MODE_TEST_CLI"; do
+  /usr/bin/python3 -I -B -c 'import paramiko' || die 'remote SSH receiver unavailable: Python paramiko required'
+  for tool in /usr/bin/ssh /usr/bin/scp /usr/bin/sftp "$PI_COFFEE_TEST_SSHPASS" "$PI_COFFEE_TEST_GITEA" "$PI_COFFEE_TEST_RESTIC" "$root/cli159/coffee-codex" "$root/cli159/node_modules/.bin/codex" "$PI_COFFEE_MODE_TEST_CLI"; do
     [[ -x $tool ]] || die "missing tool $tool"
   done
   [[ -f "$root/v1/dist/src/host/native/factory.js" && -d "$root/v1/node_modules" ]] || die 'pristine V1 program required for isolated cutover probe'
@@ -129,7 +139,7 @@ verify(){
       node scripts/review-receipt.mjs --verdict passed --evidence "$b/review.md"
     fi
     node scripts/verify.mjs --require-review .coffee-verification/review.json --receipt "$b/verified.json" \
-      --acceptance-log "$b/full.log" "${resume[@]}"
+      --release-review "$b/review.md" --acceptance-log "$b/full.log" "${resume[@]}"
   )
   check_head
   sha256sum verified.json full.log > verify.status
@@ -144,7 +154,9 @@ post(){
   check_verified
   require_tools
   export PI_COFFEE_TEST_CODEX_ROOT="$root/cli177"
-  node check.mjs verify
+  post_checks=$(node check.mjs verify)
+  [[ -n $post_checks ]] || die 'missing post checks'
+  export post_checks
   bash post.sh >> post.log 2>&1
   check_head
   printf '%s\n' "$post_key" > post.ok
@@ -157,8 +169,14 @@ archive(){
   mkdir "$out"
   cp verified-summary.json "$out/"
   tar -czf "$out/verified.tgz" verified.json candidate/.coffee-verification/review.json review.md identity.txt
-  tar -czf "$out/proof.tgz" identity.txt attempts.log bundle-check.log install.log full.log post.log results previous run.sh post.sh check.mjs
-  tar -cf - -C stage packages recovery | gzip -1c > "$out/release.tar.gz"
+  local -a extra=()
+  if [[ -n ${COFFEE_CONTENT_ROOT:-} ]];then
+    node candidate/scripts/release-content.mjs pack "$b" "$out"
+    extra=(stage-index.json)
+  else
+    tar -cf - -C stage packages recovery | gzip -1c > "$out/release.tar.gz"
+  fi
+  tar -czf "$out/proof.tgz" identity.txt attempts.log bundle-check.log install.log full.log post.log results previous run.sh post.sh check.mjs "${extra[@]}"
   (cd "$out" && sha256sum verified-summary.json verified.tgz proof.tgz release.tar.gz >SHA256SUMS)
   mv -T -n "$out" output
   [[ ! -e $out ]] || die 'output already present'

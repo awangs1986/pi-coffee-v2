@@ -17,7 +17,7 @@
 .release-center h3 { margin:20px 0 8px; font-size:15px; }
 .release-center details { margin-top:6px; }
 .release-center header { z-index:1; }
-#release-center-btn[hidden] { display:none; }
+#release-center-btn[hidden], #once-login-btn[hidden] { display:none; }
 @media(max-width:480px){ .release-center { padding:0 12px 14px; } .release-center table { font-size:11px; } }
 :root {
   color-scheme: light;
@@ -298,6 +298,9 @@ button:focus-visible, textarea:focus-visible, input:focus-visible, select:focus-
   box-shadow: var(--shadow-soft), 0 0 0 2px color-mix(in srgb, var(--focus) 14%, transparent);
 }
 .composer { display: flex; flex-direction: column; min-width: 0; }
+#once-login-form { max-height: 40dvh; overflow: auto; padding: 12px; border-bottom: 1px solid var(--border); }
+#once-login-form .runner-form-foot { flex-wrap: wrap; }
+#once-login-form .runner-help { margin-right: auto; }
 .composer textarea {
   border: 0; outline: 0; resize: none; background: transparent; font: inherit; line-height: 1.45;
   padding: var(--pad-composer-y) var(--space-5) 4px; min-height: 64px; max-height: min(336px, 35dvh); color: var(--text); overflow-x: hidden; overflow-y: auto;
@@ -1136,7 +1139,7 @@ a.file-chip:hover { border-color: var(--border-strong); background: var(--bg-sub
 .runner-fields label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; min-width: 0; }
 .runner-fields input, .runner-fields select, #sshme-request { box-sizing: border-box; width: 100%; min-width: 0; border: 1px solid var(--border-strong); border-radius: 6px; padding: 6px 8px; font: inherit; color: inherit; background: var(--bg); }
 #sshme-form { margin-top: 12px; }
-#sshme-duration-field[hidden], #sshme-borrow-field[hidden] { display:none; }
+#sshme-duration-field[hidden], #sshme-borrow-field[hidden], #sshme-project-field[hidden] { display:none; }
 #sshme-borrow-field { flex-direction: row; align-items: center; gap: 6px; }
 #sshme-borrow { flex: none; width: auto; padding: 0; }
 #sshme-session-state { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--accent); }
@@ -1270,7 +1273,10 @@ a.file-chip:hover { border-color: var(--border-strong); background: var(--bg-sub
 
 /* Persistent native objective; independent of per-turn activity. */
 .goal-status { display:flex;align-items:center;gap:6px;min-width:0;padding:3px 8px;font-size:12px;line-height:1.5; }
-.goal-status[hidden] { display:none; }
+.goal-status[hidden], #work-ssh-retention[hidden] { display:none; }
+#work-ssh-retention { max-height:25vh; overflow:auto; }
+#work-ssh-retention span { min-width:0; overflow-wrap:anywhere; }
+#work-ssh-retention button[hidden] { display:none; }
 .goal-label { flex-shrink:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
 .goal-status[data-status="active"] .goal-label { color:var(--accent); }
 .goal-objective { flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted); }
@@ -1308,3 +1314,9 @@ a.file-chip:hover { border-color: var(--border-strong); background: var(--bg-sub
 .service-health small, .service-health p { color: var(--text-2); font-size: 12px; grid-column: 1/-1; margin-top: 4px; line-height: 1.55; }
 .service-health [data-state="healthy"] span { color: var(--ok); }
 .service-health :is([data-state="warning"],[data-state="stale"],[data-state="unreachable"]) span { color: var(--warn); }
+
+.mishu-projects {max-height:36vh;overflow:auto;overflow-wrap:anywhere}
+.mishu-projects summary {cursor:pointer;font-weight:600;padding:.5rem 0}
+.mishu-projects textarea {display:block;width:100%;min-height:4rem;box-sizing:border-box;padding:.5rem;font:inherit;margin-bottom:.5rem}
+.mishu-projects article {padding:.6rem 0;border-top:1px solid currentColor;white-space:pre-wrap}
+.mishu-projects small {display:block;opacity:.8}

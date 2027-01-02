@@ -284,6 +284,8 @@ export type ClientFrame = (
       type: "prompt";
       requestId: string;
       text: string;
+      /** Optional upper bound on personal access, never a grant or a page ticket. */
+      sshmeRelation?: string;
       timeZone?: string;
       images?: ImageInput[];
       mode?: PromptMode;
@@ -683,11 +685,29 @@ function parseOpen(value: Record<string, unknown>): ClientFrame {
   };
 }
 
+// Interpret the Web protocol once. These labels describe an input, never a
+// permission. The Host must still consume its exact, account-scoped proof.
+export function remoteInput(id=''){
+  const associated=id.startsWith('web-sshme-continue-');
+  const personal=!associated&&id.startsWith('web-sshme-');
+  const temporary=id.startsWith('web-temporary-');
+  const borrowed=id.startsWith('web-sshme-work-test-');
+  return {sshme:personal||associated,associated,personal,temporary,borrowed,
+    personalOnly:personal&&!id.startsWith('web-sshme-work-'),singleUse:borrowed||temporary};
+}
+
 function parsePrompt(value: Record<string, unknown>): ClientFrame {
   const requestId = requiredString(value.requestId, "requestId", MAX_REQUEST_ID_CHARS);
   const text = requiredString(value.text, "text", MAX_PROMPT_CHARS);
   const timeZone = optionalString(value.timeZone, "timeZone", 80);
   const images = parseImages(value.images);
+  const relation = optionalString(value.sshmeRelation, "sshmeRelation", 36);
+  const remote = remoteInput(requestId);
+  if (relation !== undefined && (!/^[a-f0-9-]{36}$/.test(relation) ||
+    !requestId.startsWith("web-") || remote.sshme || remote.temporary ||
+    images?.length || text.trimStart().startsWith("/") || /(?:^|\n)\[已上传到工作目录的文件\](?:\r?\n|$)/u.test(text))) {
+    throw new ProtocolError("invalid_field", "A personal relationship hint requires an ordinary text prompt");
+  }
   const mode = value.mode;
   if (mode !== undefined && mode !== "prompt" && mode !== "steer" && mode !== "follow_up") {
     throw new ProtocolError("invalid_field", "mode must be prompt, steer or follow_up");
@@ -697,6 +717,7 @@ function parsePrompt(value: Record<string, unknown>): ClientFrame {
     type: "prompt",
     requestId,
     text,
+    ...(relation === undefined ? {} : {sshmeRelation:relation}),
     ...(timeZone === undefined ? {} : {timeZone}),
     ...(images === undefined ? {} : { images }),
     ...(mode === undefined || mode === "prompt" ? {} : { mode }),

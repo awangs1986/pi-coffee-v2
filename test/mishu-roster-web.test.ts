@@ -66,6 +66,7 @@ async function boot({loseReceipt=false, engine='pi'} = {}) {
     if (String(url).includes('/api/conversations/')) return new Response(null, {status:404});
     if (url === '/api/workspace') return json({conversations, projects:[], sidebar:{pinned:['task-7']}});
     if (url === '/api/mishu') {
+      expect(new Headers(init?.headers).get('x-coffee-expected-scope')).toBe('test-account');
       const body = JSON.parse(String(init?.body));
       requests.push(body);
       if (body.action === 'openRoster') return json(committed && committed === body.operationId

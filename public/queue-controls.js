@@ -1,4 +1,4 @@
-export function initQueueControls({container,send,requestId,toast,canPromote}){
+export function initQueueControls({container,send,requestId,toast,canPromote,allowsEdit=()=>true}){
  const $=id=>document.getElementById(id),dialog=$('queue-edit-dialog');
  let items=[],native={steering:[],followUp:[]},editing=null,pending=new Map(),connected=true;
  const element=(tag,cls,text)=>{const e=document.createElement(tag);e.className=cls;if(text!==undefined)e.textContent=text;return e;};
@@ -20,7 +20,7 @@ export function initQueueControls({container,send,requestId,toast,canPromote}){
    if(item.error){row.title=item.error;row.append(element('span','queue-warning',item.error));}
    const controls=element('span','queue-actions');
    for(const [kind,label] of [['edit','编辑'],['promote',item.held?'发送此条':item.status==='failed'?'重试发送':'立即插入'],['cancel','取消']]){
-    if(item.readOnly&&kind!=='cancel')continue;
+    if((item.readOnly||item.requestId?.startsWith('web-temporary-'))&&kind!=='cancel')continue;
     if(item.requestId?.startsWith('web-sshme-')&&(kind==='edit'||kind==='promote'&&item.status==='failed'&&!item.held))continue;
     if(kind==='promote'&&!canPromote())continue;
     const button=element('button','context-action',item.readOnly?'停止跟进':label);button.type='button';button.dataset.queueAction=kind;
@@ -49,6 +49,7 @@ export function initQueueControls({container,send,requestId,toast,canPromote}){
  $('queue-edit-form').onsubmit=event=>{
   event.preventDefault();if(!editing||!connected)return;
   const text=$('queue-edit-text').value;if(!text.trim()){ $('queue-edit-status').textContent='指令不能为空';return;}
+  if(!allowsEdit(text)){ $('queue-edit-status').textContent='请从 Work 输入框单独发送临时 SSH 请求。';return;}
   if([...pending.values()].some(p=>p.itemId===editing.id))return;
   const sent=action(editing,'edit',text);$('queue-edit-status').textContent=sent?'正在保存…':'未发送，内容仍保留。请检查连接及 1 MiB 传输上限。';
  };

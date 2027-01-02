@@ -1,8 +1,13 @@
+import {backupOperationId,type BackupPlugin} from './backup-plugin.js';
+import type {BackupRestore} from './backup-restore.js';
+import {sourceDescription,type BackupSource} from './backup-source.js';
 import {PluginPolicy} from '../shared/plugin-policy.js';
 import {hostPluginInventory} from './plugin-inventory.js';
 import {historyPressure,historyPressureFields,HistoryReadBusy} from './recent-history-queue.js';
 import {MaintenanceGate} from '../shared/maintenance.js';
-import {observeMaintenance,type MaintenanceRoots} from './maintenance-evidence.js';
+import {maintenanceBinding,observeMaintenance,type MaintenanceRoots} from './maintenance-evidence.js';
+import {sha} from './restore-files.js';
+import {lstat,realpath} from 'node:fs/promises';
 import {accountStorage} from './storage-usage.js';
 import {ExecutorDrains} from './executor-drain.js';
 import {coldRoute,unresolvedHandoffs,type ExecutorRelease,type ExecutorReplacement,type HandoffResult,type HandoffTarget} from './executor-handoff.js';
@@ -13,11 +18,11 @@ import {timed, type ServiceTiming} from '../shared/service-timing.js';
 import {CoffeeTools,desktopScope,hostScope} from './tool-registry/service.js';
 import {launchFields,unavailableAgent} from './native-launch.js';
 import {desktopDirectory} from './desktop-provider.js';
-import type {DesktopSnapshot,ReceiptScope} from './desktop-journal.js';
+import {desktopFacts,type DesktopSnapshot,type ReceiptScope} from './desktop-journal.js';
 import type {ManagedProvider as DesktopProvider} from './desktop-authority.js';
 import {bounded,preparationExecution} from './preparation-execution.js';
 import {fileURLToPath} from 'node:url';
-import {parsePeerInput, PEER_PATH, RELAY_REQUEST_PREFIX} from '../shared/conversation-relay.js';
+import {automatedConversationRequest, parsePeerInput, PEER_PATH, RELAY_REQUEST_PREFIX} from '../shared/conversation-relay.js';
 import {PeerAccess} from './peer-access.js';
 import { ConversationRelayStore, RelayError, relayContext, relayDenied, relayGeneration, relayReady } from './conversation-relay.js';
 import { publicDesktopPlugin, publicPluginReleases, type PluginRelease } from '../shared/plugin-release.js';
@@ -37,6 +42,8 @@ import type {GiteaBackupJob} from './gitea-backup.js';
 import type {BackupJobRunner,BackupInventoryConnection} from './backup-job-runner.js';
 import {QueueStore} from './queue-store.js';
 import {isTranscriptEvent} from '../../public/display-events.js';
+import {administratorTestDescription} from '../../public/administrator-test.js';
+import {isWorkConnectionAction,readRunnerInput,remoteInput} from '../shared/runner-input.js';
 import {parseRequestTarget} from '../shared/http.js';
 import {compactEntry,compactEvent} from "./conversation-projection.js";
 import {canLoadLegacyMishu,MishuStateError} from './mishu-state.js';
@@ -58,6 +65,9 @@ import {ConversationIndex,ConversationIndexError} from "./conversation-index.js"
 import {takeoverId,type TakeoverState} from "./takeover.js";
 
 import type { RunnerManager } from "./runners.js";
+import {connectionSettings,PendingConnectionCleanup} from './work-connections.js';
+import {editTarget,readTargets,summarizeTargets} from './test-targets.js';
+import {connectionIdentity,assistanceWorkspace,ExpiredAssistancePage,UnconfirmedAssistanceRevocation} from './sshme-continuity.js';
 import { createHash, randomUUID } from "node:crypto";
 import { SkillManager, type SkillManagerOptions } from "./skills.js";
 import { capabilitiesFor } from "../shared/protocol.js";
@@ -124,6 +134,9 @@ export interface HostServerOptions {
   collaborationScopes?: string;
   preparationBudgets?:PreparationBudgets;
   /** Trusted source coordinator; omitted until native writer custody is verified. */
+  backupPlugin?:BackupPlugin;
+  backupSource?:BackupSource;
+  backupRestore?:BackupRestore;
   backup?: {gitea?:GiteaBackupJob;giteaProfile?:string;collection?:PersonalRecoveryCollection;personal?:boolean;coordinator:BackupCoordinator; restore?:RestoreCoordinator; accountRecovery?:AccountRecoveryCoordinator; repository?:BackupRepositoryAccess; repositoryForActor?:(actor:string|undefined,dataScope:string)=>BackupRepositoryAccess|undefined; configureRepositoryForActor?:(actor:string|undefined,dataScope:string)=>Promise<void>; schedule?:BackupScheduleAccess; scheduleForActor?:(actor:string|undefined,dataScope:string)=>BackupScheduleAccess|undefined; scheduleConnection?:BackupInventoryConnection; binary?:string; activationUnavailable?:string; administrator?:string; scopes?:string[]};
 
 
@@ -204,6 +217,7 @@ interface UserSlot {
   preparation?:TaskPreparation;
   speech?:ReturnType<typeof createCompletionSpeech>;
   authenticatedActor?:string;
+  authenticatedAdministrator?:string;
   backupAdministrator?:string;
   backup?:BackupCoordinator;
   restore?:RestoreCoordinator;
@@ -254,7 +268,7 @@ function publicDesktopReceipt(state:DesktopSnapshot){
    ...(checked==='disk_verified'&&(document.progress==='waiting_reopen'||document.progress==='reopened')?{progress:document.progress}:{}),
   }}:{}),
   ...(op?{operation:{
-   operationId:safeId(op.operationId),
+   operationId:safeId(op.operationId),...desktopFacts(op),
    status:status(op.status),canReplay:false,
    dispatch:op.dispatch==='not_sent'||op.dispatch==='sent'?op.dispatch:'unknown',
    ...(progress&&['completed','partial','started','unknown','not_started'].includes(progress)?{progress}:{}),
@@ -280,7 +294,17 @@ export interface HostAddress {
 export class HostServer {
   private readonly maintenance:MaintenanceGate;
   private readonly pluginPolicy:PluginPolicy;
-  private lastInterruptGeneration=0;
+  // Private evidence on this exact Host instance. The Supervisor owns the
+  // durable operation and authorization. Never infer an acknowledgement
+  // from an empty registry after a new Host has taken over.
+  private lastInterrupt?:{operationId:string;generation:number;turns:string;queues:string;
+    saved:string;phase:'issued'|'acknowledged'};
+  private interruptEvidence(){
+    const receipt=this.lastInterrupt;
+    if(!receipt)return;
+    const gate=this.maintenance.read();
+    if(gate?.operationId===receipt.operationId&&gate.generation>=receipt.generation)return {...receipt};
+  }
   private readonly host: string;
   private readonly port: number;
   private readonly token?: string;
@@ -343,12 +367,11 @@ export class HostServer {
     this.pluginPolicy=new PluginPolicy(options.pluginPolicyFile);
     this.coffee=new CoffeeTools(options.desktopProvider,options.toolReleases,this.pluginPolicy);
     this.detachWithdrawal=options.desktopProvider?.subscribe?.((binding,notice)=>{
-      if(binding.target.purpose!=='testing')return;
       const {scope,task,generation}=binding;
       void this.slots.get(hostScope(scope))?.then(async slot=>{
         const current=await this.desktopReceiptBinding(slot,task);
         if(current&&current.binding.scope===scope&&current.binding.generation===generation&&
-           binding.target.revision===current.binding.target.revision)
+           binding.target.purpose===current.binding.target.purpose&&binding.target.revision===current.binding.target.revision)
           slot.registry.get(task)?.desktopStopped(notice);
       }).catch(()=>{ /* The private receipt remains available on reconnect. */ });
     });
@@ -384,6 +407,13 @@ export class HostServer {
     };
     const handleRequest = (request:IncomingMessage, response:import("node:http").ServerResponse) => {
       if(this.closing){json(response,503,{error:"Host is stopping"});return;}
+      if(request.url==='/work-status'&&['127.0.0.1','::1','::ffff:127.0.0.1'].includes(request.socket.remoteAddress??'')){
+        if(this.rejectMaintenance(response))return;
+        const operation=this.coffee.workStatus(request,response);
+        this.apiOperations.add(operation);
+        void operation.finally(()=>this.apiOperations.delete(operation));
+        return;
+      }
       if(request.url?.startsWith("/api/")) {
         const mutating=request.method!=='GET'||request.url.endsWith('/retry');
         if(mutating)this.mutatingRequests++;
@@ -432,7 +462,10 @@ export class HostServer {
       const user = normalizeUsername(request.headers[USER_HEADER]);
       const actor=normalizeUsername(request.headers[ACTOR_HEADER]);
       const owner = this.slotFor(user);
-      const slot = owner.then(slot=>({...slot,authenticatedActor:actor,...(this.options.backup?.repositoryForActor?{repository:repositoryClientOrUnavailable(()=>this.options.backup!.repositoryForActor!(actor,user??LEGACY_BACKUP_SCOPE))}:{}),...(this.options.backup?.scheduleForActor?{schedule:scopedSchedule(()=>this.options.backup!.scheduleForActor!(actor,user??LEGACY_BACKUP_SCOPE))}:{})}));
+      const slot = owner.then(slot=>({...slot,authenticatedActor:actor,
+        // A tokenless local Host cannot authenticate forwarded actor headers.
+        authenticatedAdministrator:this.token?.trim() && actor===slot.backupAdministrator ? actor : undefined,
+        ...(this.options.backup?.repositoryForActor?{repository:repositoryClientOrUnavailable(()=>this.options.backup!.repositoryForActor!(actor,user??LEGACY_BACKUP_SCOPE))}:{}),...(this.options.backup?.scheduleForActor?{schedule:scopedSchedule(()=>this.options.backup!.scheduleForActor!(actor,user??LEGACY_BACKUP_SCOPE))}:{})}));
       const hostSocket = new HostSocket(socket, slot, this.transfer, (scope, sessionId) => {
         // HTTP logout and upload imports check the canonical slot by identity.
         // The actor-specific WebSocket view is a copy, not the grant owner.
@@ -472,33 +505,110 @@ export class HostServer {
   /** Private operator channel only. This augments disk and device checks
    * with live admission state, without opening cold tasks or exposing IDs. */
   async maintenanceWork(interrupt?:{operationId:string;generation:number;turns:string;queues:string}){
-    if(!this.options.maintenanceRoots)throw Error('Maintenance scope unavailable');
+    const roots=this.options.maintenanceRoots;
+    if(!roots)throw Error('Maintenance scope unavailable');
     const slots=await Promise.all([...this.slots.values()]);
-    const allTurns=()=>slots.map(slot=>[slot.user??'',slot.registry.maintenanceTurns()] as const);
+    const allTurns=()=>slots.map(slot=>[slot.user??'',slot.registry.maintenanceTurns(),slot.registry.maintenanceExecutors()] as const);
     const running=allTurns();
-    const turns=createHash('sha256').update(JSON.stringify(running)).digest('hex');
-    const cold=await observeMaintenance(this.options.maintenanceRoots,
-      new Map(running.map(([name,rows])=>[name,new Set(rows.map(([id])=>id))])));
-    if(this.slots.size!==slots.length||JSON.stringify(allTurns())!==JSON.stringify(running))
-      throw Error('Maintenance changed');
-    const observe=()=>slots.reduce((state,slot)=>{
-      const live=slot.registry.maintenanceSummary();
-      state.busy+=live.busy;
-      state.writes ||= live.writes || slot.lifecycleLocks.size>0;
-      return state;
-    },{busy:0,writes:!!(cold.writes||this.closing||this.taskPreparations.size||this.mutatingRequests||
-      this.options.backup?.coordinator.captureInFlight||this.transfer?.maintenanceWrites()||this.options.maintenanceWrites?.())});
-    const devices=cold.devices||this.coffee.maintenanceBlocked();
-    if(interrupt){
+    const active=new Map(running.map(([name,rows])=>[name,new Map(rows.map(row=>[row.id,row.commands]))]));
+    const targets=running.flatMap(([name,rows],i)=>rows.map(turn=>({turn,name,slot:slots[i],
+      session:slots[i].registry.get(turn.id)!})));
+    const forceScopes=[...new Set(running.filter(([,rows,owners])=>rows.length||owners.length).map(([name])=>sha(name)))].sort();
+    const managed=running.reduce((sum,[,,executors])=>sum+executors.filter(([,owner])=>owner).length,0);
+    const unchanged=()=>{
+      if(this.slots.size!==slots.length||JSON.stringify(allTurns())!==JSON.stringify(running)||
+          targets.some(({turn,session,slot})=>slot.registry.get(turn.id)!==session))
+        throw Error('Maintenance changed');
+    };
+    const inspect=async()=>{
+      const {running:disk,...cold}=await observeMaintenance(roots,active);
+      const proofs=await Promise.all(targets.map(async({turn,name,slot,session})=>{
+        const saved=disk.get(JSON.stringify([name,turn.id]));
+        const store=slot.workspaces;
+        if(!turn.eligible||!store||!slot.index||!saved?.receipt||
+            [...this.preparationScopes.get(store)?.registries??[]].some(owner=>owner!==slot.registry&&owner.get(turn.id)))return;
+        const owner=await this.executorIdentity(slot.user,turn.id);
+        const task=await store.lookup(turn.id);
+        if(!owner||owner.expectedOwnerEpoch!==turn.owner||!task?.cwd||task.runState!=='running'||
+           task.lastRunStatus!=='running'||maintenanceBinding(task)!==saved.binding||
+           JSON.stringify(saved.held)!==JSON.stringify(session.queueFrame.items.map(row=>row.id)))return;
+        const cwd=await store.cwd(turn.id).catch(()=>undefined);
+        if(!cwd||cwd!==task.cwd||await realpath(cwd)!==cwd)return;
+        const directory=await lstat(cwd,{bigint:true});
+        if(!directory.isDirectory())return;
+        const tools=await this.toolActivity(slot.user,turn.id);
+        if(tools.unknown||tools.inFlight||tools.unresolved||tools.revoking||tools.revoked)return;
+        return {binding:saved.binding,receipt:saved.receipt,dev:String(directory.dev),ino:String(directory.ino),revision:tools.revision};
+      }));
+      unchanged();
+      const turns=sha(JSON.stringify([running,proofs]));
+      const live=slots.reduce((state,slot)=>{
+        const summary=slot.registry.maintenanceSummary();
+        state.busy+=summary.busy;
+        state.writes ||= summary.writes || slot.lifecycleLocks.size>0;
+        return state;
+      },{busy:0,writes:!!(cold.writes||running.some(([, ,owners])=>owners.some(([, ,state])=>state==='unknown'))||this.closing||
+        this.taskPreparations.size||this.mutatingRequests||this.options.backup?.coordinator.captureInFlight||
+        this.transfer?.maintenanceWrites()||this.options.maintenanceWrites?.())});
+      const devices=cold.devices||this.coffee.maintenanceBlocked();
+      const interruptible=live.busy>0&&live.busy===targets.length&&proofs.every((proof,i)=>proof&&
+        this.coffee.maintenanceToolReady(targets[i].name,targets[i].turn.id,proof.revision))&&
+        !live.writes&&!devices&&!cold.queues.pending&&!cold.queues.unknown;
+      return {...cold,...live,turns,devices,managed,forceScopes,interruptible};
+    };
+    if(!interrupt){
+      const work=await inspect(),interruptReceipt=this.interruptEvidence();
+      return {...work,...(interruptReceipt?{interruptReceipt}:{})};
+    }
+    const gate=()=>{
       const record=this.maintenance.read();
       if(record?.phase!=='interrupting'||record.deadline<=Date.now()||record.operationId!==interrupt.operationId||
-        record.generation!==interrupt.generation||record.generation<=this.lastInterruptGeneration||
-        observe().writes||devices||cold.queues.pending||cold.queues.unknown||
-        turns!==interrupt.turns||cold.queues.digest!==interrupt.queues)throw Error('Maintenance changed');
-      this.lastInterruptGeneration=record.generation;
-      await Promise.all(slots.map(slot=>slot.registry.interruptManaged()));
-    }
-    return {...cold,...observe(),turns,devices};
+        record.generation!==interrupt.generation||record.generation<=(this.lastInterrupt?.generation??0)||
+        record.operationId===this.lastInterrupt?.operationId)
+        throw Error('Maintenance changed');
+      return record.deadline;
+    };
+    const check=(work:Awaited<ReturnType<typeof inspect>>)=>{
+      unchanged();
+      if(!work.interruptible||work.turns!==interrupt.turns||work.queues.digest!==interrupt.queues||
+          this.coffee.maintenanceBlocked())throw Error('Maintenance changed');
+    };
+    const deadline=gate();
+    const release=targets.map(({session})=>session.holdRetirement());
+    try{
+      check(await bounded(inspect,deadline-Date.now()));
+      const histories=await bounded(()=>Promise.all(targets.map(async({session,slot,turn})=>{
+        const history=await session.saveMaintenanceTurn(async snapshot=>{
+          if(gate()!==deadline)throw Error('Maintenance changed');
+          unchanged();
+          await slot.workspaces!.exportHistory(turn.id,snapshot,true);
+        });
+        await Promise.all([slot.index!.flush(turn.id),slot.workspaces!.runStatuses()]);
+        return history;
+      })),deadline-Date.now());
+      const frozen=await bounded(inspect,deadline-Date.now());
+      check(frozen);
+      if(histories.some(row=>!row.current())||gate()!==deadline)throw Error('Maintenance changed');
+      const {operationId,generation,turns,queues}=interrupt;
+      const saved=sha(JSON.stringify([operationId,generation,turns,queues,frozen.continuity,histories.map(row=>row.digest)]));
+      const issued={operationId,generation,turns,queues,saved,phase:'issued' as const};
+      this.lastInterrupt=issued;
+      // All owners have passed the same frozen cut. Never select fresh targets
+      // after an await or treat a Stop reply as proof of process exit.
+      const stops=targets.map(async({session,slot,turn})=>{
+        await session.interruptTurn(turn);
+        const [statuses]=await Promise.all([slot.workspaces!.runStatuses(),slot.index!.flush(turn.id)]);
+        if(statuses.get(turn.id)?.runStatus!=='interrupted')throw Error('Maintenance outcome unknown');
+      });
+      const settled=Promise.all(stops).then(()=>{
+        // A delayed native terminal can attest the original request. It may
+        // never authorize a new control or change another operation.
+        if(this.lastInterrupt===issued)this.lastInterrupt={...issued,phase:'acknowledged'};
+      });
+      await bounded(()=>settled,deadline-Date.now());
+      return {...frozen,saved,interruptReceipt:this.interruptEvidence(),interruptible:false,
+        busy:slots.reduce((n,s)=>n+s.registry.maintenanceSummary().busy,0)};
+    }finally{for(const unpin of release)unpin();}
   }
   // Trusted in-process publication only. Do not open a scope, install a
   // provider, or expose per-user grants to the resident control socket.
@@ -513,7 +623,8 @@ export class HostServer {
     const mask=policy??this.pluginPolicy.snapshot();
     for(const row of inventory?.plugins??[]){
       if((row.id==='runner.inspect'&&!mask.inspect)||(row.id==='desktop-runner'&&!mask.desktop)){
-        row.state='disabled';delete row.effectiveVersion;
+        row.state=row.id==='desktop-runner'&&!this.coffee.desktopReturned()?'unavailable':'disabled';
+        delete row.effectiveVersion;
       }
     }
     return {inventory,policy};
@@ -555,6 +666,43 @@ export class HostServer {
     const rawActor=req.headers[ACTOR_HEADER],actor=normalizeUsername(rawActor);
     if(rawActor!==undefined&&!actor){json(res,400,{error:'Valid actor identity required'});return;}
     if ((rawUser!==undefined && !user) || (!user && this.requireUser)) {json(res,400,{error:"Valid user identity required"});return;}
+    if(req.url==='/api/backup-source'){
+      // Local service transport only. No Web proxy, caller-chosen actor, slot
+      // creation or platform writer admission during a consistent read.
+      res.setHeader('cache-control','no-store');
+      if(req.method!=='POST'){json(res,405,{error:'Use POST'});return;}
+      if(!['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress??'')||
+          actor!==(this.options.backup?.administrator??(process.env.PI_COFFEE_BACKUP_ADMIN?.trim() || "!disabled!"))||user!==actor){
+        json(res,403,{error:'forbidden'});return;
+      }
+      const source=this.options.backupSource;
+      if(!source){json(res,503,{error:'source_unavailable'});return;}
+      const input=await readJson(req,1024*1024);
+      if(input?.action==='describe'&&Object.keys(input).length===1){json(res,200,sourceDescription);return;}
+      if(!input||Object.keys(input).length!==2){json(res,400,{error:'invalid_request'});return;}
+      if(!['status','restore-status'].includes(input.action)&&this.rejectMaintenance(res))return;
+      try{
+        if(['restore-preview','restore-confirm','restore-status'].includes(input.action)){
+          const restore=this.options.backupRestore;
+          if(!restore){json(res,503,{error:'restore_unavailable'});return;}
+          const reply=await withBackupRequestIdentity(actor,user,async()=>{
+            if(input.action==='restore-status'&&backupOperationId(input.operationId))return restore.status(actor,input.operationId);
+            if(input.action==='restore-preview'&&input.request)return restore.preview(actor,input.request);
+            if(input.action==='restore-confirm'&&input.request)return restore.confirm(actor,input.request);
+            throw new BackupError('invalid_request','Invalid restore request');
+          });
+          json(res,200,reply);return;
+        }
+        if(input.action==='export'&&input.request){json(res,200,await source.export(input.request));return;}
+        if((input.action==='status'||input.action==='release')&&backupOperationId(input.operationId)){
+          json(res,200,await source[input.action as 'status'|'release'](input.operationId));return;
+        }
+        json(res,400,{error:'invalid_request'});
+      }catch(error){
+        json(res,409,{error:error instanceof BackupError?error.code:'source_unavailable'});
+      }
+      return;
+    }
     const preview = req.url === '/api/storage/preview';
     if (preview || req.url === '/api/storage' || req.url?.startsWith('/api/storage?')) {
       res.setHeader('cache-control','no-store');
@@ -616,7 +764,14 @@ export class HostServer {
       }
       if(this.rejectMaintenance(res))return;
       try{
+        const desktop=input.selection?.plugin==='desktop-runner';
+        if(desktop&&input.selection.enabled===true&&!this.coffee.desktopReturned()){
+          json(res,409,{error:'desktop_stop_unconfirmed'});return;
+        }
         const next=this.pluginPolicy.change(input.selection);
+        if(desktop&&!next.desktop&&!await this.coffee.disableDesktop()){
+          json(res,409,{error:'desktop_stop_unconfirmed'});return;
+        }
         const policy=this.pluginPolicy.read();
         if(JSON.stringify(next)!==JSON.stringify(policy))throw Error();
         json(res,200,{policy});
@@ -642,6 +797,42 @@ export class HostServer {
       json(res,503,{error:'MISHU is disabled on this Host'});return;
     }
     if(req.url==='/api/backup'&&!identified)return withBackupRequestIdentity(actor,user??LEGACY_BACKUP_SCOPE,()=>this.handleApi(req,res,admitted,true));
+    if(req.url==='/api/backup'&&this.options.backupPlugin&&req.method==='POST'){
+      res.setHeader('cache-control','no-store');
+      if(actor!==(this.options.backup?.administrator??(process.env.PI_COFFEE_BACKUP_ADMIN?.trim() || "!disabled!"))){json(res,403,{error:'Backup administrator required'});return;}
+      const input=await readJson(req,1024*1024);
+      const {backupPlugin,backupSource}=this.options;
+      if(input?.action==='plugin-schedule-status'&&Object.keys(input).length===2){
+        if(!backupSource?.managedScopes.includes(input.scope)){json(res,403,{error:'forbidden'});return;}
+        try{json(res,200,await backupPlugin.scheduleStatus(input.scope));}
+        catch{json(res,503,{error:'独立备份日程暂不可用。'});}
+        return;
+      }
+      if(!backupOperationId(input?.operationId)){json(res,400,{error:'Invalid operation ID'});return;}
+      try{
+        if(input.action==='plugin-retention-status'&&Object.keys(input).length===3){
+          const scope=input.scope;
+          if(typeof scope!=='string'||![user??LEGACY_BACKUP_SCOPE,'__service_gitea__',...backupSource?.managedScopes??[]].includes(scope)){
+            json(res,403,{error:'Scope unavailable'});return;
+          }
+          json(res,200,await backupPlugin.retentionStatus(input.operationId,scope));return;
+        }
+        if(input.action==='plugin-status'&&Object.keys(input).length===2){
+          json(res,200,await backupPlugin.manualStatus(input.operationId,backupSource));return;
+        }
+        if(input.action==='plugin-run'&&Object.keys(input).length===3&&input.selection){
+          if(!backupSource){json(res,503,{error:'source_unavailable'});return;}
+          json(res,200,await backupPlugin.run(backupSource,input.operationId,input.selection));return;
+        }
+        json(res,400,{error:'Invalid backup request'});
+      }catch(error){
+        if(error instanceof BackupError){
+          json(res,error.code==='invalid_selection'||error.code==='invalid_request'?400:409,{error:error.code});return;
+        }
+        json(res,503,{error:'无法核实备份状态，请稍后按原操作号查询。',operationId:input.operationId,state:'unknown'});
+      }
+      return;
+    }
     let slot:UserSlot;
     try {slot=await this.slotFor(user);} catch {json(res,503,{error:"User scope unavailable"});return;}
     if(req.method==='POST'&&req.url!=='/api/backup'&&slot.workspaces?.backupWriterFence&&!admitted){
@@ -665,6 +856,18 @@ export class HostServer {
       if(!slot.workspaces){json(res,503,{error:'Task storage unavailable'});return;}
       const coordinator=this.options.backup?.coordinator;
       const administrator=this.options.backup?.administrator??(process.env.PI_COFFEE_BACKUP_ADMIN?.trim() || "!disabled!"),dataScope=slot.user??LEGACY_BACKUP_SCOPE;
+      const plugin=this.options.backupPlugin;
+      if(plugin){
+        res.setHeader('cache-control','no-store');
+        const canManage=actor===administrator;
+        if(req.method==='GET'){
+          const description=await plugin.describe().catch(()=>({available:false}));
+          json(res,200,{schemaVersion:1,scope:dataScope,canManage,managedScopes:canManage?this.options.backupSource?.managedScopes??[]:[],tasks:await backupStatuses(slot),
+            restores:[],accountRestores:[],excludedEngines:DEFERRED_BACKUP_ENGINES,plugin:description});
+          return;
+        }
+        json(res,405,{error:'Use GET or POST'});return;
+      }
       const repositoryFor=(target:UserSlot)=>this.options.backup?.repositoryForActor?this.options.backup.repositoryForActor(actor,target.user??LEGACY_BACKUP_SCOPE):this.options.backup?.repository;
       const status=async(target:UserSlot)=>{
         const saved=await repositoryStatus(()=>repositoryFor(target),target.user??LEGACY_BACKUP_SCOPE,this.options.backup?.activationUnavailable);
@@ -881,7 +1084,8 @@ export class HostServer {
         try{
           const input=await readJson(req,32768);
           if(this.rejectMaintenance(res))return;
-          if(input.action==='capabilities')json(res,200,{schemaVersion:1,enabled:true,secretaryId:await slot.roster.secretaryId()});
+          if(input.action==='capabilities')json(res,200,{schemaVersion:1,enabled:true,...slot.roster.projectCapabilities,secretaryId:await slot.roster.secretaryId()});
+          else if(input.action==='submitGoal'||input.action==='goalStatus'||input.action==='dispatchGoal')json(res,200,await slot.roster.goal(input));
           else if(input.action==='openRoster')json(res,200,await slot.roster.openRoster(input.operationId,input.fromId));
           else if(input.action==='memoryChoice')json(res,200,await slot.roster.memoryChoice(input));
           else if(typeof input.action==='string'&&input.action.startsWith('wechat'))json(res,200,await slot.roster.wechat.handle(input));
@@ -979,7 +1183,7 @@ export class HostServer {
         // The provider read can outlive the grant, device or task generation.
         const current=await this.desktopReceiptBinding(slot,id);
         if(current?.key!==access.key){json(res,404,{error:'Desktop receipt unavailable'});return;}
-        json(res,200,{conversationId:id,binding:access.key,receipt:snapshot?publicDesktopReceipt(snapshot):null});
+        json(res,200,{conversationId:id,binding:access.key,receipt:snapshot?{...publicDesktopReceipt(snapshot),purpose:access.binding.target.purpose}:null});
       }catch{json(res,503,{error:'Desktop receipt unavailable'});}
       return;
     }
@@ -1054,12 +1258,18 @@ export class HostServer {
       return;
     }
     if(req.url === "/api/revoke-files" && req.method === "POST") {
-      slot.sshme?.revokeAssistance();
+      // A failed disk revocation must not leave transfers or temporary
+      // credentials live. The gateway will retry an unacknowledged logout.
+      slot.registry.invalidateAdmissions();
+      this.coffee.revokeTemporary(user??'');
+      const failed=await slot.sshme?.revokeAssistance().then(()=>false,()=>true);
       await this.coffee.revalidate(user??'');
       for(const [grant,target] of this.transferTargets)if(await target.slot===slot){
         await this.transfer?.revoke(grant);this.transferTargets.delete(grant);
       }
-      json(res,200,{ok:true});return;
+      if(failed)json(res,503,{error:'sshme_revocation_pending'});
+      else json(res,200,{ok:true});
+      return;
     }
     if (req.url === '/api/release' && req.method === 'GET') {
       const monitorDirectory = this.options.diskBackupStatusDir;
@@ -1126,8 +1336,50 @@ export class HostServer {
       if(req.method!=="POST"){json(res,405,{error:"Use POST for scoped runner requests"});return;}
       try {
         const personal=req.url==='/api/sshme';
-        const input=await readJson(req,personal?1024*1024:65536);
+        const input=personal?await readJson(req,1024*1024):await readRunnerInput(req);
         if(this.rejectMaintenance(res))return;
+        if(!personal&&isWorkConnectionAction(input.action)){
+          const task=typeof input.conversationId==='string'?await slot.workspaces?.lookup(input.conversationId):undefined;
+          if(this.closing||!relayReady(task)||task.id!==input.conversationId||task.workspaceKind!=='project'||slot.lifecycleLocks.has(task.id)||this.rejectMaintenance(res)){
+            if(!res.headersSent)json(res,409,{error:'temporary_target_unavailable'});
+            return;
+          }
+          try{
+            const project=connectionIdentity(task);
+            if(input.action!=='temporary'){
+              if(!slot.sshme)throw Error('invalid_connection');
+              res.setHeader('cache-control','no-store');
+              const stores=slot.sshme.connectionStores(task.id,project,task.projectId),generation=temporaryGeneration(task);
+              const current=stores[0].store.editorFence(()=>
+                !this.closing&&!slot.lifecycleLocks.has(task.id)&&relayReady(task)&&temporaryGeneration(task)===generation);
+              if(input.action==='select_target'){
+                const result=await editTarget(stores,input,generation,current);
+                json(res,result.status==='verified'?200:409,result);return;
+              }
+              const testChoices=input.action==='connection_settings'?
+                await readTargets(stores).then(summarizeTargets,()=>({unavailable:true})):undefined;
+              json(res,200,{...await connectionSettings(stores,input,generation,current),testChoices});
+              return;
+            }
+            const store=slot.sshme?.forConversation(task.id).connections;
+            const modes=Array.isArray(input.retention)?input.retention:[input.retention];
+            if(Array.isArray(input.retention)&&(!Array.isArray(input.targets)||modes.length!==input.targets.length)||
+              input.retention!==undefined&&modes.some((mode:unknown)=>mode!=='once'&&mode!=='conversation'))throw Error('invalid_retention');
+            const persistent=modes.includes('conversation');
+            if(persistent&&!store)throw Error('invalid_retention');
+            // Bind exactly the text and image fields the WS decoder will deliver.
+            const frame=decodeClientFrame(JSON.stringify({v:PROTOCOL_VERSION,type:'prompt',
+              requestId:'web-temporary-'+randomUUID(),text:input.text,images:input.images}));
+            if(frame.type!=='prompt'||frame.text.trimStart().startsWith('/'))throw Error('invalid_temporary_target');
+            json(res,200,this.coffee.temporary.prepare(user??'',task.id,temporaryGeneration(task),frame.text,input.targets,frame.images??[],
+              persistent?await store!.snapshot(project):undefined,Array.isArray(input.retention)?modes:undefined));
+          }
+          catch(error){
+            if(error instanceof PendingConnectionCleanup)json(res,409,{error:'connection_cleanup_pending'});
+            else json(res,400,{error:input.action==='temporary'?'invalid_temporary_target':'invalid_connection'});
+          }
+          return;
+        }
         if(input.action==='desktopReport'){
           if(personal||Object.keys(input).some(key=>key!=='action'&&key!=='eventId')||
             typeof input.eventId!=='string'||input.eventId.length!==36){
@@ -1143,8 +1395,8 @@ export class HostServer {
           return;
         }
         const taskId=input.conversationId,workspace=slot.workspaces,transfer=this.transfer;
-        if(personal&&slot.lifecycleLocks.has(taskId)&&['sshme','associate','resume_testing'].includes(input.action))
-          throw Error('任务正在切换，请稍后重新确认 /sshme');
+        if(personal&&slot.lifecycleLocks.has(taskId)&&input.action!=='list')
+          throw Error('任务正在切换，请稍后重试');
         const bindUploads=personal&&typeof taskId==='string'&&workspace&&transfer
           ? (files:unknown,manifest:string)=>transfer.bindAssistanceUploads(transferScope(user,taskId),workspace,taskId,files,manifest)
           : undefined;
@@ -1160,16 +1412,21 @@ export class HostServer {
           if(!relayReady(task)||task.workspaceKind!=='project'||slot.registry.get(task.id)?.blocksProjectRoute)
             throw Error('请先等待当前 Work 任务空闲后再切回测试机');
         }
-        const result=personal?await manager.forConversation(taskId).handle(input,bindUploads):await manager.handleWeb(input);
+        const result=personal?await manager.forConversation(taskId,assistanceWorkspace(workspace,taskId)).handle(input,bindUploads):await manager.handleWeb(input,this.options.desktopProvider?.targetPlatforms);
         if(personal&&['save','delete','sshme','end_sshme','resume_testing'].includes(input.action))await this.coffee.revalidate(user??'',taskId);
         if(!personal&&['desktop','delete','save'].includes(input.action)){
           await this.coffee.revalidate(user??'');
           const tasks=new Set([...this.sockets].filter(s=>s.user===user).map(s=>s.sessionId));
           for(const id of tasks)if(id)slot.registry.get(id)?.announce({type:'desktop_receipt_changed'});
         }
-        json(res,200,!personal&&input.action==='list'?{...result as object,deviceDesktopReady:!!this.options.desktopProvider}:result);
+        const provider=this.options.desktopProvider,platforms=provider?.targetPlatforms;
+        json(res,200,!personal&&input.action==='list'?{...result as object,
+          deviceDesktopReady:desktopDirectory(provider).availability==='registered',
+          ...(platforms?{deviceDesktopPlatforms:[...platforms]}:{})}:result);
       }
-      catch(error){json(res,409,{error:error instanceof Error ? error.message : "Runner operation failed"});}
+      catch(error){json(res,409,{error:error instanceof Error ? error.message : "Runner operation failed",
+        ...(error instanceof ExpiredAssistancePage?{code:'sshme_page_expired'}:
+          error instanceof UnconfirmedAssistanceRevocation?{code:'sshme_revocation_pending'}:{})});}
       return;
     }
     if(req.url === "/api/skills") {
@@ -1228,7 +1485,9 @@ export class HostServer {
       if(req.method === "GET") {
         const state=await ws.list();
         this.options.timing?.workspaceRead(res);
-        json(res,200,{...state,capabilities:{...state.capabilities,taskRepositories:true}});return;
+        const active=new Set(await slot.sshme?.savedTasks().catch(()=>slot.sshme?.resumableTasks()));
+        json(res,200,{...state,...(slot.sshme?{sshmeActive:state.conversations.filter(c=>active.has(c.id)&&relayReady(c)).map(c=>c.id)}:{}),
+          capabilities:{...state.capabilities,taskRepositories:true,...(slot.sshme?{sshmeResume:true,sshmePlainInput:true,...(slot.runners?{workConnections:true}:{})}:{})}});return;
       }
       if(req.method!=="POST") {json(res,405,{error:"Method not allowed"});return;}
       const input=await readJson(req);
@@ -1265,7 +1524,8 @@ export class HostServer {
         const history=await session.getHistory();
         if(!history.entries.length){json(res,200,task);return;}
         const listing=(await slot.registry.list()).find(row=>row.id===id);
-        slot.sshme?.forConversation(id).revokeAssistance();
+        this.coffee.revokeTemporary(user??'',id);
+        slot.sshme?.retireConversation(id);
         await slot.mishu?.revokeConversation(id);
         await slot.roster?.revokeConversation(id);
         await session.clearContext({id:input.operationId,expectedNativeId:input.expectedNativeId,title:listing?.name||listing?.preview||'Chat'});
@@ -1299,7 +1559,9 @@ export class HostServer {
           const live=slot.registry.get(id)??(await slot.registry.open(id)).session;
           await requireTaskIdle(live,{native:true});
           await slot.registry.stopIdle(id);stopped=true;await slot.factory.resetTaskRuntime?.(id);
-          json(res,200,workspaceResult(await ws.bindTaskGitHubAccount(id,input.accountId)));
+          const bound=await ws.bindTaskGitHubAccount(id,input.accountId);
+          this.coffee.revokeTemporary(user??'',id);
+          json(res,200,workspaceResult(bound));
         }finally{
           release();
           if(stopped)for(const socket of this.sockets)if(socket.user===slot.user&&socket.sessionId===id)socket.close();
@@ -1312,7 +1574,9 @@ export class HostServer {
         try {
           for(const id of ids){const live=slot.registry.get(id)??(await slot.registry.open(id)).session;await requireTaskIdle(live);}
           for(const id of ids){await slot.registry.stopIdle(id);await slot.factory.resetTaskRuntime?.(id);for(const socket of this.sockets)if(socket.user===slot.user&&socket.sessionId===id)socket.close();}
-          json(res,200,await ws.bindGitHubProject(input.projectId,input.accountId));
+          const bound=await ws.bindGitHubProject(input.projectId,input.accountId);
+          for(const id of ids)this.coffee.revokeTemporary(user??'',id);
+          json(res,200,bound);
         }finally{release();}return;
       }
       if(input.action==='takeover'){
@@ -1329,7 +1593,8 @@ export class HostServer {
         const listing=(await slot.registry.list()).find(s=>s.id===id);
         const title=listing?.name||listing?.preview;
         const operation:TakeoverState={...(title?{title}:{}),id:takeoverId(),from:input.expectedEngine,to:input.engine,status:'preparing',at:new Date().toISOString()};
-        slot.sshme?.forConversation(id).revokeAssistance();
+        this.coffee.revokeTemporary(user??'',id);
+        slot.sshme?.retireConversation(id);
         await slot.mishu?.revokeConversation(id);
         await slot.roster?.revokeConversation(id);
         await ws.beginTakeover(id,operation);
@@ -1427,7 +1692,12 @@ export class HostServer {
         case "github_repos": result=await ws.githubRepositories(input.accountId);break;
         case "github_project": result=await ws.registerGitHubProject(input.repository,input.accountId);break;
         case "project": result=await ws.createProject(input.name,input.url);break;
-        case "bind_project": result=await ws.bindProjectRepository(input.projectId,input.repoUrl,input.repoId,input.webUrl);break;
+        case "bind_project": {
+          const ids=(await ws.list()).conversations.filter(c=>c.projectId===input.projectId).map(c=>c.id);
+          result=await ws.bindProjectRepository(input.projectId,input.repoUrl,input.repoId,input.webUrl);
+          for(const id of ids)this.coffee.revokeTemporary(user??'',id);
+          break;
+        }
         case "import": {
           if(!this.transfer || typeof input.scope!=="string" || typeof input.file!=="string")throw new Error("Upload a ZIP to a conversation inbox first");
           const target=this.transferTargets.get(input.scope);
@@ -1439,7 +1709,7 @@ export class HostServer {
           result=input.workspaceKind==='chat' ? await ws.createChatConversation(input.id,parseAgentEngine(input.engine)) : await ws.createConversation(input.projectId,input.branch,input.id,parseAgentEngine(input.engine));break;
         case "continue": result=await ws.continueFrom(input.projectId,input.sourceBranch,input.sourceSha,input.id,parseAgentEngine(input.engine));break;
         case "migration_plan": result=await ws.migrationPlan(input.id);break;
-        case "migrate": result=await ws.migrateConversation(input.id);break;
+        case "migrate": result=await ws.migrateConversation(input.id);this.coffee.revokeTemporary(user??'',input.id);break;
         case "checkpoint": result=await ws.checkpoint(input.id,input.paths,input.message);break;
         case "sync": result=await ws.pushCheckpoint(input.id);break;
         case "pull_request": result=await ws.openPullRequest(input.id,input.title);break;
@@ -1451,6 +1721,10 @@ export class HostServer {
             if(!(await slot.registry.list()).some(s=>s.id===input.id))throw new Error("Unknown conversation");
             result=await ws.archiveLegacy(input.id,input.action==="archive");
           }
+          if(input.action==='archive'){
+            this.coffee.revokeTemporary(user??'',input.id);
+            await slot.sshme?.revokeConversation(input.id);
+          }
           break;
         }
         case "delete": {
@@ -1459,11 +1733,18 @@ export class HostServer {
           // Cleanup fails closed if LSP cannot be loaded: do not delete a tree
           // that might still have a daemon using it. Basic conversations remain available.
           await (await import('pi-coffee-lsp')).stopLspDaemon(taskNamespace(user,input.id));
-          if(await ws.lookup(input.id)) result=await ws.deleteWorkspace(input.id,input.confirmation,()=>slot.registry.delete(input.id),input.includeLocalFiles===true);
+          // Called only after exact confirmation and workspace safety checks.
+          // Keep the archived record until private cleanup and history succeed.
+          const removeHistory=async()=>{
+            await slot.sshme?.deleteConversation(input.id);
+            return slot.registry.delete(input.id);
+          };
+          if(await ws.lookup(input.id)) result=await ws.deleteWorkspace(input.id,input.confirmation,removeHistory,input.includeLocalFiles===true);
           else {
             if(input.id!==input.confirmation || !await ws.isArchived(input.id))throw new Error("Archive and confirm the exact conversation ID first");
-            await slot.registry.delete(input.id);await ws.archiveLegacy(input.id,false);result={ok:true,retained:["legacy workspace","uploads"]};
+            await removeHistory();await ws.archiveLegacy(input.id,false);result={ok:true,retained:["legacy workspace","uploads"]};
           }
+          this.coffee.revokeTemporary(user??'',input.id);
           await slot.index?.remove(input.id);
           break;
         }
@@ -1518,6 +1799,10 @@ export class HostServer {
       }
       checkRepositoryRevision(await ws.lookup(id),input.expectedRevision,true);
       const result=await ws.changeTaskRepository(id,input);
+      for(const owner of owners){
+        this.coffee.revokeTemporary(owner.user??'',id);
+        await owner.sshme?.revokeConversation(id);
+      }
       changed=true;
       return result;
     }finally{
@@ -1589,6 +1874,7 @@ export class HostServer {
       const business = this.options.business;
       const registry = new HostSessionRegistry({
         writesBlocked:this.options.maintenanceFile===undefined?undefined:()=>this.maintenance.blocked(),
+        historyPageEntries: business ? () => business.historyPageEntries : undefined,
         acquireBusiness: business ? async (id, imageCount) => {
           const lease = business.acquire();
           try {
@@ -1614,12 +1900,14 @@ export class HostServer {
             return {...lease,revalidate};
           } catch (error) { lease.release(); throw error; }
         } : undefined,
-        resolveWorkPromptLinks:scope.workspaces?async(id,text)=>await roster?.role(id)?text:scope.workspaces!.resolveWorkPromptLinks(id,text):undefined,
+        resolveWorkPromptLinks:scope.workspaces?async(id,text)=>await roster?.role(id)?[]:scope.workspaces!.resolveWorkPromptLinks(id,text):undefined,
         turnInstructions:speech? id=>speech.prepare(id):undefined,queueStore:scope.workspaces?new QueueStore(join(scope.workspaces.root,'.coffee','input-queues'),scope.workspaces.backupWriterFence,async id=>(await scope.workspaces!.lookup(id))?.recoveryReceipt?.operationId):undefined, factory: sessionFactory, ...this.registryOptions, endDelivery:id=>this.coffee.end(key,id),
+        releaseTemporary:(id,requestId)=>this.coffee.temporary.revoke(key,id,requestId),
+        continueDelivery:(id,requestId)=>this.coffee.continueGoal(key,id,requestId),
         confirmDelivery:(id,requestId,target)=>this.coffee.confirmDelivery(key,id,requestId,target),
         queueTarget:scope.runners?async(id,requestId)=>{
-          const single=requestId?.startsWith('web-sshme-')&&!requestId.startsWith('web-sshme-work-')&&!requestId.startsWith('web-sshme-continue-');
-          if(single||await roster?.role(id)||(await scope.workspaces?.lookup(id))?.workspaceKind!=='project')return;
+          const {temporary,personalOnly}=remoteInput(requestId);
+          if(temporary||personalOnly||await roster?.role(id)||(await scope.workspaces?.lookup(id))?.workspaceKind!=='project')return;
           return scope.runners!.boundTarget(id).then(target=>target?.revision??'none',()=> 'invalid-testing-config');
         }:undefined,
         beforeDelivery:scope.workspaces?async(id,text,requestId,images,steer,queuedTarget)=>{
@@ -1651,6 +1939,7 @@ export class HostServer {
         index?.event(id,event);mishu?.event(id,event);
         roster?.wechat.observe(id,event);
         roster?.watchdog.event(id,event);
+        try {roster?.assignments.observeProject(id,event);} catch { /* Missing observation stays unverified. */ }
         const admit=speech?.event(id,event);
         const status=event&&typeof event==='object'&&!Array.isArray(event)?runLifecycle(event.type):undefined;
         if(status==='settled')void this.trackBackground(this.coffee.settle(key,id)).catch(()=>console.warn('Desktop completion check unavailable'));
@@ -1667,12 +1956,19 @@ export class HostServer {
             if(socket.user===user&&socket.sessionId===id)socket.send({v:1,type:'native_prompt_accepted',sessionId:id,requestId,bindingEpoch:receipt.bindingEpoch});
           }
         }));
-      },onCommand:async(id,requestId,state,mode,text,inputDigest)=>{if (state==='cancelled'||state==='uncertain') answerDeliveries?.cancel(id,requestId);
+      },onCommand:async(id,requestId,state,mode,text,inputDigest,sshmeRelation)=>{
+        const remember=state==='accepted'?this.coffee.rememberInput(key,id,requestId,scope.sshme,sshmeRelation):undefined;
+        if(state==='cancelled'||state==='uncertain'||state==='settled')this.coffee.forgetInput(key,id,requestId);
+        if (state==='cancelled'||state==='uncertain') answerDeliveries?.cancel(id,requestId);
+        if(state==='accepted'&&remoteInput(requestId).temporary)this.coffee.temporary.admitted(key,id,requestId);
+        if((state==='cancelled'||state==='uncertain')&&remoteInput(requestId).temporary)
+          this.coffee.temporary.revoke(key,id,requestId);
         if(state==='cancelled')scope.sshme?.discardAssociation(id,requestId);
         if (isRosterDispatch(requestId)) roster?.assignments.command(id, requestId, state);
         if (isInquiry(requestId)) roster?.inquiries.command(id, requestId, state);
         if(state==='cancelled'||state==='uncertain'||state==='settled')roster?.endQuestion(id,requestId,state==='settled');
         await mishu?.command(id,requestId,state,mode,text);await index?.command(id,requestId,state,mode,inputDigest);
+        remember?.();
         if(state==='delivering'&&mode==='prompt'&&text)await roster?.prepareExpression(id,requestId,text);
         if (state==='delivering' && mode==='prompt') await answerDeliveries?.begin(id,requestId).catch(()=>undefined);
       }, ...(scope.workspaces ? {
@@ -1725,12 +2021,21 @@ export class HostServer {
   private async desktopReceiptBinding(slot:UserSlot,id:string){
     const provider=this.options.desktopProvider,scope=desktopScope(slot.user??'');
     if(!provider||!slot.runners||!slot.workspaces||provider.accepts?.(scope,id)===false)return;
-    const target=await slot.runners.boundTarget(id).catch(()=>undefined);
-    if(!target?.windows||target.purpose!=='testing')return;
-    const grant=await slot.runners.desktopPermission();
-    if(!grant||grant.revision!==target.revision||!await target.valid()||!await grant.current())return;
     const task=await slot.workspaces.lookup(id);
     if(!relayReady(task)||task.workspaceKind!=='project'||!['pi','codex'].includes(task.engine??'pi'))return;
+    const generation=relayGeneration(task);
+    const privateRoute=await this.coffee.privateReceipt(slot.user??'',id,generation);
+    if(privateRoute===null)return;
+    if(privateRoute){
+     const {purpose,revision,version}=privateRoute;
+     const binding:ReceiptScope={scope,task:id,generation,target:{purpose,revision}};
+     return {binding,key:createHash('sha256').update(JSON.stringify([binding,version])).digest('hex')};
+    }
+    const target=await slot.runners.boundTarget(id).catch(()=>undefined);
+    if(!target||target.purpose!=='testing'||
+       !(provider.targetPlatforms?.has(target.platform)??target.windows))return;
+    const grant=await slot.runners.desktopPermission();
+    if(!grant||grant.revision!==target.revision||!await target.valid()||!await grant.current())return;
     const binding:ReceiptScope={scope,task:id,generation:relayGeneration(task),target:{purpose:'testing',revision:target.revision}};
     const key=createHash('sha256').update(JSON.stringify([binding,grant.id])).digest('hex');
     return {binding,key};
@@ -1913,8 +2218,9 @@ export class HostServer {
     return this.toolActivity(user,task);
   }
   revokeTools(user:string|undefined,task:string){
-    const roots=this.slotFor(user).then(slot=>{
-      slot.sshme?.forConversation(task).revokeAssistance();
+    this.coffee.temporary.revoke(user??'',task);
+    const roots=this.slotFor(user).then(async slot=>{
+      await slot.sshme?.revokeConversation(task);
       return [slot.runners?.root,slot.sshme?.root];
     });
     return this.coffee.revokeTools(user??'',task,roots);
@@ -1928,6 +2234,17 @@ export class HostServer {
   }
 
   async coffeeForTask(user:string|undefined,id:string,includeAssistance=false){
+    const channel=await this.taskChannel(user,id,includeAssistance,false);
+    if(channel?.url)return {...channel,url:channel.url};
+  }
+  // Used only if the registry callback returned no channel. The reader
+  // owns the same Work lifecycle, without publishing any action token.
+  async workStatusForTask(user:string|undefined,id:string){
+    const channel=await this.taskChannel(user,id,false,true);
+    if(channel?.workStatus)return {...channel.workStatus,dispose:channel.dispose,codexBound:channel.codexBound,
+      toolsRestored:()=>!this.closing&&!!this.mishuHttp.address()};
+  }
+  private async taskChannel(user:string|undefined,id:string,includeAssistance:boolean,statusOnly:boolean){
     if(this.closing||preparationExecution.getStore())return;
     const slot=await this.slotFor(user),task=await slot.workspaces?.lookup(id);
     if(!relayReady(task))return;
@@ -1935,19 +2252,34 @@ export class HostServer {
     if(assistanceOnly&&(!includeAssistance||!slot.sshme))return;
     const engine=task.engine??'pi';
     if(engine!=='pi'&&engine!=='codex')return;
-    const address=this.mishuHttp.address();
-    if(!address||typeof address==='string')return;
+    const address=statusOnly?undefined:this.mishuHttp.address();
+    const url=address&&typeof address!=='string'?'http://127.0.0.1:'+address.port+'/coffee-tools':undefined;
+    const listener=this.http.address();
+    const statusUrl=!assistanceOnly&&listener&&typeof listener!=='string'&&['127.0.0.1','0.0.0.0','::'].includes(listener.address)?
+      'http://127.0.0.1:'+listener.port+'/work-status':undefined;
+    if(statusOnly?!statusUrl:!url)return;
     const workspace=task.cwd,kind=task.workspaceKind;
+    const projectIdentity=assistanceOnly?undefined:connectionIdentity(task);
+    slot.sshme?.forConversation(id,assistanceWorkspace(slot.workspaces,id));
     let generation=relayGeneration(task),nativeId=task.nativeBinding?.id;
     let retained=[...(task.retainedNativeIds??[])];
-    const {rebindGeneration,...endpoint}=this.coffee.open('http://127.0.0.1:'+address.port+'/coffee-tools',{
-      scope:user??'',task:id,engine,generation,assistanceOnly,workspace,manager:assistanceOnly?undefined:slot.runners,sshme:slot.sshme,
+    const {rebindGeneration,...endpoint}=this.coffee.open(url,{
+      scope:user??'',task:id,engine,generation,assistanceOnly,workspace,manager:assistanceOnly?undefined:slot.runners,sshme:slot.sshme,requireInputSnapshot:true,
+      projectIdentity,projectId:task.projectId,
+      statusUrl,
+      transfer:assistanceOnly?undefined:this.transfer,
+      temporaryGeneration:async()=>{
+        const now=await slot.workspaces?.lookup(id);
+        if(!this.closing&&!slot.lifecycleLocks.has(id)&&relayReady(now)&&now.id===id&&now.cwd===workspace&&
+            now.workspaceKind==='project'&&relayGeneration(now)===generation)return temporaryGeneration(now);
+      },
       current:async()=>{
         const now=await slot.workspaces?.lookup(id);
-        return !this.closing&&relayReady(now)&&relayGeneration(now)===generation;
+        return !this.closing&&relayReady(now)&&relayGeneration(now)===generation&&
+          (!projectIdentity||connectionIdentity(now)===projectIdentity);
       }
     });
-    if(engine!=='codex')return endpoint;
+    if(engine!=='codex')return {...endpoint,codexBound:undefined};
     return {...endpoint,codexBound:async(next:string,previous?:string)=>{
       // An initial binding does not change relayGeneration. An empty Codex
       // replacement appends exactly the old ID. No other transition can renew.
@@ -1960,6 +2292,7 @@ export class HostServer {
         relayGeneration({...now,retainedNativeIds:retained})!==generation)return;
       const updated=relayGeneration(now);
       if(!rebindGeneration(generation,updated))return;
+      this.coffee.revokeTemporary(user??'',id);
       generation=updated;nativeId=next;retained=[...history];
     }};
   }
@@ -2184,7 +2517,7 @@ export class HostServer {
   async prepareRestoreScope(user:string|undefined){await this.slotFor(user);}
   async withRestorePublication<T>(user:string|undefined,taskId:string,run:()=>Promise<T>,operationId?:string,options:{deferMetadata?:boolean}={}):Promise<T>{
     const slot=await this.slotFor(user);if(slot.lifecycleLocks.has(taskId)||slot.registry.get(taskId)?.isBusy)throw new BackupError('target_busy','Task has live execution or lifecycle work');
-    const release=holdTaskLifecycle(slot.lifecycleLocks,[taskId]);try{slot.sshme?.forConversation(taskId).revokeAssistance();await slot.registry.stopIdle(taskId);if(!options.deferMetadata){await slot.mishu?.retireRecoveryAuthority(taskId);await slot.roster?.revokeConversation(taskId);if(operationId)await slot.index?.recover(taskId,operationId);}const result=await run();this.broadcastSessions(slot);return result;}finally{release();}
+    const release=holdTaskLifecycle(slot.lifecycleLocks,[taskId]);try{this.coffee.revokeTemporary(user??'',taskId);await slot.sshme?.revokeConversation(taskId);await slot.registry.stopIdle(taskId);if(!options.deferMetadata){await slot.mishu?.retireRecoveryAuthority(taskId);await slot.roster?.revokeConversation(taskId);if(operationId)await slot.index?.recover(taskId,operationId);}const result=await run();this.broadcastSessions(slot);return result;}finally{release();}
   }
   /** Only the coordinator holding this task's lifecycle lane and the exact
    * physical publication capability may retire live authority/display epochs. */
@@ -2338,7 +2671,7 @@ class HostSocket implements SessionSink {
   private displayRead?:Promise<unknown>;
   private displayEpoch=0;
   private recentHistory=false;
-  private readonly historyViewer=new AbortController();
+  private readonly connectionLifetime=new AbortController();
   private displayMode:"compact"|"detailed"="detailed";
   private bindingEpoch?:string;
   private attachedOwner?:string;
@@ -2476,7 +2809,7 @@ class HostSocket implements SessionSink {
     const release=this.workspaces?taskRepositoryGate(this.workspaces).enter(id):undefined;
     const work=this.syncProtocol===2&&this.index
       ? this.index.page(id,{displayMode:frame.mode}).then(page=>({page,legacy:undefined}))
-      : this.registry.open(id,undefined,this.recentHistory?this.displayMode:undefined,undefined,this.historyViewer.signal).then(legacy=>({page:undefined,legacy}));
+      : this.registry.open(id,undefined,this.recentHistory?this.displayMode:undefined,undefined,this.connectionLifetime.signal).then(legacy=>({page:undefined,legacy}));
     this.displayRead=work;
     if(release)void work.then(release,release);
     const timer=setTimeout(()=>{expired=true;if(current())this.send({v:1,type:'error',code:'display_read_timeout',message:'Display history read timed out; native task continues',...rid(frame)});},this.metadataTimeoutMs);timer.unref();
@@ -2530,6 +2863,7 @@ class HostSocket implements SessionSink {
     if(!frame || ['list_sessions','get_backup_status','get_state','get_queue','close'].includes(frame.type))return false;
     const code=this.maintenance?.error();
     if(!code)return false;
+    if(frame.type==='prompt')this.session?.discardUnacceptedTemporary(frame.requestId);
     this.send({v:1,type:'error',code,message:'Host 暂停接收新请求，请保留草稿。',...rid(frame)});
     return true;
   }
@@ -2622,6 +2956,7 @@ class HostSocket implements SessionSink {
         case "queue_action": {
           await this.assertRecoveryInput(frame);
           if(!this.session||!this.opened)throw new NotOpenError();
+          if(frame.text && administratorTestDescription(frame.text)!==null)throw Error('请在空闲的 Work 对话中直接发送管理员测试命令。');
           if(blocksTaskInteraction(this.lifecycleLocks,this.session.id)||await this.workspaces?.isArchived(this.session.id))throw new Error('Conversation is unavailable');
           if(frame.action==='promote'){
             if(!insertion)throw new NotOpenError();
@@ -2727,6 +3062,7 @@ class HostSocket implements SessionSink {
         }
         case "ui_response": {
           if (!this.session || !this.opened) throw new NotOpenError();
+          this.session.assertDialogOwner(this.connectionLifetime.signal);
           const receipt = await this.session.control(frame,cursor=>{
             if(frame.dialogCursor===undefined && this.observedDialogs.get(frame.id)!==cursor)
               throw Error('Dialog target is ambiguous. Reopen the current question.');
@@ -2748,6 +3084,7 @@ class HostSocket implements SessionSink {
           break;
       }
     } catch (error) {
+      if(frame.type==='prompt')this.session?.discardUnacceptedTemporary(frame.requestId);
       this.send({
         v: 1,
         type: "error",
@@ -2792,9 +3129,10 @@ class HostSocket implements SessionSink {
     let useSync=!role&&frame.syncProtocol===2&&this.syncV2Enabled&&Boolean(this.index);
     if(useSync){
       syncPage=await this.index!.page(sessionId,{displayMode:this.displayMode});
-      // An old successful audit does not prove today's native history is indexed.
-      // Unverified/stale sources must use native history on this explicit open.
-      if(!syncPage.lastSourceCheckAt || syncPage.sourceFreshness!=='current'){useSync=false;syncPage=undefined;}
+      // Do not enroll an unverified source. When a same-binding audit explicitly
+      // found missing durable user history, keep showing the retained index with
+      // unknown freshness rather than reopening the known-incomplete native view.
+      if(!syncPage.lastSourceCheckAt || (syncPage.sourceFreshness!=='current'&&syncPage.retainedUserHistory!==true)){useSync=false;syncPage=undefined;}
     }
     if(this.closed)return;
     if (frame.ownerEpoch) this.registry.requireOwner(sessionId, frame.ownerEpoch);
@@ -2808,17 +3146,26 @@ class HostSocket implements SessionSink {
       }
     }
     const result = useSync ? await (async()=>{
+      const retained=syncPage.retainedUserHistory===true;
       const session=await this.registry.connect(sessionId);
       syncPage=await this.index!.page(sessionId,{displayMode:this.displayMode});
+      // A retained transcript is owner-sensitive. Reconfirm the exact source
+      // binding and connected native identity before pairing it with controls.
+      if(retained||syncPage.retainedUserHistory===true){
+        const execution=session.execution();
+        syncPage=await bounded(()=>this.index!.retainedDisplayPage(sessionId,{displayMode:this.displayMode},execution),Math.min(10000,this.metadataTimeoutMs)).catch(()=>undefined);
+        const current=session.execution();
+        if(!execution||current?.ownerEpoch!==execution.ownerEpoch||current?.state!=='connected')syncPage=undefined;
+      }
       // Native startup can yield long enough for another audit to invalidate
       // the admission snapshot. Recheck the page that will actually be sent.
-      if(!syncPage.lastSourceCheckAt || syncPage.sourceFreshness!=='current'){
+      if(!syncPage?.lastSourceCheckAt || (syncPage.sourceFreshness!=='current'&&syncPage.retainedUserHistory!==true)){
         useSync=false;syncPage=undefined;
         if (frame.ownerEpoch) this.registry.requireOwner(sessionId, frame.ownerEpoch);
-        return this.registry.open(sessionId,frame.after,this.recentHistory?this.displayMode:undefined,frame.resume,this.historyViewer.signal);
+        return this.registry.open(sessionId,frame.after,this.recentHistory?this.displayMode:undefined,frame.resume,this.connectionLifetime.signal);
       }
       return {session,history:{entries:syncPage.entries,leafId:syncPage.entries.at(-1)?.id??null},completionId:null,recentPage:undefined,replay:[] as ServerFrame[],resync:undefined};
-    })() : await this.registry.open(sessionId, frame.after,this.recentHistory?this.displayMode:undefined,frame.resume,this.historyViewer.signal);
+    })() : await this.registry.open(sessionId, frame.after,this.recentHistory?this.displayMode:undefined,frame.resume,this.connectionLifetime.signal);
     void this.index?.recentDisplay(sessionId,Boolean(result.recentPage)).catch(()=>undefined);
     this.syncProtocol=useSync?2:undefined;
     // Switching away while native history loads must not leave a phantom subscriber.
@@ -2914,12 +3261,29 @@ class HostSocket implements SessionSink {
       frame.mode ?? 'prompt', frame.text, frame.images ?? [], frame.recoveryGeneration ?? null,
       // A timed watch depends on this zone. Preserve the existing digest for ordinary prompts.
       ...(frame.timeZone === undefined ? [] : [frame.timeZone]),
+      ...(frame.sshmeRelation===undefined?[]:[{sshmeRelation:frame.sshmeRelation}]),
     ])).digest('hex');
     await this.assertRecoveryInput(frame);
     if(this.workspaces && this.session && await this.workspaces.isArchived(this.session.id)) throw new Error("Restore the archived conversation first");
     if(this.session && blocksTaskInteraction(this.lifecycleLocks,this.session.id))throw new Error("Conversation lifecycle operation in progress");
     if (!this.session || !this.opened) throw new NotOpenError();
-    if(await this.workspaces?.lookup(this.session.id))await this.workspaces!.cwd(this.session.id);
+    const task=await this.workspaces?.lookup(this.session.id);
+    if(task)await this.workspaces!.cwd(this.session.id);
+    const description=administratorTestDescription(frame.text);
+    let administratorTest;
+    if(description!==null){
+      const {authenticatedAdministrator:actor,user}=await this.slot;
+      if(!actor)throw Error('只有已认证的管理员可以临时授权 Host 测试。');
+      if(!description)throw Error('请输入 /administrator test 和测试任务描述，请勿嵌套命令。');
+      const remote=remoteInput(frame.requestId);
+      if(frame.mode||automatedConversationRequest(frame.requestId)||remote.sshme||remote.temporary||frame.sshmeRelation)
+        throw Error('请直接发送管理员测试命令，不能排队、插话或与临时登录和 SSHME 混用。');
+      if(!relayReady(task)||task.workspaceKind!=='project'||!['pi','codex'].includes(task.engine??'pi')||await this.roster?.role(task.id))
+        throw Error('管理员测试仅适用于 Pi 或 Codex 的普通 Work 对话。');
+      const signal=this.connectionLifetime.signal;
+      if(signal.aborted||this.isClosing()||this.session!==originSession)throw new NotOpenError();
+      administratorTest={actor,scope:user??LEGACY_BACKUP_SCOPE,signal};
+    }
     const plain = frame.mode !== 'steer' && !frame.images?.length && !frame.text.trimStart().startsWith('/');
     const queuedQuestion = plain && frame.mode === 'follow_up'
       ? await this.roster?.queuedQuestion(this.session,frame.requestId,frame.text,frame.timeZone) : undefined;
@@ -2935,7 +3299,7 @@ class HostSocket implements SessionSink {
         const session=this.session;
         // A one-operation loan cannot be inherited by an insertion.
         // Choose the queued path before writing or acknowledging its mode.
-        const mode=frame.mode==='steer'&&session.currentRequestId?.startsWith('web-sshme-work-test-')
+        const mode=frame.mode==='steer'&&(session.singleUseTurn||remoteInput(frame.requestId).temporary)
           ?'follow_up':frame.mode;
         // The queue may still look empty while checking capabilities or
         // committing the command receipt. Keep ownership across both awaits.
@@ -2943,7 +3307,7 @@ class HostSocket implements SessionSink {
           if (mode === "steer" && !session.isStreaming) throw new SessionBusyError();
           if(mode==='steer'){await this.mishu?.validateSteer(session.id);insertion!();}
           // Durable acceptance precedes ACK; native/queue events still follow it.
-          await session.acceptCommand(frame.requestId,mode,inputDigest);
+          await session.acceptCommand(frame.requestId,mode,inputDigest,frame.sshmeRelation);
           if(mode==='steer'){
             this.send({v:1,type:"ack",operation:mode,requestId:frame.requestId});
             return session.enqueue(mode,frame.text,frame.images,frame.requestId,true,undefined,undefined,insertion);
@@ -2953,7 +3317,11 @@ class HostSocket implements SessionSink {
             await this.factory.capabilities?.(session.id)??capabilitiesFor((await this.workspaces?.lookup(session.id))?.engine??'pi');
           if(!capabilities.followUp)throw new Error('Queueing unavailable for this Agent');
           if(originSession&&originGeneration!==undefined)originSession.assertCommandGeneration(originGeneration);
-          await session.enqueue(mode, frame.text, frame.images,frame.requestId,true,()=>this.send({v:1,type:"ack",operation:"follow_up",requestId:frame.requestId}),queuedQuestion);
+          const {sshme}=await this.slot;
+          await session.enqueue(mode, frame.text, frame.images,frame.requestId,true,()=>{
+            sshme?.holdQueuedAssociation(session.id,frame.requestId);
+            this.send({v:1,type:"ack",operation:"follow_up",requestId:frame.requestId});
+          },queuedQuestion);
         });
       }
     }
@@ -2962,7 +3330,7 @@ class HostSocket implements SessionSink {
     if(originGeneration!==undefined)session.assertCommandGeneration(originGeneration);
     await session.preparePrompt(frame.requestId,false,inputDigest,frame.images?.length??0,epoch=>{
       this.reservedPrompt={id:frame.requestId,epoch};
-    },'web');
+    },'web',frame.sshmeRelation,administratorTest);
     // Acknowledgement means the command crossed the seam and was accepted;
     // lifecycle events continue asynchronously after it.
     this.send({ v: 1, type: "ack", operation: "prompt", requestId: frame.requestId, controlEpoch:session.controlEpoch, businessDigest:session.businessDigest });
@@ -2987,7 +3355,7 @@ class HostSocket implements SessionSink {
       }
       // The preceding run may already have settled by the time a Browser
       // follow-up arrives. It still starts exactly one authenticated turn.
-      void session.prompt(frame.requestId, frame.text, frame.images,undefined,queuedQuestion).catch((error) => {
+      void session.prompt(frame.requestId, description??frame.text, frame.images,undefined,queuedQuestion).catch((error) => {
         this.send({
           v: 1,
           type: "error",
@@ -3020,7 +3388,7 @@ class HostSocket implements SessionSink {
   }
 
   private async detach(): Promise<void> {
-    this.historyViewer.abort();
+    this.connectionLifetime.abort();
     if (this.closed) {
       this.session?.detach(this);
       this.onClose();
@@ -3077,4 +3445,10 @@ function rawDataToBytes(data: RawData): Uint8Array {
   return data;
 }
 
+// Binding the first native thread is part of starting a Work task. Only a
+// replacement, recovery, project change or context reset retires its generation.
+function temporaryGeneration(task:Conversation):string {
+  return createHash('sha256').update(JSON.stringify([task.id,relayGeneration(task),task.workspaceKind,
+    task.projectId,task.cwd,task.repositoryRevision,task.repositoryKey,task.githubAccountId,task.engine??'pi'])).digest('hex');
+}
 function transferScope(user:string|undefined,id:string):string { return user===undefined ? id : createHash("sha256").update(JSON.stringify([user,id])).digest("hex"); }

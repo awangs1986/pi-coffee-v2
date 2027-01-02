@@ -1,3 +1,4 @@
+import {remoteInput} from '../shared/runner-input.js';
 import {DeliveryCancelledError} from './agent-adapter.js';
 import type {StoredInput} from './queue-store.js';
 import {randomUUID} from 'node:crypto';
@@ -80,7 +81,12 @@ export class InputQueue {
    error:row.status==='failed'&&row.error?row.error:'Host 已重启；请检查历史后手动重试，系统不会自动重发。',
   }));
  }
- constructor(private readonly options:{pinPromotion?:()=>()=>void;writesBlocked?:()=>boolean;target?:(requestId?:string)=>Promise<string|undefined>;busy:()=>boolean;validate:(text:string)=>Promise<void>;deliver:(text:string,images:ImageInput[]|undefined,promote:boolean,requestId?:string,target?:string,beginPrompt?:()=>void)=>Promise<void>;changed:()=>void;persist?:(rows:StoredInput[])=>Promise<void>}){}
+ // A cancelled, paused or failed row cannot be replayed. Drop its one-use
+ // ticket synchronously, even if the next checkpoint fails or never settles.
+ private releaseTemporary(row:Input){
+  if(row.requestId&&remoteInput(row.requestId).temporary)this.options.releaseTemporary?.(row.requestId);
+ }
+ constructor(private readonly options:{releaseTemporary?:(requestId:string)=>void;pinPromotion?:()=>()=>void;writesBlocked?:()=>boolean;target?:(requestId?:string)=>Promise<string|undefined>;busy:()=>boolean;validate:(text:string)=>Promise<void>;deliver:(text:string,images:ImageInput[]|undefined,promote:boolean,requestId?:string,target?:string,beginPrompt?:()=>void)=>Promise<void>;changed:()=>void;persist?:(rows:StoredInput[])=>Promise<void>}){}
  get items():QueueItem[]{return this.rows.map(({images,internal,cancel,target,delivery,...item})=>({...item}));}
  get blocksWebPrompt(){return this.active||this.rows.some(row=>!parked(row));}
  get needsReconciliation(){return this.rows.some(row=>!row.internal&&row.status==='failed'&&!parked(row));}
@@ -106,7 +112,7 @@ export class InputQueue {
   if(this.rows.length>=100)throw Error('队列最多保留 100 条指令');
   this.checkSize(text,images);
   const added:Input={id:randomUUID(),...(target?{target}:{}),requestId,revision:1,text,status:'pending',imageCount:images?.length??0,...(images?{images:structuredClone(images)}:{})};this.rows.push(added);
-  if(this.options.persist){try{await this.checkpoint();}catch(error){this.rows=this.rows.filter(row=>row!==added);throw error;}if(this.stopped||generation!==this.generation)throw Error("Session has stopped");}
+  if(this.options.persist){try{await this.checkpoint();}catch(error){this.releaseTemporary(added);this.rows=this.rows.filter(row=>row!==added);throw error;}if(this.stopped||generation!==this.generation)throw Error("Session has stopped");}
   if(beginPrompt)this.promptStarts.set(added,beginPrompt);
   accepted?.();this.changed();this.wake();
  }
@@ -132,13 +138,16 @@ export class InputQueue {
   this.assertWritable();
   let row=this.find(action.id,action.revision);
   if(row.internal){if(action.action!=='cancel')throw Error('通知不能编辑或插话；请停止跟进');await row.cancel?.();this.cancelInternal(row.id);return;}
+  if(remoteInput(row.requestId).temporary&&action.action!=='cancel'&&action.action!=='move')
+   throw Error('临时 SSH 请求绑定原始输入，不能编辑、插话或重发。');
   if(action.action==='edit'){
-   if(row.requestId?.startsWith('web-sshme-'))throw Error('SSHME 已确认消息不能修改，请取消后重新发送。');
+   if(remoteInput(row.requestId).sshme)throw Error('SSHME 已确认消息不能修改，请取消后重新发送。');
    if(!action.text?.trim())throw Error('指令不能为空');
    await this.options.validate(action.text);row=this.find(action.id,action.revision);
    this.checkSize(action.text,row.images,row);row.text=action.text;row.revision++;if(this.options.persist)await this.checkpoint();this.changed();return;
   }
   if(action.action==='cancel'){
+   this.releaseTemporary(row);
    this.rows=this.rows.filter(item=>item!==row);if(this.options.persist)await this.checkpoint();this.changed();this.wake();return;
   }
   if(action.action==='move'){
@@ -151,7 +160,7 @@ export class InputQueue {
    else others.push(row);
    this.rows=others;if(this.options.persist)await this.checkpoint();this.changed();this.wake();return;
   }
-  if(row.requestId?.startsWith('web-sshme-')&&row.status==='failed'&&!row.held)
+  if(remoteInput(row.requestId).sshme&&row.status==='failed'&&!row.held)
    throw Error('请核对原请求回执。已失效或发送结果不明的协助请求不能重发。');
   if(this.sending)throw Error('另一条指令正在发送，请稍后重试');
   await this.deliver(row,true);
@@ -193,14 +202,17 @@ export class InputQueue {
    await this.inFlight;
    this.rows=this.rows.filter(item=>item!==row);
   }catch(error){
+   this.releaseTemporary(row);
    // A transport error can mean "accepted but response lost". Never auto-retry.
    if(generation===this.generation){row.status='failed';row.revision++;
     const changed=error instanceof Error&&error.message==='target_changed';
+   const remote=remoteInput(row.requestId);
     row.delivery=!previouslyUncertain&&(changed||error instanceof DeliveryCancelledError)?'unsent':'unknown';
     row.error=row.delivery!=='unsent'?'发送未确认，请先检查对话记录，再决定是否重试。'
       :changed?'测试机已变更，指令未发送。请取消旧指令后重新提交。'
-      :row.requestId?.startsWith('web-sshme-continue-')?'关联消息未发出，请核对原文、附件和目标后重新发送。'
-      :row.requestId?.startsWith('web-sshme-')?'SSHME 请求未发送，请取消旧指令后重新确认协助。'
+      :remote.temporary?'临时 SSH 请求未发送，请核对目标并作为新请求发送。'
+      :remote.associated?'关联消息未发出，请核对原文、附件和目标后重新发送。'
+      :remote.sshme?'SSHME 请求未发送，请取消旧指令后重新确认协助。'
       :'指令已取消，未发送。';}
    throw error;
   }finally{try{if(this.options.persist)await this.checkpoint();}finally{this.inFlight=undefined;this.sending=false;this.changed();this.wake();}}
@@ -210,10 +222,11 @@ export class InputQueue {
  // rows. A send already in flight has an unknown outcome, never a safe retry.
  holdAfterStop(){
   this.generation++;
-  if(!this.rows.length)return;
+  if(!this.checkpointUnknown&&this.rows.every(row=>!row.internal&&row.held&&parked(row)))return;
   this.rows=this.rows.filter(row=>!row.internal);
   for(const row of this.rows){
    if(row.status==='failed')continue;
+   this.releaseTemporary(row);
    if(row.status==='pending'){
     row.held=true;row.delivery='unsent';
     row.error='当前轮次已停止，未发送。';
@@ -223,16 +236,17 @@ export class InputQueue {
   if(this.options.persist)void this.checkpoint().catch(()=>{});
   this.changed();
  }
- clear(){this.generation++;const old=this.rows.length;this.rows=[];if(this.options.persist)void this.checkpoint().catch(()=>{});if(old)this.changed();}
+ clear(){this.generation++;const old=this.rows.length;for(const row of this.rows)this.releaseTemporary(row);this.rows=[];if(this.options.persist)void this.checkpoint().catch(()=>{});if(old)this.changed();}
  pause(){
   this.generation++;this.stopped=true;
   for(const row of this.rows){
    if(row.status==='failed')continue;
+   this.releaseTemporary(row);
    row.delivery=row.status==='pending'?'unsent':'unknown';
    row.status='failed';row.revision++;row.error='Agent 已中断；请检查历史后手动重试。';
   }
   if(this.rows.length)this.changed();
  }
  resume(){this.stopped=false;}
- stop(){clearTimeout(this.maintenanceTimer);this.maintenanceTimer=undefined;this.generation++;this.stopped=true;}
+ stop(){for(const row of this.rows)this.releaseTemporary(row);clearTimeout(this.maintenanceTimer);this.maintenanceTimer=undefined;this.generation++;this.stopped=true;}
 }

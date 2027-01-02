@@ -136,7 +136,7 @@ it.each(['chat','project'])('lets a bare /sshme send one explicit request on a s
  send.click();send.click();await tick();
  expect(calls.map(c=>c.action)).toEqual(['list','save','sshme']);
  expect(calls[1].runner).toMatchObject({host:savedWindows.host,clearPassword:false});
- expect(calls[2]).toMatchObject({request:'检查编辑器\n并汇报',desktopForTurn:true,desktopRevision:'from-save'});
+ expect(calls[2]).toMatchObject({request:'  检查编辑器\n并汇报  ',desktopForTurn:true,desktopRevision:'from-save'});
  expect(ready).toHaveBeenCalledTimes(1);
  expect(request.value).toBe('');
 });
@@ -207,7 +207,10 @@ it('keeps blocked web-sshme delivery explicit and never retries it as an ordinar
  expect(calls.map(c=>c.action)).toEqual(['list','save','sshme']);
 });
 
-it('keeps a blocked confirmation as an /sshme draft in the actual composer and requires reconfirmation',async()=>{
+it('keeps a blocked confirmation as an /sshme draft in the actual composer and requires reconfirmation',()=>actualComposer(false));
+it('submits one ordinary WebSocket frame through the actual composer without renewing an expired ticket',()=>actualComposer(true));
+it('uploads one ordinary file with a stale personal ticket through the actual composer',()=>actualComposer(true,true));
+async function actualComposer(plain:boolean,file=false){
  vi.useFakeTimers();
  try{
   document.documentElement.innerHTML=readFileSync('public/index.html','utf8');
@@ -218,6 +221,7 @@ it('keeps a blocked confirmation as an /sshme draft in the actual composer and r
   const conversation={id:'task-a',workspaceKind:'project',engine:'codex',creationState:'ready',projectId:'p',branch:'task',cwd:'/fixture',createdAt:'2026-09-28T00:00:00Z'};
   sessionStorage.setItem('pi-coffee.active.v2',conversation.id);
   const frames:any[]=[],sockets:any[]=[],requests:any[]=[];
+  const relation=crypto.randomUUID();
   class Socket{
    static OPEN=1;readyState=1;onopen:any;onmessage:any;
    constructor(){sockets.push(this);queueMicrotask(()=>this.onopen?.());}
@@ -234,16 +238,20 @@ it('keeps a blocked confirmation as an /sshme draft in the actual composer and r
    if(url==='/api/client-address')return json({suggestedHost:'192.0.2.8'});
    if(url==='/api/sshme'){
     requests.push(body);
+    if(plain&&body.action==='resume_sshme')return json({active:true,multiResource:true,
+      id:'home',relation,continuation:'private-page-ticket',expiresInMs:1});
     if(body.action==='list')return json(managedListing);
     if(body.action==='save')return json({runner:savedWindows,desktopRevision:'revision'});
     if(body.action==='resume_testing')return json({ok:true});
     return json({requestId:'web-sshme-ready',prompt:'Read my file'});
    }
+   if(file&&String(url).includes('/prepare-upload?'))return json({sessionId:'upload',files:Object.fromEntries(Object.keys(body.files).map(id=>[id,'upload-token']))});
    if(body?.action==='files')return json({url:'http://vm.example',scope:'task-a',token:'fixture',files:[]});
    if(body?.action==='status')return json({state:'synced',branch:'task'});
    if(body?.action==='changes')return json({sessionId:conversation.id,scope:'branch',branch:'task',files:[],patch:'',checks:[],checkpointPaths:[]});
    if(body)return json({});
-   return json({projects:[{id:'p',name:'demo',branch:'main'}],conversations:[conversation],sidebar:{assignments:{},collapsed:[]},vmId:'vm-1',capabilities:{chatWorkspaces:true}});
+   return json({projects:[{id:'p',name:'demo',branch:'main'}],conversations:[conversation],sidebar:{assignments:{},collapsed:[]},vmId:'vm-1',
+    sshmeActive:plain?[conversation.id]:[],capabilities:{chatWorkspaces:true,sshmeResume:plain,sshmePlainInput:plain}});
   }));
   await import('../public/app.js');await vi.advanceTimersByTimeAsync(40);
   const socket=sockets.at(-1);
@@ -254,6 +262,38 @@ it('keeps a blocked confirmation as an /sshme draft in the actual composer and r
   const send=async(text:string)=>{
    prompt.value=text;composer.dispatchEvent(new Event('submit',{cancelable:true}));await vi.advanceTimersByTimeAsync(30);
   };
+  if(plain){
+   expect(input('sshme-session').hidden).toBe(false);
+   if(file){
+    socket.receive({type:'transfer',sessionId:conversation.id,scope:'task-a',url:location.origin,token:'file-grant'});
+    vi.stubGlobal('XMLHttpRequest',class{
+     status=200;upload={};onload:any;responseText=JSON.stringify({path:'../attachments/plain.txt',sha256:'c'.repeat(64)});
+     open(){}send(){queueMicrotask(()=>this.onload());}
+    });
+    const picker=input('file');
+    Object.defineProperty(picker,'files',{configurable:true,value:[new File(['note'],'plain.txt',{type:'text/plain'})]});
+    picker.dispatchEvent(new Event('change'));await vi.advanceTimersByTimeAsync(20);
+    await send('read it');
+    // WebCrypto digest completion is independent of the mocked clock.
+    await vi.waitFor(()=>expect(frames.filter(f=>f.type==='prompt')).toHaveLength(1),{timeout:3000});
+    const prompts=frames.filter(f=>f.type==='prompt');
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0].text).toBe('read it\n\n[已上传到工作目录的文件]\n- ../attachments/plain.txt (4 B)');
+    expect(prompts[0].requestId).not.toContain('sshme');
+    expect(prompts[0]).not.toHaveProperty('sshmeRelation');
+    expect(requests.map(x=>x.action)).toEqual(['resume_sshme']);
+    expect(input('sshme-session').hidden).toBe(false);
+    return;
+   }
+   await send('HI');
+   expect(requests.map(x=>x.action)).toEqual(['resume_sshme']);
+   expect(frames.filter(f=>f.type==='prompt')).toMatchObject([{text:'HI',sshmeRelation:relation}]);
+   expect(frames.find(f=>f.type==='prompt').requestId).not.toContain('sshme');
+   expect(JSON.stringify([frames,localStorage,sessionStorage])).not.toContain('private-page-ticket');
+   expect(JSON.stringify([localStorage,sessionStorage])).not.toContain(relation);
+   expect(prompt.value).toBe('');
+   return;
+  }
   await send('/sshme');
   expect(input('sshme-dialog').hasAttribute('open')).toBe(true);
   input('sshme-resume-testing').click();await vi.advanceTimersByTimeAsync(30);
@@ -279,7 +319,7 @@ it('keeps a blocked confirmation as an /sshme draft in the actual composer and r
   vi.clearAllTimers();vi.useRealTimers();vi.resetModules();
   history.replaceState(null,'','/');localStorage.clear();sessionStorage.clear();
  }
-});
+}
 
 it('allows a separate explicit Work switch after forgetting the SSH login',async()=>{
  const {controller,calls}=setup({listing:{runners:[],resumeToken:'pending',pausedWithoutLogin:true}});
@@ -483,4 +523,211 @@ it('keeps a draft through failed settings reads and retries only the original ta
  expect(input('sshme-connect').disabled).toBe(false);
  expect(actions).toEqual(Array(2).fill({conversationId:'task-a',action:'list'}));
  expect(ready).not.toHaveBeenCalled();
+});
+
+it('restores an active Work across pages and sends explicit /sshme without reopening the connection form',async()=>{
+ const {controller,ready}=setup();
+ const calls:any[]=[];
+ vi.stubGlobal('fetch',vi.fn(async(url,init)=>{
+  expect(url).toBe('/api/sshme');
+  expect(init.headers['x-coffee-expected-scope']).toBe('alice');
+  const b=JSON.parse(init.body);calls.push(b);
+  return {ok:true,json:async()=>b.action==='resume_sshme'?
+   {active:true,id:'device',continuation:'new-page-ticket',relation:'active-session',expiresInMs:600000,multiResource:true}:
+   {requestId:'web-sshme-work-next',prompt:b.request}};
+ }));
+ const context={...work.context,restore:true,active:true,connection:1,user:'alice',text:'/sshme 读文件',proof:{manifest:'',images:[]}};
+ controller.renderSession(context);
+ controller.renderSession(context);
+ await tick();
+ expect(controller.hasSession(context)).toBe(true);
+ expect(input('sshme-session').hidden).toBe(false);
+ expect(input('sshme-dialog').hasAttribute('open')).toBe(false);
+ await controller.open({...work,context,request:'读文件'});
+ expect(calls.map(x=>x.action)).toEqual(['resume_sshme','continue_sshme']);
+ expect(calls[1]).toMatchObject({id:'device',request:'读文件',continuation:'new-page-ticket'});
+ expect(ready).toHaveBeenCalledExactlyOnceWith('读文件',context,'web-sshme-work-next');
+ expect(input('sshme-dialog').hasAttribute('open')).toBe(false);
+ expect(JSON.stringify(ready.mock.calls)).not.toContain('new-page-ticket');
+ expect(JSON.stringify([localStorage,sessionStorage])).not.toContain('new-page-ticket');
+});
+
+it('ignores late recovery for a closed account and never sends an explicit request as ordinary text',async()=>{
+ const {controller,ready}=setup();
+ const pending=Promise.withResolvers<any>();
+ vi.stubGlobal('fetch',vi.fn(()=>pending.promise));
+ const context={...work.context,active:true,restore:true,connection:1,user:'alice'};
+ controller.renderSession(context);
+ controller.reset();
+ pending.resolve({ok:true,json:async()=>({active:true,relation:'old',continuation:'old-page-ticket',id:'old',multiResource:true,expiresInMs:600000})});
+ await tick();
+ expect(controller.hasSession(context)).toBe(false);
+ expect(ready).not.toHaveBeenCalled();
+});
+
+it('sends an optional project directory only as part of an explicit, resumable project setup',async()=>{
+ const {controller,ready}=setup();
+ const calls:any[]=[];
+ vi.stubGlobal('fetch',vi.fn(async(url,init)=>{
+  if(url==='/api/client-address')return {ok:true,json:async()=>({})};
+  const b=JSON.parse(init.body);calls.push(b);
+  return {ok:true,json:async()=>b.action==='list'?{runners:[savedWindows],supportsResources:true,supportsContinuous:true,supportsResume:true}:
+   b.action==='save'?{runner:{...savedWindows,workdir:b.runner.workdir},desktopRevision:'desktop',sessionRevision:'initial'}:
+   {prompt:b.request,requestId:'web-sshme-work-home',continuation:'token',relation:'current',expiresInMs:600000}};
+ }));
+ await controller.open({...work,request:'调试工程'});
+ expect(input('sshme-project-field').hidden).toBe(false);
+ expect(input('sshme-project').value).toBe('');
+ input('sshme-project').value='D:/My Project';
+ input('sshme-project').dispatchEvent(new Event('input'));
+ submit();await tick();
+ expect(calls[1].runner.workdir).toBe('D:/My Project');
+ expect(calls[2]).toMatchObject({resumable:true,projectDirectory:'D:/My Project',multiResource:true});
+ expect(ready).toHaveBeenCalledTimes(1);
+});
+
+it.each(['renew','revoked','scope'])('rechecks an expired ticket without losing ordinary Work or crossing accounts (%s)',async fault=>{
+ const {controller,ready}=setup();
+ const requests:any[]=[];
+ vi.stubGlobal('fetch',vi.fn(async(_url,init)=>{
+  const b=JSON.parse(init.body);
+  requests.push(b);
+  if(requests.length===1)return Response.json({active:true,id:'home',relation:'current',continuation:'first',expiresInMs:1,multiResource:true});
+  if(fault==='scope')return Response.json({error:'登录已改变'},{status:403});
+  if(fault==='revoked')return Response.json({active:false});
+  if(b.action==='resume_sshme')return Response.json({active:true,id:'home',relation:'current',continuation:'second',expiresInMs:600000,multiResource:true});
+  return Response.json({requestId:'web-sshme-continue-renewed'});
+ }));
+ const value={...work.context,active:true,restore:true,connection:1,user:'alice',text:'普通任务',proof:{manifest:'',images:[]}};
+ controller.renderSession(value);
+ await controller.follow(value);
+ expect(requests[1]).toMatchObject({action:'resume_sshme',relation:'current'});
+ if(fault==='scope'){expect(ready).not.toHaveBeenCalled();return;}
+ expect(ready).toHaveBeenCalledTimes(1);
+ if(fault==='renew'){
+  expect(requests.at(-1)).toMatchObject({action:'associate',continuation:'second'});
+  expect(ready.mock.calls[0][2]).toBe('web-sshme-continue-renewed');
+ }else expect(ready.mock.calls[0][2]).toBeUndefined();
+});
+
+it('silently refreshes a refused page ticket for the same Work relationship and submits exactly once',async()=>{
+ const {controller,ready}=setup();
+ const requests:any[]=[];
+ let pages=0;
+ vi.stubGlobal('fetch',vi.fn(async(_url,init)=>{
+  const b=JSON.parse(init.body);
+  requests.push(b);
+  if(b.action==='resume_sshme')return Response.json({active:true,id:'home',relation:'current',
+    continuation:++pages===1?'retired-page':'fresh-page',expiresInMs:600000,multiResource:true});
+  if(b.continuation==='retired-page')return Response.json({code:'sshme_page_expired',error:'page changed'},{status:409});
+  return Response.json({requestId:'web-sshme-continue-new'});
+ }));
+ const value={...work.context,active:true,restore:true,connection:1,user:'alice',text:'继续',proof:{manifest:'',images:[]}};
+ controller.renderSession(value);
+ await controller.follow(value);
+ expect(requests.map(x=>x.action)).toEqual(['resume_sshme','associate','resume_sshme','associate']);
+ expect(requests[2].relation).toBe('current');
+ expect(requests[3].continuation).toBe('fresh-page');
+ expect(ready).toHaveBeenCalledTimes(1);
+ expect(ready.mock.calls[0][2]).toBe('web-sshme-continue-new');
+});
+
+it('never sends a renewed association to a replacement relationship or retries a general conflict',async()=>{
+ for(const stale of [false,true]){
+  const {controller,ready}=setup();
+  const actions:string[]=[];
+  vi.stubGlobal('fetch',vi.fn(async(_url,init)=>{
+   const b=JSON.parse(init.body);
+   actions.push(b.action);
+   if(b.action==='resume_sshme')return Response.json({active:true,id:'home',relation:actions.length===1?'first':'replacement',
+    continuation:'page',expiresInMs:600000,multiResource:true});
+   return Response.json({error:'conflict',code:stale?'sshme_page_expired':'attachment_changed'},{status:409});
+  }));
+  const value={...work.context,active:true,restore:true,connection:1,user:'alice',text:'继续',proof:{manifest:'file',files:[{}],images:[]}};
+  controller.renderSession(value);
+  await controller.follow(value);
+  expect(actions).toEqual(stale?['resume_sshme','associate','resume_sshme']:['resume_sshme','associate']);
+  expect(ready).not.toHaveBeenCalled();
+ }
+});
+
+it('recovers long Work access after a transient ticket lookup without replaying any prompt',async()=>{
+ const {controller,ready}=setup(),actions:string[]=[];
+ vi.stubGlobal('fetch',vi.fn(async(_url,init)=>{
+  const b=JSON.parse(init.body);actions.push(b.action);
+  if(actions.length===1)throw new DOMException('busy','TimeoutError');
+  if(b.action==='resume_sshme')return Response.json({active:true,id:'home',relation:'current',continuation:'ticket',expiresInMs:600000,multiResource:true});
+  return Response.json({requestId:'web-sshme-continue-once'});
+ }));
+ const value={...work.context,active:true,restore:true,connection:1,user:'alice',text:'继续',proof:{manifest:'',images:[]}};
+ controller.renderSession(value);
+ await tick();
+ expect(controller.hasSession(value)).toBe(true);
+ await controller.follow(value);
+ expect(actions).toEqual(['resume_sshme','resume_sshme','associate']);
+ expect(ready).toHaveBeenCalledExactlyOnceWith(value.text,value,'web-sshme-continue-once');
+});
+
+it('preserves long Work access and the draft after an uncertain association without replaying it',async()=>{
+ const {controller,ready}=setup(),actions:string[]=[];
+ vi.stubGlobal('fetch',vi.fn(async(_url,init)=>{
+  const b=JSON.parse(init.body);actions.push(b.action);
+  if(b.action==='resume_sshme')return Response.json({active:true,id:'home',relation:'current',continuation:'ticket',expiresInMs:600000,multiResource:true});
+  throw new DOMException('busy','TimeoutError');
+ }));
+ const value={...work.context,active:true,restore:true,connection:1,user:'alice',text:'继续',proof:{manifest:'',images:[]}};
+ controller.renderSession(value);
+ await controller.follow(value);
+ expect(actions).toEqual(['resume_sshme','associate']);
+ expect(ready).not.toHaveBeenCalled();
+ expect(controller.hasSession(value)).toBe(true);
+});
+
+it.each(['project','chat'])('sends ordinary %s text immediately when page recovery hangs, fails or expires',async workspaceKind=>{
+ const {controller,ready}=setup();
+ const calls:string[]=[];
+ const pending=Promise.withResolvers<Response>();
+ vi.stubGlobal('fetch',vi.fn(async(_url,init)=>{
+  const body=JSON.parse(init.body);calls.push(body.action);
+  if(calls.length===1)return pending.promise;
+  throw new DOMException('offline','TimeoutError');
+ }));
+ const value={...work.context,workspaceKind,user:'alice',connection:1,active:true,restore:true,
+  plainInput:true,followUp:true,proof:{manifest:'',images:[]}};
+ controller.renderSession(value);
+ const first=controller.follow({...value,text:'HI'});
+ await tick();
+ expect(ready.mock.calls.map(c=>c[0])).toEqual(['HI']);
+ pending.reject(new DOMException('offline','TimeoutError'));
+ await first;await tick();
+ for(const text of ['总结','解释代码','在测试机跑一次'])await controller.follow({...value,text});
+ expect(calls).toEqual(['resume_sshme']);
+ expect(ready.mock.calls.map(c=>c[0])).toEqual(['HI','总结','解释代码','在测试机跑一次']);
+ for(const call of ready.mock.calls)expect(call[2]).toBeUndefined();
+});
+
+it('sends ordinary Work attachments once without a ticket and keeps the next personal lookup usable',async()=>{
+ const {controller,ready}=setup(),calls:string[]=[];
+ vi.stubGlobal('fetch',vi.fn(async(_url,init)=>{
+  const body=JSON.parse(init.body);calls.push(body.action);
+  if(calls.length===1)return Response.json({active:true,id:'home',relation:'original',
+   continuation:'expired-page-ticket',expiresInMs:1,multiResource:true});
+  throw new DOMException('unavailable','TimeoutError');
+ }));
+ const value={...work.context,active:true,restore:true,user:'alice',connection:1,
+  plainInput:true,followUp:true,text:'在本项目测试',proof:{manifest:'',images:[]}};
+ controller.renderSession(value);await tick();
+ await controller.follow(value);
+ expect(calls).toEqual(['resume_sshme']);
+ expect(ready).toHaveBeenCalledExactlyOnceWith(value.text,value,undefined,'original');
+ expect(JSON.stringify(ready.mock.calls)).not.toContain('expired-page-ticket');
+ for(const proof of [{images:[{type:'image'}]},{manifest:'attachment',files:[{}]}])
+  await controller.follow({...value,proof});
+ expect(calls).toEqual(['resume_sshme']);
+ expect(ready).toHaveBeenCalledTimes(3);
+ for(const args of ready.mock.calls.slice(1))expect(args.slice(2)).toEqual([undefined,undefined]);
+ await controller.follow({...value,text:'继续协助'});
+ expect(ready).toHaveBeenLastCalledWith('继续协助',expect.anything(),undefined,'original');
+ await controller.open({conversationId:value.activeId,request:'继续',context:{...value,followUp:false,text:'/sshme 继续'}});
+ expect(ready).toHaveBeenCalledTimes(4);
 });

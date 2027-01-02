@@ -9,6 +9,8 @@ function markdownFiles(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     if (entry.name.startsWith(".") || ["node_modules", "dist"].includes(entry.name)) return [];
     const path = join(directory, entry.name);
+    // The imported Computer Use source owns its release profile names.
+    if (path === join(root, "pi-coffee-computer-use")) return [];
     return entry.isDirectory() ? markdownFiles(path) : entry.name.endsWith(".md") ? [path] : [];
   });
 }
