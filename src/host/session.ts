@@ -2,13 +2,14 @@ import {releasing,requireIdleExecution, type ExecutorRelease, type ExecutorRepla
 import type {BusinessLease} from './business-controller.js';
 import {BackgroundRuns} from './background-runs.js';
 import {automatedConversationRequest} from '../shared/conversation-relay.js';
+import {remoteInput} from '../shared/runner-input.js';
 import {RecentHistoryPager} from './recent-history.js';
 import {QueueStore} from './queue-store.js';
 import {runLifecycle} from '../shared/run-lifecycle.js';
 import {InputQueue} from "./input-queue.js";
 import { createHash, randomUUID } from "node:crypto";
 import { subagentThinkingLevel } from "../shared/protocol.js";
-import {DeliveryCancelledError,type GoalCapability,type NativeGoal} from './agent-adapter.js';
+import {DeliveryCancelledError,type GoalCapability,type NativeGoal,type NativeRun} from './agent-adapter.js';
 import type {
   ClientFrame,
   CommandInfo,
@@ -46,10 +47,12 @@ export interface HostSessionOptions {
   completionForHistory?:(id:string)=>Promise<string|null>;
   turnInstructions?:(id:string)=>Promise<string|undefined>;
   endDelivery?:(id:string)=>void;
+  continueDelivery?:(id:string,requestId:string)=>void;
+  releaseTemporary?:(id:string,requestId:string)=>void;
   confirmDelivery?:(id:string,requestId:string,queuedTarget?:string)=>Promise<void>;
   queueTarget?:(id:string,requestId?:string)=>Promise<string|undefined>;
   beforeDelivery?:(id:string,text:string,requestId?:string,images?:ImageInput[],steer?:boolean,queuedTarget?:string)=>Promise<boolean|void|NativeGoal>;
-  resolveWorkPromptLinks?:(id:string,text:string)=>Promise<string>;
+  resolveWorkPromptLinks?:(id:string,text:string)=>Promise<import('./gitea-work-links.js').FileLink[]>;
   id?: string;
   factory: PiSessionFactory;
   eventBufferSize?: number;
@@ -59,7 +62,7 @@ export interface HostSessionOptions {
   onHistory?: (id:string,history:PiHistory)=>Promise<void>;
   /** Record each Host-started turn before native delivery, including queued turns. */
   onEvent?: (id:string,event:JsonValue)=>void;
-  onCommand?:(id:string,requestId:string,state:"accepted"|"delivering"|"running"|"settled"|"uncertain"|"cancelled",mode?:string,text?:string,inputDigest?:string)=>Promise<unknown>;
+  onCommand?:(id:string,requestId:string,state:"accepted"|"delivering"|"running"|"settled"|"uncertain"|"cancelled",mode?:string,text?:string,inputDigest?:string,sshmeRelation?:string)=>Promise<unknown>;
   onNativePromptAccepted?: (id:string,requestId:string,nativeRunId:string)=>Promise<void>;
   onRun?: (id:string,state:"running"|"interrupted",requestId?:string)=>Promise<void>;
   /** Called when a run starts or settles (the conversation list's running flag / counts change). */
@@ -122,8 +125,11 @@ export class HostSession {
   private readonly queueStore?:QueueStore;
   private queueLoaded=false;
   private readonly turnInstructions?:HostSessionOptions['turnInstructions'];
-  private resetAssistance=false;
   private readonly endDelivery?:HostSessionOptions['endDelivery'];
+  private readonly continueDelivery?:HostSessionOptions['continueDelivery'];
+  private nativeRun?:NativeRun;
+  private admittedGoal?:{goal:symbol;requestId:string};
+  private readonly releaseTemporary?:HostSessionOptions['releaseTemporary'];
   private readonly beforeDelivery?:HostSessionOptions['beforeDelivery'];
   private readonly confirmDelivery?:HostSessionOptions['confirmDelivery'];
   private readonly resolveWorkPromptLinks?:HostSessionOptions['resolveWorkPromptLinks'];
@@ -139,6 +145,10 @@ export class HostSession {
   private readonly onNativePromptAccepted?:HostSessionOptions["onNativePromptAccepted"];
   private readonly runCommands=new Set<string>();
   private deliveryGeneration=0;
+  // Adapter retirement changes deliveryGeneration itself. A validated Stop
+  // or account logout must still fence the Web input across that change.
+  private admissionEpoch=0;
+  invalidateAdmission(){this.admissionEpoch++;}
   get commandGeneration():number {return this.deliveryGeneration;}
   assertCommandGeneration(generation:number):void {this.assertDelivery(generation);}
   private assertDelivery(generation:number):void {
@@ -248,10 +258,13 @@ export class HostSession {
     this.acquireBusiness=options.acquireBusiness;
     this.historyReadScope=options.historyReadScope??Symbol();
     this.endDelivery=options.endDelivery;
+    this.continueDelivery=options.continueDelivery;
+    this.releaseTemporary=options.releaseTemporary;
     this.confirmDelivery=options.confirmDelivery;
     this.turnInstructions=options.turnInstructions;this.beforeDelivery=options.beforeDelivery;this.queueStore=options.queueStore;
     this.id = options.id ?? randomUUID();
     this.inputs=new InputQueue({writesBlocked:options.writesBlocked,persist:options.queueStore?rows=>options.queueStore!.write(this.id,rows):undefined,busy:()=>this.executionBusy,
+      releaseTemporary:requestId=>options.releaseTemporary?.(this.id,requestId),
       pinPromotion:()=>this.pinInsertion(),
       validate:async text=>{await this.ready().validateFollowUp?.(text);},
       target:options.queueTarget?requestId=>options.queueTarget!(this.id,requestId):undefined,
@@ -265,7 +278,7 @@ export class HostSession {
         this.assertDelivery(generation);
         checkPromotion?.();
         if(this.interrupted||this.compacting||this.contextChanging||this.reportOrigin)throw new SessionBusyError();
-        if(promote&&this.activeRequestId?.startsWith('web-sshme-work-test-'))
+        if(promote&&this.singleUseTurn)
           throw new DeliveryCancelledError('本轮仅借用设备一次，后续消息请单独排队。');
         if(promote&&queuedRequestId?.startsWith("mishu-dispatch-"))throw Error("Tracked assignments must remain serial; inspect their task record instead of promoting them");
         if(promote&&this.hasActiveRun){
@@ -291,12 +304,15 @@ export class HostSession {
     this.externalPollMs = Math.max(0, options.externalPollMs ?? 3000);
   }
 
-  async start(): Promise<void> {
+  async start(): Promise<void> {return this.openAdapter(false);}
+
+  private async openAdapter(refreshTools:boolean): Promise<void> {
     this.assertSupervised();
-    if (this.interrupted || this.transportLost) {
+    if (this.interrupted || this.transportLost || refreshTools || this.recoveryPromise) {
       // All views of this Host session must join a single retirement. Keep
       // their sinks attached while replacing only the failed adapter.
-      const recovery=this.recoveryPromise??=this.closeAdapter(true).then(()=>{
+      const recovery=this.recoveryPromise??=this.closeAdapter(true).then(async()=>{
+        if(refreshTools)await this.factory.resetTaskRuntime?.(this.id);
         this.interrupted=false;
         this.transportLost=false;
       });
@@ -422,6 +438,13 @@ export class HostSession {
   get isReportRun(){return this.reportOrigin;}
   /** Host request currently owning the native run (undefined when idle). */
   get currentRequestId(){return this.activeRequestId;}
+  // A duplicate Web request can fail while its accepted original is still
+  // waiting in the queue. Never withdraw credentials from that original.
+  discardUnacceptedTemporary(requestId:string){
+    if(remoteInput(requestId).temporary&&requestId!==this.activeRequestId&&
+       !this.inputs.items.some(row=>row.requestId===requestId))this.releaseTemporary?.(this.id,requestId);
+  }
+  get singleUseTurn(){return remoteInput(this.activeRequestId).singleUse;}
   get peerDispatchRun():string|undefined {
     if (this.reportOrigin || !this.activeRequestId || automatedConversationRequest(this.activeRequestId) ||
         [...this.runCommands].some(automatedConversationRequest)) return;
@@ -438,8 +461,29 @@ export class HostSession {
   queueHandoff(){return this.inputs.handoff();}
   withQueueAdmission<T>(operation:()=>Promise<T>){return this.inputs.admitting(operation);}
   get wasInterrupted(): boolean { return this.interrupted; }
-  async preparePrompt(requestId: string,fromQueue=false,inputDigest?:string,imageCount=0,reserved?:(epoch:string)=>void,origin:'internal'|'web'='internal'): Promise<void> {
+  // Native MCP and Pi tools are fixed at launch. Reattach only a
+  // status-only client at a proven idle boundary, before admitting input.
+  private async restoreToolsWhenIdle(admission:number){
+    const adapter=this.pi,token=this.turnToken;
+    const idle=()=>this.admissionEpoch===admission&&this.started&&!this.stopping&&!this.interrupted&&!this.transportLost&&
+      !this.isBusy&&!this.pendingUi.size&&!this.answeringUi.size&&!this.business&&!this.retirePins&&
+      this.pi===adapter&&this.turnToken===token;
+    if(!adapter||!idle())return;
+    this.assertWritable();
+    const state=await adapter.getState().catch(()=>undefined);
+    if(!idle()||!state||state.isStreaming||state.isCompacting||state.pendingMessageCount)return;
+    const jobs=await this.backgroundState().catch(()=>undefined);
+    if(!idle()||!jobs?.known||jobs.active||!adapter.toolsRestored?.())return;
+    this.assertWritable();
+    this.contextChanging=true;
+    try{await this.openAdapter(true);}
+    finally{this.contextChanging=false;}
+  }
+  async preparePrompt(requestId: string,fromQueue=false,inputDigest?:string,imageCount=0,reserved?:(epoch:string)=>void,origin:'internal'|'web'='internal',sshmeRelation?:string): Promise<void> {
+    const admission=this.admissionEpoch;
     if(!fromQueue&&this.transportLost)await this.start();
+    else if(!fromQueue&&origin==='web'&&this.pi?.toolsRestored?.())await this.restoreToolsWhenIdle(admission);
+    if(!fromQueue&&admission!==this.admissionEpoch)throw new DeliveryCancelledError('Work input cancelled before admission');
     const generation=this.deliveryGeneration;
     this.assertWritable();
     this.reservePrompt(requestId,fromQueue,origin);
@@ -455,7 +499,8 @@ export class HostSession {
         this.assertDelivery(generation);
       }
       this.assertWritable();
-      if(!fromQueue)await this.onCommand?.(this.id,requestId,"accepted","prompt",undefined,inputDigest);
+      if(!fromQueue&&admission!==this.admissionEpoch)throw new DeliveryCancelledError('Work input cancelled before admission');
+      if(!fromQueue)await this.onCommand?.(this.id,requestId,"accepted","prompt",undefined,inputDigest,sshmeRelation);
       this.assertDelivery(generation);
       await this.onRun?.(this.id,"running",requestId);
       this.assertDelivery(generation);
@@ -501,11 +546,13 @@ export class HostSession {
     try {
       beginPrompt?.();
       await this.onCommand?.(this.id,requestId,"delivering","prompt",text);this.assertDelivery(generation);this.runCommands.add(requestId);
-      if(this.resetAssistance){await this.ready().setTurnInstructions?.(undefined,false);this.resetAssistance=false;}
-      // SSHME installs its own scoped turn profile after target confirmation.
-      // Do not probe an optional speech profile which it would immediately replace.
-      if(this.turnInstructions&&(!requestId.startsWith('web-sshme-')||requestId.startsWith('web-sshme-continue-'))){const instruction=await this.turnInstructions(this.id).catch(()=>undefined);this.assertDelivery(generation);await this.ready().setTurnInstructions?.(instruction).catch(()=>undefined);this.assertDelivery(generation);}
-      const acceptance=await this.deliverBoundPrompt(text,(value,goal)=>{
+      if(this.turnInstructions){
+        const instruction=await this.turnInstructions(this.id).catch(()=>undefined);
+        this.assertDelivery(generation);
+        await this.ready().setTurnInstructions?.(instruction).catch(()=>undefined);
+        this.assertDelivery(generation);
+      }
+      const acceptance=await this.deliverBoundPrompt(text,(value,goal,context)=>{
         if (goal) {
           const adapter = this.ready();
           if (!adapter.startGoal || requestId!==goal.operationId || images?.length) throw Error('Goal admission changed');
@@ -516,7 +563,10 @@ export class HostSession {
               throw Error('Goal session changed');
           }});
         }
-        return this.ready().prompt(value,images,requestId.startsWith("mishu-dispatch-")?{runId:requestId}:undefined);
+        const adapter=this.ready();
+        if(context&&adapter.promptWithContext)return adapter.promptWithContext(value,images,context);
+        if(context?.kind==='assistance')throw new DeliveryCancelledError('SSH assistance is unavailable');
+        return adapter.prompt(value,images,requestId.startsWith("mishu-dispatch-")?{runId:requestId}:undefined);
       },generation,requestId,images,false,queuedTarget);
       if(acceptance && generation===this.deliveryGeneration) {
         // A receipt write failure must not turn an admitted native prompt into a delivery error.
@@ -534,12 +584,15 @@ export class HostSession {
     }
   }
 
-  private async deliverBoundPrompt<T>(text:string,deliver:(value:string,goal?:NativeGoal)=>Promise<T>,generation:number,requestId?:string,images?:ImageInput[],steer=false,queuedTarget?:string,checkTurn?:()=>void):Promise<T>{
+  private async deliverBoundPrompt<T>(text:string,deliver:(value:string,goal?:NativeGoal,context?:import('./input-context.js').InputContext)=>Promise<T>,generation:number,requestId?:string,images?:ImageInput[],steer=false,queuedTarget?:string,checkTurn?:()=>void):Promise<T>{
     this.assertWritable();
     const original=text;
     const isPrompt=!text.trimStart().startsWith('/');
-    if(isPrompt&&requestId&&!requestId.startsWith('web-sshme-')&&!automatedConversationRequest(requestId)&&this.resolveWorkPromptLinks&&/https?:\/\//i.test(text)){
-      text=await this.resolveWorkPromptLinks(this.id,text).catch(()=>text);
+    const {temporary,personal,associated}=remoteInput(requestId);
+    let context:import('./input-context.js').InputContext|undefined;
+    if(!steer&&isPrompt&&requestId&&!personal&&!associated&&!automatedConversationRequest(requestId)&&this.resolveWorkPromptLinks&&/https?:\/\//i.test(text)){
+      const links=await this.resolveWorkPromptLinks(this.id,text).catch(()=>[]);
+      if(links.length)context={kind:'links',links};
       this.assertDelivery(generation);
     }
     try {
@@ -548,14 +601,13 @@ export class HostSession {
         this.assertDelivery(generation);
         checkTurn?.();
       }
-      if(isPrompt||requestId?.startsWith('web-sshme-')){
-        const associated=requestId?.startsWith('web-sshme-continue-');
-        const personal=requestId?.startsWith('web-sshme-')&&!associated;
+      if(isPrompt||temporary||personal||associated){
         try{
           checkTurn?.();
+          if(temporary&&(!isPrompt||steer))throw Error('temporary_target_expired');
           const assist=await this.beforeDelivery?.(this.id,original,requestId,images,steer,queuedTarget);
           this.assertDelivery(generation);
-          if(associated&&assist!==false)throw Error('SSH assistance request expired');
+          if((associated||temporary)&&assist!==false)throw Error('SSH assistance request expired');
           if (assist && typeof assist === 'object') {
             if (steer || !requestId?.startsWith('mishu-dispatch-r1-') || requestId!==assist.operationId)
               throw Error('Invalid goal delivery');
@@ -564,40 +616,37 @@ export class HostSession {
           }
           if(personal){
             const adapter=this.ready();
-            if(assist!==true||!adapter.setTurnInstructions)throw Error('SSH assistance is unavailable');
-            // Confirmed insertion uses the active profile. Codex rejects
-            // mode changes while a native turn is streaming.
+            if(assist!==true||!adapter.promptWithContext)throw Error('SSH assistance is unavailable');
             if(!steer){
-              this.resetAssistance=true;
-              await adapter.setTurnInstructions(undefined,true);
-              this.assertDelivery(generation);
+              context={kind:'assistance'};
               await this.confirmDelivery?.(this.id,requestId!,queuedTarget);
             }
           }
         }catch(error){
           if(steer&&!personal&&error instanceof Error&&error.message==='sshme_confirmation_required')
-            throw new DeliveryCancelledError('SSHME 本轮未授权此插话，未发送。请使用确认连续协助的页面，或等待本轮完成后重新确认 /sshme。');
+            throw new DeliveryCancelledError('当前轮次无法接收这条协助插话，未发送。请等本轮结束后再发送。');
+          if(temporary)throw new DeliveryCancelledError('临时 SSH 目标或请求已失效，未发送。请核对目标并作为新请求发送。');
           if(!personal&&!associated||error instanceof DeliveryCancelledError)throw error;
           // No native input has been attempted. Only this phase can certify
           // cancellation; never classify an exception from deliver() this way.
           const detail=error instanceof Error?error.message:'';
           const reason=/^(?:SSH assistance (?:request expired|is unavailable)|target_changed|turn_changed|协助请求已过期或目标已变，请重新确认 \/sshme|协助附件已变更或上传凭据已过期，请重新上传|连接配置或凭据已改变，请重新确认 \/sshme)$/.test(detail)?detail:'协助准备失败';
           throw new DeliveryCancelledError(detail.startsWith('SSHME 请求未发送到 Codex')?detail:
-            'SSHME 请求未发送，未执行远程操作。'+reason+'。请重新确认 /sshme。');
+            'SSHME 请求未发送，未执行远程操作。'+reason+'。');
         }
       }
       else if(!steer)this.endDelivery?.(this.id);
       this.assertDelivery(generation);
       this.assertWritable();
-      return await deliver(text);
+      return await deliver(original,undefined,context);
     }catch(error){if(!steer)this.endDelivery?.(this.id);throw error;}
   }
 
-  acceptCommand(requestId:string,mode:string,inputDigest?:string){
+  acceptCommand(requestId:string,mode:string,inputDigest?:string,sshmeRelation?:string){
     return this.withQueueAdmission(async()=>{
       const generation=this.deliveryGeneration;
       this.assertWritable();
-      await this.onCommand?.(this.id,requestId,"accepted",mode,undefined,inputDigest);
+      await this.onCommand?.(this.id,requestId,"accepted",mode,undefined,inputDigest,sshmeRelation);
       if(generation!==this.deliveryGeneration)void this.onCommand?.(this.id,requestId,"cancelled").catch(()=>undefined);
       this.assertDelivery(generation);
     });
@@ -633,7 +682,7 @@ export class HostSession {
   private async enqueueAdmitted(mode: "steer" | "follow_up", text: string, images?: ImageInput[],requestId?:string,accepted=false,onQueued?:()=>void,beginPrompt?:()=>void,checkTurn?:()=>void): Promise<void> {
     if (!this.pi || !this.started) throw new Error("Session is not ready");
     if (this.compacting || this.contextChanging || this.reportOrigin && mode === "steer") throw new SessionBusyError();
-    if(mode==='steer'&&this.activeRequestId?.startsWith('web-sshme-work-test-'))mode='follow_up';
+    if(mode==='steer'&&(this.singleUseTurn||remoteInput(requestId).temporary))mode='follow_up';
     const generation=this.deliveryGeneration;
     this.assertWritable();
     if(requestId&&!accepted)await this.onCommand?.(this.id,requestId,"accepted",mode);
@@ -661,7 +710,7 @@ export class HostSession {
   get queueFrame():Extract<ServerFrame,{type:'queue_state'}>{return {v:1,type:'queue_state',sessionId:this.id,items:this.inputs.items};}
   async changeQueue(action:import('../shared/protocol.js').QueueAction){
     if(this.interrupted||this.compacting||this.contextChanging||this.reportOrigin)throw new SessionBusyError();
-    if(action.action==='promote'&&this.activeRequestId?.startsWith('web-sshme-work-test-'))
+    if(action.action==='promote'&&this.singleUseTurn)
       throw Error('本轮仅借用设备一次，消息已保留在队列中。');
     const queued=this.inputs.items.find(item=>item.id===action.id);
     if(queued?.requestId?.startsWith('mishu-dispatch-')&&action.action!=='cancel')throw Error('Tracked assignments cannot be edited, promoted or moved; stop the task and inspect its original dispatch');
@@ -675,11 +724,13 @@ export class HostSession {
   async abort(expectedRequestId?:string,preserveQueue=false): Promise<void> {
     if(this.handoffAbort&&expectedRequestId===undefined){this.handoffAbort.abort();return;}
     if(expectedRequestId!==undefined&&this.activeRequestId!==expectedRequestId)throw Error('Target run changed; nothing stopped');
+    this.admittedGoal=undefined;
     if(expectedRequestId!==undefined){if(!this.pi||!this.started)throw Error('Session is not ready');this.endDelivery?.(this.id);await this.pi.abort();return;}
     if (!this.pi || !this.started) throw new Error("Session is not ready");
     // Fence every suspended pre-native send before calling the adapter. Neither
     // a queued ledger write nor a slow native delivery response may delay Stop.
     this.endDelivery?.(this.id);
+    this.invalidateAdmission();
     this.deliveryGeneration++;
     const cancelled=this.inputs.items.filter(item=>!preserveQueue||item.readOnly).map(item=>item.requestId).filter((id):id is string=>Boolean(id)&&!this.runCommands.has(id!));
     if(this.activeRequestId&&!this.runCommands.has(this.activeRequestId)){cancelled.push(this.activeRequestId);this.activeRequestId=undefined;this.releaseBusiness();}
@@ -1159,7 +1210,9 @@ export class HostSession {
     this.streamEpoch = randomUUID();
     this.turnToken = randomUUID();
     this.ownerEpoch = randomUUID();
-    this.unsubscribe=adapter.onEvent(event=>{
+    this.nativeRun=undefined;
+    this.admittedGoal=undefined;
+    this.unsubscribe=adapter.onEvent((event,run)=>{
       if(this.pi!==adapter||this.stopping||this.interrupted||this.transportLost)return;
       if(event&&typeof event==='object'&&'type' in event&&event.type==='agent_process_exit'){
         if(this.hasActiveRun||this.runCommands.size||this.pendingUi.size){
@@ -1171,7 +1224,7 @@ export class HostSession {
         }
         return;
       }
-      this.handlePiEvent(event);
+      this.handlePiEvent(event,run);
     });
   }
 
@@ -1185,7 +1238,7 @@ export class HostSession {
       ...(Number.isSafeInteger(revision)?{revision}:{}),
     });
   }
-  private handlePiEvent(event: unknown): void {
+  private handlePiEvent(event: unknown,run?:NativeRun): void {
     let safeEvent:JsonValue;
     if(event && typeof event==='object' && 'type' in event && event.type==='subagent_count'){
       const count='count' in event && counter(event.count) ? event.count : 0;
@@ -1197,8 +1250,25 @@ export class HostSession {
     }else safeEvent=toJsonValue(event);
     if(isRecord(safeEvent)&&safeEvent.type==='goal_updated')this.backgroundRuns.updateGoal(safeEvent.goal);
     if(isRecord(safeEvent)&&safeEvent.type==='goal_unavailable')this.backgroundRuns.updateGoal(undefined);
-    try{this.onEvent?.(this.id,safeEvent);}catch{/* Display ingestion must never interrupt native execution. */}
     const runPhase=isRecord(safeEvent)?runLifecycle(safeEvent.type):undefined;
+    if(runPhase==='running'&&run){
+      if(this.nativeRun?.id===run.id)return;
+      const prior=this.admittedGoal;
+      if(run.source==='goal'&&prior&&run.goal===prior.goal&&!this.nativeRun&&!this.activeRequestId){
+        // Install the waitable turn before announcing it. A reservation,
+        // queue delivery or answer is already owned by the original run.
+        this.continueDelivery?.(this.id,prior.requestId);
+      }else if(run.source!=='resume'){
+        this.admittedGoal=run.source==='delivery'&&run.goal&&this.activeRequestId?
+          {goal:run.goal,requestId:this.activeRequestId}:undefined;
+      }
+      this.nativeRun=run;
+    }else if(runPhase==='settled'||runPhase==='interrupted'){
+      if(run&&this.nativeRun&&run.id!==this.nativeRun.id)return;
+      if(!run||runPhase==='interrupted'||isRecord(safeEvent)&&safeEvent.aborted===true)this.admittedGoal=undefined;
+      this.nativeRun=undefined;
+    }
+    try{this.onEvent?.(this.id,safeEvent);}catch{/* Display ingestion must never interrupt native execution. */}
     if(runPhase){
       const cancelled=isRecord(safeEvent)&&safeEvent.type==='agent_settled'&&safeEvent.aborted===true;
       const status=runPhase==='interrupted'||cancelled?'uncertain':runPhase;
@@ -1305,6 +1375,7 @@ export class HostSessionRegistry {
   private readonly eventBufferSize: number;
   private readonly idleTimeoutMs: number;
   private readonly sessions = new Map<string, HostSession>();
+  invalidateAdmissions(){for(const session of this.sessions.values())session.invalidateAdmission();}
   hasAttachedSession(){return [...this.sessions.values()].some(session=>session.hasSinks&&!session.wasInterrupted);}
   private readonly retiring=new WeakMap<HostSession,Promise<void>>();
   private readonly opening=new WeakMap<HostSession,{pending:number;unclaimed:boolean}>();
@@ -1315,7 +1386,7 @@ export class HostSessionRegistry {
 
   async supportsDispatchCorrelation(id:string){return await this.factory.supportsDispatchCorrelation?.(id)??false;}
   async readRunEvidence(id:string,runId?:string){return await this.sessions.get(id)?.readRunEvidence(runId)??await this.factory.readRunEvidence?.(id,runId)??{supported:false,freshness:'unknown' as const,state:'uncertain' as const,reason:'Engine has no verified passive run evidence capability'};}
-  constructor(private options: { writesBlocked?:HostSessionOptions['writesBlocked'];acquireBusiness?:HostSessionOptions['acquireBusiness'];endDelivery?:HostSessionOptions['endDelivery'];confirmDelivery?:HostSessionOptions['confirmDelivery'];queueTarget?:HostSessionOptions['queueTarget']; turnInstructions?:HostSessionOptions['turnInstructions'];queueStore?:QueueStore;runStatuses?:()=>Promise<Map<string,Pick<SessionSummary,"runStatus"|"completionId"|"completedAt"|"readCompletionId">>>; beforeDelivery?:HostSessionOptions['beforeDelivery']; resolveWorkPromptLinks?:HostSessionOptions['resolveWorkPromptLinks']; onCommand?:HostSessionOptions["onCommand"]; onNativePromptAccepted?:HostSessionOptions["onNativePromptAccepted"]; onEvent?:HostSessionOptions["onEvent"]; onRun?:HostSessionOptions["onRun"]; onHistory?:(id:string,history:PiHistory)=>Promise<void>; factory: PiSessionFactory; eventBufferSize?: number; idleTimeoutMs?: number; externalPollMs?: number }) {
+  constructor(private options: { continueDelivery?:HostSessionOptions['continueDelivery'];writesBlocked?:HostSessionOptions['writesBlocked'];acquireBusiness?:HostSessionOptions['acquireBusiness'];endDelivery?:HostSessionOptions['endDelivery'];releaseTemporary?:HostSessionOptions['releaseTemporary'];confirmDelivery?:HostSessionOptions['confirmDelivery'];queueTarget?:HostSessionOptions['queueTarget']; turnInstructions?:HostSessionOptions['turnInstructions'];queueStore?:QueueStore;runStatuses?:()=>Promise<Map<string,Pick<SessionSummary,"runStatus"|"completionId"|"completedAt"|"readCompletionId">>>; beforeDelivery?:HostSessionOptions['beforeDelivery']; resolveWorkPromptLinks?:HostSessionOptions['resolveWorkPromptLinks']; onCommand?:HostSessionOptions["onCommand"]; onNativePromptAccepted?:HostSessionOptions["onNativePromptAccepted"]; onEvent?:HostSessionOptions["onEvent"]; onRun?:HostSessionOptions["onRun"]; onHistory?:(id:string,history:PiHistory)=>Promise<void>; factory: PiSessionFactory; eventBufferSize?: number; idleTimeoutMs?: number; externalPollMs?: number }) {
     this.factory = options.factory;
     this.eventBufferSize = options.eventBufferSize ?? 256;
     this.idleTimeoutMs = options.idleTimeoutMs ?? 10 * 60 * 1000;
@@ -1385,6 +1456,8 @@ export class HostSessionRegistry {
       factory: this.factory,
       queueStore:this.options.queueStore,
       endDelivery:this.options.endDelivery,confirmDelivery:this.options.confirmDelivery,
+      continueDelivery:this.options.continueDelivery,
+      releaseTemporary:this.options.releaseTemporary,
       queueTarget:this.options.queueTarget,turnInstructions:this.options.turnInstructions,beforeDelivery:this.options.beforeDelivery,
       eventBufferSize: this.eventBufferSize,
       idleTimeoutMs: this.idleTimeoutMs,

@@ -952,12 +952,12 @@ export class Workspaces {
       c.creationState='failed';c.creationError=`Creation failed; retained directory: ${cwd}. ${error instanceof Error ? error.message.slice(0,500) : 'Inspect before retrying'}`;await this.save();throw new Error(c.creationError);
     }
   },()=>this.conversationLock(id));}
-  async resolveWorkPromptLinks(id:string,text:string):Promise<string> {
-    if(!/https?:\/\//i.test(text))return text;
+  async resolveWorkPromptLinks(id:string,text:string):Promise<import("./gitea-work-links.js").FileLink[]> {
+    if(!/https?:\/\//i.test(text))return [];
     const task=await this.lookup(id);
-    if(task?.workspaceKind!=='project'||task.archived||task.workspaceRemoved)return text;
+    if(task?.workspaceKind!=='project'||task.archived||task.workspaceRemoved)return [];
     const project=this.state.projects.find(item=>item.id===task.projectId);
-    if(project?.forge!=='gitea'||!project.repoUrl)return text;
+    if(project?.forge!=='gitea'||!project.repoUrl)return [];
     const refs=new Set([task.startBranch,task.branch].filter((ref):ref is string=>Boolean(ref)));
     return resolveGiteaWorkLinks(text,project.repoUrl,refs,async path=>{
       if(!displayPath(path))return false;

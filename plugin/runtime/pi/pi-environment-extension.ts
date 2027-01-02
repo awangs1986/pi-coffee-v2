@@ -1,11 +1,13 @@
-import {fixedTools,registryEndpoint,requestTool,projectModelReport,workHint,assistanceHint,workAssistanceHint} from '../../../src/host/tool-registry/client.js';
+import {inputFacts,type InputContext} from '../../../src/host/input-context.js';
+import {fixedTools,registryEndpoint,requestTool,unavailableTool,projectModelReport} from '../../../src/host/tool-registry/client.js';
+import {fileURLToPath} from 'node:url';
 import {nativeGui,restrictProviderTools} from '../../../src/shared/desktop-policy.js';
 import {createHash,randomUUID} from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type {TSchema} from 'typebox';
 import {parameters,callPeer} from '../../../src/host/peer-tool.js';
 import {PEER_TOOL,PEER_DESCRIPTION} from '../../../src/shared/conversation-relay.js';
-import { HOST_ENVIRONMENT_INSTRUCTION as instruction } from "../../../src/host/session-instructions.js";
+import { HOST_ENVIRONMENT_INSTRUCTION as instruction, WORK_TARGET_RULE, WORK_TOOLS_HINT, WORK_STATUS_HINT } from "../../../src/host/session-instructions.js";
 
 type RecordValue = Record<string, unknown>;
 const record = (value: unknown): value is RecordValue => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -86,7 +88,10 @@ export default async function hostEnvironment(pi: ExtensionAPI): Promise<void> {
       },
     });
   }
-  const registry=process.env.PI_COFFEE_INITIAL_MODE==='work'?registryEndpoint():undefined;
+  const work=process.env.PI_COFFEE_INITIAL_MODE==='work';
+  const registry=work?registryEndpoint():undefined;
+  const reader=work&&!!process.env.PI_COFFEE_WORK_STATUS;
+  const workPolicy=work?[registry?WORK_TOOLS_HINT:WORK_TARGET_RULE,reader?WORK_STATUS_HINT:undefined].filter(Boolean).join('\n'):undefined;
   const coffeeNames=fixedTools.map(tool=>'coffee_tools_'+tool.name);
   const ready=()=>{const active=pi.getActiveTools();return coffeeNames.every(name=>active.includes(name));};
   if(registry&&process.env.PI_COFFEE_INITIAL_MODE!=='chat')for(const tool of fixedTools){
@@ -94,7 +99,7 @@ export default async function hostEnvironment(pi: ExtensionAPI): Promise<void> {
     names.push(name);
     pi.registerTool({name,label:'Coffee Tools · '+tool.name,description:tool.description,parameters:tool.inputSchema as TSchema,
       async execute(_id,args,signal,_update,ctx){
-        if(!ready())throw Error('coffee_client_incomplete');
+        if(!ready())return {...unavailableTool('registration'),details:{isError:true}};
         const input=ctx?.model?.input;
         const modelKey=ctx?.model&&createHash('sha256').update(JSON.stringify([ctx.model.provider,ctx.model.id])).digest('hex');
         const result=forPiModel(await requestTool(registry,tool.name,args,signal,_id,input?.includes('image')===true,modelKey),input);
@@ -107,17 +112,23 @@ export default async function hostEnvironment(pi: ExtensionAPI): Promise<void> {
   pi.registerCommand('coffee-speech-control',{description:'Host private speech instruction slot',handler:async(args,ctx)=>{
     const [token,version,...extra]=args.trim().split(/\s+/);
     if(!process.env.PI_COFFEE_DISPATCH_CONTROL||token!==process.env.PI_COFFEE_DISPATCH_CONTROL||extra.length||!ctx.isIdle())throw Error('Invalid speech instruction control');
-    if(version==='sshme'&&registry){speechInstructions=workAssistanceHint;return;}
-    if(version==='sshme'&&process.env.PI_COFFEE_ASSIST_TOKEN){speechInstructions=assistanceHint;return;}
     const instructions=version==='off'?undefined:(await import('../../../packages/completion-speech/profile.js')).resolveSpeechProfile(version);
     if(version!=='off'&&instructions===undefined)throw Error('Unsupported speech instruction profile');
     speechInstructions=instructions;
   }});
+  let pendingFacts:{hash:string;value:string}|undefined;
+  let activeFacts:string|undefined;
   let runId:string|undefined,nextDispatch:{id:string;hash:string}|undefined;
   pi.registerCommand("coffee-dispatch-control",{description:"Host private dispatch correlation",handler:async(args,ctx)=>{
     const [token,id,hash,...extra]=args.trim().split(/\s+/);
     if(!process.env.PI_COFFEE_DISPATCH_CONTROL||token!==process.env.PI_COFFEE_DISPATCH_CONTROL)throw Error('Invalid Host dispatch control');
-    if(id==='clear'&&!hash&&!extra.length){nextDispatch=undefined;return;}
+    if(id==='clear'&&!hash&&!extra.length){nextDispatch=undefined;pendingFacts=undefined;return;}
+    if(id==='input'&&extra.length===1&&/^[a-f0-9]{64}$/.test(hash??'')&&ctx.isIdle()){
+      const context=JSON.parse(Buffer.from(extra[0],'base64url').toString('utf8')) as InputContext;
+      const entry=registry?'work':reader?'status':!work&&process.env.PI_COFFEE_ASSIST_TOKEN?'chat':undefined;
+      pendingFacts={hash,value:inputFacts(context,entry)};
+      return;
+    }
     if(extra.length||!/^mishu-dispatch-[A-Za-z0-9-]+$/.test(id??"")||!/^([a-f0-9]{64})$/.test(hash??'')||!ctx.isIdle())throw Error("Invalid Host dispatch correlation");
     nextDispatch={id,hash};
   }});
@@ -170,20 +181,25 @@ export default async function hostEnvironment(pi: ExtensionAPI): Promise<void> {
     if(event.messageType === "custom")return;
     // The private command is set only by Host after the final receipt check.
     // Remain tool-free even if an input extension transformed the prompt.
+    activeFacts=pendingFacts?.hash===createHash('sha256').update(event.prompt).digest('hex')?pendingFacts.value:undefined;
+    pendingFacts=undefined;
     reportOnly=nextDispatch?.id.startsWith("mishu-dispatch-inquiry-") === true;
     runId=nextDispatch?.hash===createHash('sha256').update(event.prompt).digest('hex')?nextDispatch.id:randomUUID();nextDispatch=undefined;
     try{pi.appendEntry('coffee-native-run',{version:1,runId,baselineId:ctx.sessionManager.getLeafId()});}catch{runId=undefined;}
   });
   pi.on("agent_settled",event=>{
+    activeFacts=undefined;
     if(runId){try{pi.appendEntry('coffee-native-settled',{version:1,runId,...(typeof event.aborted==='boolean'?{aborted:event.aborted}:{})});}catch{/* Missing audit remains uncertain; observation never interrupts native work. */}runId=undefined;}reportOnly=false;
   });
   pi.on("before_agent_start", event => {
     if(process.env.PI_COFFEE_INITIAL_MODE==='chat')return {systemPrompt:speechInstructions??''};
     let prompt=event.systemPrompt;
-    for(const required of [instruction,accountGuidance,registry&&!reportOnly?workHint:undefined,speechInstructions])if(required&&!contains(prompt,required))prompt=append(prompt,required);
+    for(const required of [instruction,accountGuidance,!reportOnly?workPolicy:undefined,speechInstructions])if(required&&!contains(prompt,required))prompt=append(prompt,required);
     return {systemPrompt:prompt};
   });
   pi.on("before_provider_request", (event, ctx) => {
+    // Provider-only metadata. Never append the entry to the Pi session.
+    const scopedPrompt=[speechInstructions,activeFacts].filter(Boolean).join('\n');
     const safe=restrictProviderTools(event.payload,registry&&ready()?[]:coffeeNames);
     if(reportOnly && record(safe)) {
       const payload={...safe};
@@ -191,10 +207,11 @@ export default async function hostEnvironment(pi: ExtensionAPI): Promise<void> {
       if(record(payload.config)){const config={...payload.config};delete config.tools;delete config.toolConfig;payload.config=config;}
       return process.env.PI_COFFEE_INITIAL_MODE==="chat"?withoutSystemContext(payload):withHostEnvironment(payload,ctx.model?.api);
     }
-    if(process.env.PI_COFFEE_INITIAL_MODE==='chat'){const payload=withoutSystemContext(safe);return speechInstructions?withHostEnvironment(payload,ctx.model?.api,speechInstructions):payload;}
+    if(process.env.PI_COFFEE_INITIAL_MODE==='chat'){const payload=withoutSystemContext(safe);return scopedPrompt?withHostEnvironment(payload,ctx.model?.api,scopedPrompt):payload;}
     const base=withHostEnvironment(safe,ctx.model?.api);
-    const payload=registry&&!reportOnly?withHostEnvironment(base,ctx.model?.api,workHint):base;
-    const scoped=accountGuidance?withHostEnvironment(payload,ctx.model?.api,accountGuidance):payload;return speechInstructions?withHostEnvironment(scoped,ctx.model?.api,speechInstructions):scoped;
+    const payload=workPolicy?withHostEnvironment(base,ctx.model?.api,workPolicy):base;
+    const scoped=accountGuidance?withHostEnvironment(payload,ctx.model?.api,accountGuidance):payload;const voice=speechInstructions?withHostEnvironment(scoped,ctx.model?.api,speechInstructions):scoped;
+    return activeFacts?withHostEnvironment(voice,ctx.model?.api,activeFacts):voice;
   });
   if(names.length){
     // Register with the optional Harness before it selects the Chat tool table.
@@ -216,6 +233,20 @@ export default async function hostEnvironment(pi: ExtensionAPI): Promise<void> {
       if(actual.some(name=>coffeeNames.includes(name)))pi.setActiveTools(actual.filter(name=>!coffeeNames.includes(name)));
     }
   };
+  // A child with its own system prompt (even extensions: []) must still
+  // know where tests may run. Never pass the parent tool grants to it.
+  if(work){
+    let registration:{dispose():void}|undefined;
+    pi.on('session_start',async(_,ctx)=>{
+      registration?.dispose();
+      if(!(pi.getAllTools?.().some(tool=>tool.name==='subagent')??pi.getActiveTools().includes('subagent')))return;
+      const {registerRequiredChildExtensions}=await import('pi-subagents/required-child-extensions');
+      const suffix=import.meta.url.endsWith('.ts')?'ts':'js';
+      registration=registerRequiredChildExtensions({sessionId:ctx.sessionManager.getSessionId(),
+        extensions:[{id:'coffee-work-target',path:fileURLToPath(new URL('./pi-child-policy.'+suffix,import.meta.url))}]});
+    });
+    pi.on('session_shutdown',()=>{registration?.dispose();registration=undefined});
+  }
   pi.on('session_start',selectHostTools);
   pi.on('before_agent_start',selectHostTools);
 }

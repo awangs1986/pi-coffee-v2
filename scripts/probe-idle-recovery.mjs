@@ -151,9 +151,27 @@ try{
   for(let attempt=0;attempt<100&&identityReads<2;attempt++){await page.clock.runFor(500);await new Promise(resolve=>setTimeout(resolve,30));}
   if(identityReads<2||connections!==socketsBeforeRejection)throw Error('Repeated 401 must retain login link and keep socket closed: '+JSON.stringify({identityReads,connections,socketsBeforeRejection}));
   if(await page.locator('#conn-banner a').count()!==1)throw Error('Repeated 401 lost the login link');
+  // Restore the same identity while the workspace list is still in flight.
+  // The active socket can already have delivered both history and models.
+  // Wait for an observable list update, not a timer or an early model frame.
+  latest='REPLY_AFTER_SAME_IDENTITY';
+  const list=Promise.withResolvers();
+  await page.route('**/api/workspace',async route=>{
+    if(route.request().method()!=='GET')return route.continue();
+    await list.promise;
+    await route.fulfill({json:{projects:[{id:'recovered-list',name:'Recovered'}],conversations:tasks,sidebar:{assignments:{},collapsed:[]}}});
+  });
   identityRejected=false;
   for(let attempt=0;attempt<100&&connections===socketsBeforeRejection;attempt++){await page.clock.runFor(500);await new Promise(resolve=>setTimeout(resolve,30));}
-  await expectModel('gpt-6-luna');
+  try{
+    await expectModel('gpt-6-luna');
+    await page.locator('#thread').filter({hasText:latest}).waitFor({timeout:2000});
+  }finally{list.resolve();}
+  await page.locator('#project-select option[value="recovered-list"]').waitFor({state:'attached',timeout:2000});
+  const restored=await page.evaluate(()=>({model:document.querySelector('#agent-name')?.textContent,
+    reply:document.querySelector('#thread')?.textContent?.includes('REPLY_AFTER_SAME_IDENTITY')}));
+  if(restored.model!=='gpt-6-luna'||!restored.reply)throw Error('Late workspace metadata erased the live conversation '+JSON.stringify(restored));
+  await page.unroute('**/api/workspace');
   if(connections!==socketsBeforeRejection+1||documentRequests!==0)throw Error('Recovered identity did not reconnect in place');
   if(await page.locator('#prompt').inputValue()!==transientDraft)throw Error('Identity recovery lost the unsent draft');
   await page.unroute('**/auth/me');
@@ -177,7 +195,7 @@ try{
   await expectModel('gpt-6-luna');
   if(await page.locator('#prompt').inputValue()!=='')throw Error('Reload exposed another account’s draft');
   if(errors.length)throw Error(JSON.stringify(errors));
-  const result={pass:true,transport:'synthetic HTTP/WS with throttled Browser timers',browser:browser.version(),unfocusedIdleUpdates:true,focusRestoresLatestWithoutClick:true,wakeKeepsHealthySubscription:true,identityTimeoutRestoresLatest:true,lateIdentityIgnored:true,skillRetryInPlace:true,fullReloadDraftRetained:true,providerOutageRetainsEditing:true,identityRejectionRecovery:true,draftScopeIsolated:true,errors};
+  const result={pass:true,transport:'synthetic HTTP/WS with throttled Browser timers',browser:browser.version(),unfocusedIdleUpdates:true,focusRestoresLatestWithoutClick:true,wakeKeepsHealthySubscription:true,identityTimeoutRestoresLatest:true,lateIdentityIgnored:true,skillRetryInPlace:true,fullReloadDraftRetained:true,providerOutageRetainsEditing:true,identityRejectionRecovery:true,lateWorkspacePreservesModelAndReply:true,draftScopeIsolated:true,errors};
   await writeFile(join(evidence,'result.json'),JSON.stringify(result,null,2));console.log(JSON.stringify({...result,evidence}));
 }finally{
   await browser?.close();for(const ws of wsServer.clients)ws.terminate();await new Promise(resolve=>wsServer.close(resolve));

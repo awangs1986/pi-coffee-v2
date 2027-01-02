@@ -8,6 +8,7 @@ import type { JsonValue, ServerFrame } from '../shared/protocol.js';
 export interface ConversationMeta {
   syncProtocol: 2; conversationId: string; bindingEpoch: string; headRevision: string;
   oldestAvailableRevision: string; snapshotId: string; sourceFreshness: 'unknown'|'reconciling'|'current';
+  retainedUserHistory?: true;
   lastSourceCheckAt: string|null; runState: 'unknown'|'running'|'settled'|'interrupted';
 }
 export class ConversationIndexError extends Error {
@@ -45,7 +46,7 @@ function boundedWeight(value:unknown):number {
   while(pending.length&&bytes<=256*1024){const item=pending.pop();if(++visited>2048)return 256*1024+1;if(typeof item==='string')bytes+=item.length*3+16;else if(item&&typeof item==='object'){const keys=Object.keys(item);if(keys.length>2048)return 256*1024+1;bytes+=keys.length*16;for(const key of keys)pending.push((item as any)[key]);}else bytes+=16;}
   return bytes;
 }
-interface Actor {tail:Promise<any>;commandRevision?:number;bytes:number;audit?:Promise<void>;lastAccess:number;lastAudit:number;deleted:boolean;auditsSuspended?:boolean;}
+interface Actor {tail:Promise<any>;commandRevision?:number;bytes:number;audit?:Promise<boolean>;lastAccess:number;lastAudit:number;deleted:boolean;auditsSuspended?:boolean;}
 export interface ConversationIndexOptions { root:string; commandRoot?:string; commandFence?:WriterAdmissionFence; factory:AgentSessionFactory; userScope:string; onChange?:(meta:ConversationMeta)=>void; auditIntervalMs?:number; retainBytes?:number; }
 /** Per-conversation single writer; no native Session ownership and no prompt delivery. */
 export class ConversationIndex {
@@ -100,6 +101,14 @@ export class ConversationIndex {
   }
   async meta(id:string):Promise<ConversationMeta> {this.actor(id);const value=await this.request(id,'meta');this.scheduleAudit(id);return value;}
   async page(id:string,args:any={}) {this.actor(id);const value=await this.request(id,'page',args);this.scheduleAudit(id);return value;}
+  /** Narrow admission for a retained transcript, not permission to use an unverified source. */
+  async retainedDisplayPage(id:string,args:any,execution:{engine:string;nativeId?:string;state:string}|undefined) {
+    if(!execution||execution.state!=='connected'||!execution.nativeId)return undefined;
+    const actor=this.actor(id);this.scheduleAudit(id,true);
+    const audit=actor.audit;
+    if(!audit||!await audit)return undefined;
+    return this.request(id,'page',{...args,expectedNativePrefix:`${execution.engine}:${execution.nativeId}:`});
+  }
   async peerPage(id:string,cursor?:string) {
     const actor = this.actor(id);
     const args = {displayMode:'compact',cursor,limitBytes:32000};
@@ -143,14 +152,17 @@ export class ConversationIndex {
       // Capture before reading. Stream writes or rebinding invalidate a late audit.
       const before:ConversationMeta=await this.request(id,'meta');
       // Completed-only native projections cannot overwrite an in-flight tail.
-      if(this.closing||this.closed||actor.deleted||before.runState==='running')return;
+      if(this.closing||this.closed||actor.deleted||before.runState==='running')return false;
       await this.request(id,'freshness',{freshness:'reconciling'});
-      if(this.closing||this.closed||actor.deleted||actor.auditsSuspended)return;
+      if(this.closing||this.closed||actor.deleted||actor.auditsSuspended)return false;
       const source=await this.options.factory.readHistory!(id);
-      if(this.closing||this.closed||actor.deleted||actor.auditsSuspended)return;
-      if(source.sourceFreshness!=='current'){await this.request(id,'freshness',{freshness:'unknown'});return;}
+      if(this.closing||this.closed||actor.deleted||actor.auditsSuspended)return false;
+      // An unknown source may be a different binding or an unproved branch of
+      // the same native ID. Retain rows, but do not enroll them as this execution.
+      if(source.sourceFreshness!=='current'){await this.write(id,'freshness',{freshness:'unknown',invalidateRetainedHistory:true},0,false);return false;}
       await this.write(id,'reconcile',{entries:source.history.entries,binding:source.binding,sourceGeneration:source.sourceGeneration,sourceFreshness:source.sourceFreshness,checkedAt:source.checkedAt,expectedEpoch:before.bindingEpoch,expectedRevision:before.headRevision},0,false);
-    })().catch(async()=>{if(!this.closing&&!this.closed&&!actor.deleted)await this.request(id,'freshness',{freshness:'unknown'}).catch(()=>undefined);}).finally(()=>{actor.audit=undefined;this.auditing--;});
+      return true;
+    })().catch(async()=>{if(!this.closing&&!this.closed&&!actor.deleted)await this.request(id,'freshness',{freshness:'unknown',invalidateRetainedHistory:true}).catch(()=>undefined);return false;}).finally(()=>{actor.audit=undefined;this.auditing--;});
   }
   /** Trusted recovery receipt invalidates old display/command epochs, including
    * a previously deleted task. Idempotent for the same durable operation. */

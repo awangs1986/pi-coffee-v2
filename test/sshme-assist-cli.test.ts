@@ -122,13 +122,13 @@ it('keeps the inspection receipt on unavailable images and refuses symlink desti
   expect(await readdir(other)).toEqual([]);
  }finally{await rm(root,{recursive:true,force:true});}
 });
-it('keeps both SSHME hints explicit about desktop access without requiring vision',()=>{
- for(const hint of [workAssistanceHint,assistanceHint]){
-  expect(hint).toContain('desktop.inspect');expect(hint).toContain('desktop.run');
-  expect(hint).toContain('requestControl');expect(hint).not.toContain('No GUI input or fallback');
- }
- expect(workAssistanceHint).not.toContain('ASSIST_CLI');
+it('keeps the personal route in Work, with desktop details only on discovery, and guides explicit Chat through its CLI',()=>{
+ expect(workAssistanceHint).toMatch(/Coffee Tools.+origin=sshme.+purpose=sshme/);
+ expect(workAssistanceHint).toContain('sshme_reconfirmation_required');
+ expect(workAssistanceHint).not.toMatch(/ASSIST_CLI|desktop\.inspect|desktop\.run|requestControl/);
  expect(assistanceHint).toContain('PI_COFFEE_ASSIST_CLI');
+ expect(assistanceHint).toMatch(/desktop\.inspect.+desktop\.run.*--help/);
+ expect(assistanceHint).not.toContain('request /sshme again');
  expect(projectModelReport(visual,false)).toMatchObject({...observed,imageDelivered:false,visualGap:'model_image_unsupported'});
  expect(projectModelReport({...visual,image:undefined},true)).toMatchObject({...observed,imageDelivered:false,visualGap:'image_unavailable'});
 });

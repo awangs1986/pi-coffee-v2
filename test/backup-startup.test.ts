@@ -13,7 +13,7 @@ it('the actual Host startup does not equate fresh source receipts and empty desc
  const supervised=spawn(process.execPath,[launch.cliPath],{env:{PATH:process.env.PATH,...launch.env},stdio:'ignore'});await once(supervised,'exit');expect(await custody.state()).toEqual({state:'quiescent'});
  // No prompt, runtime open, model credentials or production paths. This process can
  // write synthetic sources independently of Host, as can an existing OS daemon.
- const child=spawn(process.execPath,[resolve('dist/src/main.js'),'host'],{env:{PATH:process.env.PATH,HOME:root,PI_OFFLINE:'1',PI_COFFEE_WORKDIR:join(root,'work'),PI_COFFEE_SESSION_DIR:sessions,PI_COFFEE_AGENT_DIR:join(root,'agent'),PI_COFFEE_BACKUP_ROOT:join(root,'backup'),PI_COFFEE_TMP_ROOT:join(root,'tmp'),PI_COFFEE_HOST_BIND:'127.0.0.1',PI_COFFEE_HOST_PORT:'0',PI_COFFEE_HOST_TOKEN:'fixture',PI_COFFEE_TRANSFER_BIND:'off',PI_COFFEE_EXTENSIONS:'off'},stdio:['ignore','pipe','pipe']});
+ const child=spawn(process.execPath,[resolve('dist/src/main.js'),'host'],{env:{PATH:process.env.PATH,HOME:root,PI_OFFLINE:'1',PI_COFFEE_WORKDIR:join(root,'work'),PI_COFFEE_SESSION_DIR:sessions,PI_COFFEE_AGENT_DIR:join(root,'agent'),PI_COFFEE_BACKUP_ROOT:join(root,'backup'),PI_COFFEE_BACKUP_ADMIN:'fixtureadmin',PI_COFFEE_TMP_ROOT:join(root,'tmp'),PI_COFFEE_HOST_BIND:'127.0.0.1',PI_COFFEE_HOST_PORT:'0',PI_COFFEE_HOST_TOKEN:'fixture',PI_COFFEE_TRANSFER_BIND:'off',PI_COFFEE_EXTENSIONS:'off'},stdio:['ignore','pipe','pipe']});
  let output='';child.stdout.on('data',data=>output+=String(data));child.stderr.on('data',data=>output+=String(data));
  try{
   await expect.poll(()=>output.match(/Host ws:\/\/127\.0\.0\.1:(\d+)\/host/)?.[1]??(child.exitCode!==null?'Host exited: '+output:''),{timeout:15000}).toMatch(/^\d+$/);

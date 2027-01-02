@@ -66,6 +66,10 @@ for(const role of roles){
     for(const key of ['VERSION','package.json','package-lock.json'])assert.equal(m.metadata[key],sha256(await readFile(join(dir,key))));
   }
 }
+// Check the actual staged Host, whose vendor directory is deliberately absent.
+const {verifyR16Install,R16}=await import('./stage/packages/'+sha+'-host/dist/src/host/desktop-artifacts.js');
+await verifyR16Install(join(b,'stage/packages',sha+'-host'),join(b,'r16'));
+const r16={buildId:R16.buildId,source:R16.source,provider:R16.tgzSha256,device:R16.zipSha256};
 const recovery=await load('stage/recovery/recovery-manifest.json');
 assert.equal(recovery.version,version);
 assert.deepEqual(recovery.release,{version,sourceCommit:sha});
@@ -87,7 +91,9 @@ assert.deepEqual(online.desktop,{policy:'runner-only',availability:'registered',
 const lines=full.toString().split('\n').filter(x=>/^ *Tests +\d+ passed|^ *Test Files +\d+ passed|^BROWSER |^VERIFY |^ *Duration  /.test(x)).map(s=>s.trim());
 const {commit,status,risk,startedAt,finishedAt,steps,planSha256,node}=verified;
 const remoteP0=remoteReceipt(full,{commit,tree,manifests});
-const summary={commit,tree,remoteP0,status,risk,startedAt,finishedAt,steps,planSha256,node,roles,lines,after,http,r14:online.desktop,
+assert.ok(remoteP0.integration?.length,'remote integration evidence missing');
+assert.ok(lines.includes('BROWSER probe-remote-work.mjs'),'remote browser check missing');
+const summary={commit,tree,remoteP0,status,risk,startedAt,finishedAt,steps,planSha256,node,roles,lines,after,http,r16,r14:online.desktop,
   sourceFingerprint:identity.sourceFingerprint,reviewSha256:verified.reviewSha256,manifests,upstream:'loopback fixture, isolated Linux, no production sessions'};
 const {writeFile}=await import('node:fs/promises');
 await writeFile('verified-summary.json',JSON.stringify(summary,null,2)+'\n',{mode:0o600});

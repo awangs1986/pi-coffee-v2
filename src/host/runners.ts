@@ -1,27 +1,39 @@
+import {remoteInput} from '../shared/runner-input.js';
 import {randomUUID,createHash} from 'node:crypto';
 import {mkdir,readFile,writeFile,rename,rm,chmod,lstat} from 'node:fs/promises';
 import {join,resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {runRunner, type RunnerOperation} from './runner-ssh.js';
+import {WorkConnections,validSshHost,type ConnectionStore} from './work-connections.js';
+import {equivalentEvidence,readAvailability,type EquivalentRequest} from './testing-availability.js';
+import {runRunner, type RunnerOperation,type TestDestination} from './runner-ssh.js';
+import {AssistancePages,SavedAssistance,savedTasks,deletePrivateConnections,mergeUploadChecks,type AssistanceMode,ExpiredAssistancePage,UnconfirmedAssistanceRevocation,projectPath,readProject,sameWorkspace,type AssistanceWorkspace,type PersonalProject} from './sshme-continuity.js';
+import {consumeProjectRead,type RunnerEndpoint} from './tool-registry/project-inputs.js';
 
 export interface Runner {generation?:string;id:string;name:string;host:string;port:number;username:string;platform:'linux'|'macos'|'wsl'|'windows';workdir:string;credentialFile?:string;}
 type RunnerView=Omit<Runner,'credentialFile'>&{hasPassword:boolean};
 type DesktopDecision={id:string;revision:string;allowed:boolean;credential:string};
 type AssistanceConfirmation={id:string;revision:string;credential:string;desktopAuthorized?:boolean};
-type AssistanceMode='view'|'background'|'control';
-type PersonalSession={token:string;device:string;confirmation:AssistanceConfirmation;mode:AssistanceMode};
+type PersonalSession={token:string;device:string;confirmation:AssistanceConfirmation;mode:AssistanceMode;pages?:AssistancePages};
+function ownsPage(session:PersonalSession,token:unknown){return session.pages?.accepts(token)??(session.token===token);}
 type PreparedRequest={
- id:string;digest:string;until:number;target:string;generation:number;admitted?:boolean;
+ id:string;digest:string;until:number;target:string;generation:number;admitted?:boolean;queued?:boolean;
  recheck?:()=>Promise<void>;command?:AssistanceConfirmation;desktop?:AssistanceConfirmation;session?:PersonalSession;
+ project?:PersonalProject|null;
 };
+// The page deadline bounds admission, not the time a model takes to
+// reach a tool. Only an admitted, resumable input can outlive that timer.
+function expiredRequest(item:PreparedRequest){
+ return item.until<=Date.now()&&!(item.session?.pages&&(item.queued||item.admitted));
+}
 type BindUploads=(files:unknown,manifest:string)=>Promise<()=>Promise<void>>;
 const idPattern=/^[a-f0-9-]{36}$/;
+const taskPattern=/^[a-zA-Z0-9_-]{1,128}$/;
 const text=(value:unknown,max:number)=>typeof value==='string' && value.length<=max && !/[\x00-\x1f\x7f]/.test(value);
 function validate(input:unknown):Omit<Runner,'id'|'credentialFile'>{
  if(!input||typeof input!=='object'||Array.isArray(input))throw new Error('Invalid runner');
  const r=input as Record<string,unknown>;
  if(!text(r.name,80)||!(r.name as string).trim())throw new Error('Enter a server name');
- if(typeof r.host!=='string'||r.host.length>253||! /^(?:[a-zA-Z0-9][a-zA-Z0-9.-]*|[a-fA-F0-9]*:[a-fA-F0-9:]+)$/.test(r.host))throw new Error('Invalid SSH host');
+ if(!validSshHost(r.host))throw new Error('Invalid SSH host');
  if(typeof r.username!=='string'||! /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(r.username))throw new Error('Invalid SSH username');
  if(!Number.isInteger(r.port)||Number(r.port)<1||Number(r.port)>65535)throw new Error('Invalid SSH port');
  if(!['linux','macos','wsl','windows'].includes(String(r.platform)))throw new Error('Invalid platform');
@@ -48,21 +60,35 @@ export class RunnerManager {
  private testing=false;
  private lastOffline?:{revision:string;until:number};
  private changes=0;
+ private permissionEpoch=0;
+ // Read synchronously before admission. An older input must never acquire
+ // a replacement endpoint or a grant first made available in a later turn.
+ get targetVersion(){return this.changes;}
+ get permissionVersion(){return this.permissionEpoch;}
  // SSHME consent lives only in this conversation. A browser confirms the
  // endpoint returned by save, never a mutable runner ID on its own.
  private confirmation?:AssistanceConfirmation;
  private activeAssistance?:AssistanceConfirmation;
  private prepared?:PreparedRequest;
- // Only the confirming page holds the secret. Queued inputs carry a one-use
- // request ID, never the session secret. The map is bounded, not persisted.
+ // A new Web page may receive a fresh ticket for the same live relationship.
+ // Old clients only know their original page token. Neither persists to disk.
+ private lookupWorkspace?:AssistanceWorkspace;
+ private relationStore?:SavedAssistance;
+ private revocation?:'pending'|'retired';
+ private personalTurn?:string;
  private pendingSession?:string;
  private session?:PersonalSession;
+ // An admitted input must not switch between a personal checkout and
+ // the Work directory while queued. No credential or disk read on input.
+ private projectEpoch:symbol|null=Symbol();
+ projectVersion(id:string){return this.forConversation(id).projectEpoch;}
  private readonly followups=new Map<string,PreparedRequest>();
  // Message integrity is independent of the optional personal grant.
  // No credentials, session, device or replayable copy of the text/images.
- private readonly ordinaryMessages=new Map<string,Pick<PreparedRequest,'digest'|'recheck'>>();
+ private readonly ordinaryMessages=new Map<string,string>();
  private clearSession(){
   this.pendingSession=undefined;
+  this.personalTurn=undefined;
   this.session=undefined;
   this.followups.clear();
  }
@@ -73,43 +99,286 @@ export class RunnerManager {
   this.prepared=undefined;
  }
  private revision(row:Runner|undefined){return createHash('sha256').update(JSON.stringify(row??null)).digest('hex');}
+ resumableTasks(){
+  return [...this.conversations].filter(([,manager])=>manager.session?.pages).map(([id])=>id);
+ }
+ async savedTasks(){return savedTasks(this.root);}
+ // Called only inside this conversation's serial queue. Restoring a connection
+ // never reconstructs a request, a desktop control lease or a page token.
+ private async resumeSession(){
+  if(this.revocation==='pending')await this.invalidateSession();
+  if(this.revocation||this.prepared||!this.relationStore)return this.session;
+  if(this.session){
+   const current=this.session;
+   if(!current.pages||current.pages.bind(await this.lookupWorkspace?.()))return this.session;
+   if(this.session!==current)return;
+   this.retireSession();
+  }
+  const version=this.changes,saved=await this.relationStore.read();
+  if(!saved)return;
+  const context=await this.lookupWorkspace?.(),route=await this.route();
+  if(!context||!route?.row)return;
+  const row=route.row;
+  const {credential}=await this.assistanceCredential(row);
+  if(version!==this.changes)return;
+  if(saved.binding!==this.relationStore.binding(context,route.token,credential)){
+   // A previous revocation can leave an obsolete, read-only record.
+   this.revocation='retired';
+   await this.relationStore.forget().catch(()=>undefined);
+   return;
+  }
+  if(!await this.relationStore.canRevoke(this.root)){
+   this.revocation='pending';
+   throw new UnconfirmedAssistanceRevocation();
+  }
+  if(version!==this.changes)return;
+  const confirmation={id:randomUUID(),revision:this.revision(row),credential};
+  const pages=new AssistancePages(context,context.work,saved.relation);
+  return this.session={token:randomUUID(),device:row.id,confirmation,pages,mode:saved.mode};
+ }
+ async hasLiveWorkSession(id:string){
+  const manager=this.conversations.get(id);
+  if(!manager)return false;
+  return manager.serial(async()=>{
+   const session=await manager.resumeSession();
+   return !!session?.pages?.context.work&&manager.validSession(session);
+  });
+ }
+ // For a new authenticated input only. The identifier alone grants no
+ // access. Hold onto it at admission instead of switching targets later.
+ async relationVersion(id:string){
+  const manager=this.forConversation(id);
+  if(manager.revocation)return;
+  // This is a read-only hint from an atomically replaced record. Do not
+  // occupy the task's write lane while storage is slow. A concurrent
+  // revocation or replacement invalidates even a late successful read.
+  const version=manager.changes;
+  const saved=await manager.relationStore!.read();
+  if(!manager.revocation&&manager.changes===version&&this.conversations.get(id)===manager)return saved?.relation;
+ }
+ // A pending receipt on a fresh goal turn needs the old endpoint identity,
+ // never an active grant. Check only an existing continuous relationship.
+ // No session restoration, page issue, password read or device connection.
+ async personalReceiptRoute(id:string,relation:string){
+  const manager=this.conversations.get(id),session=manager?.session;
+  const pages=session?.pages,store=manager?.relationStore;
+  if(!manager||!session||!store||!pages?.context.work||pages.relation!==relation)return;
+  const version=manager.changes;
+  const current=()=>this.conversations.get(id)===manager&&manager.session===session&&
+   !manager.revocation&&manager.changes===version;
+  return manager.serial(async()=>{
+   if(!current())return;
+   const context=await manager.lookupWorkspace?.(),saved=await store.read(),route=await manager.route();
+   const row:Runner|undefined=route?.row,{revision,credential}=session.confirmation;
+   if(!context?.work||!pages.bind(context)||saved?.relation!==relation||!route||!row||
+      row.id!==session.device||manager.revision(row)!==revision||
+      store.binding(context,route.token,credential)!==saved.binding||
+      !credential.startsWith(await manager.credentialStamp(row)+'/')||!current())return;
+   return {purpose:'sshme' as const,revision,workVersion:relation,host:row.host,platform:row.platform,current};
+  });
+ }
+ // The ordinary input was already received by the Host. Revalidate the
+ // pinned relationship only on a personal lookup. Never create a page
+ // ticket, turn an attachment into plain text or replay the input here.
+ async workInput(id:string,requestId:string,relation:string,mode:AssistanceMode){
+  const manager=this.conversations.get(id);
+  if(!manager)return;
+  return manager.serial(async()=>{
+   const session=await manager.resumeSession();
+   if(!session?.pages?.context.work||session.pages.relation!==relation)return;
+   const row=(await manager.route())?.row;
+   if(!row||!await manager.validSession(session))return;
+   await manager.narrow(session,mode);
+   if(session!==manager.session)return;
+   return manager.activate(row,session.confirmation,requestId,session);
+  });
+ }
+ // Plain steering can only narrow an existing or deferred binding. It
+ // cannot add a device to a turn that did not have one at admission.
+ async restrictInput(id:string,original:string,pinned:string|undefined,relation:string,mode:AssistanceMode){
+  const manager=this.conversations.get(id);
+  if(!manager)return;
+  return manager.serial(async()=>{
+   if(pinned!==relation&&manager.personalTurn!==original&&!this.hasAssociation(id,original))return;
+   const session=await manager.resumeSession();
+   if(!session?.pages?.context.work||session.pages.relation!==relation)return;
+   await manager.narrow(session,mode);
+   if(session===manager.session)return session.mode;
+  });
+ }
+ retireConversation(id:string){
+  const manager=this.conversations.get(id);
+  manager?.workConnections?.retireEditors();
+  manager?.retireSession();
+ }
+ revokeConversation(id:string){
+  if(!taskPattern.test(id))return;
+  const manager=this.forConversation(id);
+  manager.workConnections?.retireEditors();
+  return manager.revokeAssistance();
+ }
+ async deleteConversation(id:string){
+  if(!taskPattern.test(id))return;
+  const manager=this.forConversation(id);
+  // The archived task remains retryable. Even if unlinking the first
+  // credential fails, no outstanding tool may use its private logins.
+  manager.connections.retire();
+  manager.retireSession();
+  await manager.serial(async()=>{
+   await manager.relationStore?.forget();
+   await deletePrivateConnections(manager.root);
+   manager.ordinaryMessages.clear();
+  }).catch(()=>{throw Error('未能清理此对话的连接，请重试删除');});
+  this.conversations.delete(id);
+ }
+ private async validSession(session:PersonalSession,workdir?:string){
+  if(this.session!==session)return false;
+  try{
+   const row=(await this.route())?.row;
+   if(session.pages&&!session.pages.bind(await this.lookupWorkspace?.())){
+    if(this.session===session)this.retireSession();
+    return false;
+   }
+   if(!row||row.id!==session.device||workdir!==undefined&&row.workdir!==workdir)throw Error('target_changed');
+   await this.assistanceCredential(row,session.confirmation);
+   return this.session===session;
+  }catch{
+   if(this.session===session)await this.invalidateSession();
+   return false;
+  }
+ }
+ // Ownership outlives a connection. Losing the capability must never redirect
+ // a test to an unrelated copy on the dedicated runner.
+ async projectSource(id:string,requestId:string,workspace?:string){
+  const manager=this.forConversation(id);
+  const linked=()=>manager.personalTurn===requestId&&!!manager.activeAssistance||this.hasAssociation(id,requestId);
+  const read=async(checkAccess:boolean)=>{
+   const context=await manager.lookupWorkspace?.();
+   const project=await readProject(manager.root,context);
+   if(!project||workspace!==undefined&&!sameWorkspace(project,workspace))return;
+   const {revision,workdir}=project,session=manager.session;
+   const available=!!(checkAccess&&linked()&&session?.pages&&context&&
+    session.confirmation.revision===revision&&await manager.validSession(session,workdir));
+   return {revision,workdir,available};
+  };
+  // A normal input only needs the project marker for routing. In particular,
+  // it must not queue behind a page trying to restore its personal login.
+  return linked()?manager.serial(()=>read(true)):read(false);
+ }
+ // Pin only an already loaded relationship. Acquiring this value performs
+ // no I/O and cannot restore a session while an unrelated input is admitted.
+ projectReadRelation(id:string){
+  const pages=this.conversations.get(id)?.session?.pages;
+  return pages?.context.work?pages.relation:undefined;
+ }
+ // A third machine can run a test against selected files from the confirmed
+ // personal checkout. No tool handle, SSH login or desktop lease is exported.
+ async projectReader(id:string,workspace:string,relation:string){
+  const manager=this.conversations.get(id),session=manager?.session;
+  if(!manager||!session?.pages?.context.work||session.pages.relation!==relation)return;
+  const context=session.pages.context;
+  const project=await readProject(manager.root,context).catch(()=>undefined);
+  if(!project||project.revision!==session.confirmation.revision||!sameWorkspace(project,workspace))return;
+  const check=()=>manager.serial(async()=>{
+   if(manager.session!==session||!session.pages!.bind(await manager.lookupWorkspace?.()))return;
+   const latest=await readProject(manager.root,context);
+   if(latest?.revision!==project.revision||latest.workdir!==project.workdir)return;
+   const row=(await manager.route())?.row;
+   if(!row||row.id!==session.device||row.workdir!==project.workdir)return;
+   const {password}=await manager.assistanceCredential(row,session.confirmation);
+   if(manager.session!==session)return;
+   return {row:{...row,...validate(row)},password};
+  }).catch(()=>undefined);
+  const row=(await check())?.row;
+  if(!row)return;
+  const valid=async()=>!!await check();
+  const read:RunnerEndpoint['runner']['run']=async operation=>{
+   if(!consumeProjectRead(reader,operation))throw Error('project_read_only');
+   const login=await check();
+   if(!login||manager.session!==session)throw Error('project_connection_unavailable');
+   return runRunner(login.row,login.password,join(manager.root,'known_hosts'),operation);
+  };
+  const reader=Object.freeze({purpose:'sshme' as const,revision:project.revision,alias:row.id.slice(0,8),
+   windows:row.platform==='windows',platform:row.platform,valid,
+   runner:Object.freeze({stateRoot:manager.decisionRoot,workdir:project.workdir,run:read})});
+  return reader;
+ }
  discardAssociation(id:string,requestId:string){
-  if(!requestId.startsWith('web-sshme-'))return;
+  if(!remoteInput(requestId).sshme)return;
   const manager=this.conversations.get(id);
   manager?.followups.delete(requestId);
   manager?.ordinaryMessages.delete(requestId);
   if(manager?.prepared?.id===requestId)manager.clearPrepared();
  }
- hasAssociation(id:string,requestId:string){
+ // Called after durable queue admission, before the ACK. Never extend a
+ // draft, a one-shot grant, an expired proof or a replacement relationship.
+ holdQueuedAssociation(id:string,requestId:string){
+  if(!remoteInput(requestId).sshme)return;
+  const manager=this.conversations.get(id),item=manager?.followups.get(requestId);
+  if(manager&&item?.session?.pages&&item.session===manager.session&&
+     item.generation===manager.changes&&!item.admitted&&item.until>Date.now())item.queued=true;
+ }
+ hasAssociation(id:string,requestId:string){return !!this.associationPin(id,requestId);}
+ // A native goal can retain the admitted file validator, never the page,
+ // input body or login. The relationship is checked again at each access.
+ associationPin(id:string,requestId:string){
   const manager=this.conversations.get(id),proof=manager?.followups.get(requestId);
-  return !!manager&&!!proof?.admitted&&!!proof.session&&proof.session===manager.session&&
-   proof.generation===manager.changes&&proof.until>Date.now();
+  if(manager&&proof?.admitted&&proof.session&&proof.session===manager.session&&
+     proof.generation===manager.changes&&!expiredRequest(proof))
+   return {relation:proof.session.pages?.relation,recheck:proof.recheck};
  }
  // A same-page insertion can narrow an unconsumed grant, never introduce
  // a different connection or extend the first request's lifetime.
- mergeAssociation(id:string,original:string,insertion:string,mode:AssistanceMode){
+ async mergeAssociation(id:string,original:string,insertion:string,mode:AssistanceMode){
   const manager=this.conversations.get(id);
-  const first=manager?.followups.get(original),next=manager?.followups.get(insertion);
-  if(!manager||!first?.admitted||!next?.admitted||!first.session||first.session!==next.session||
-     first.session!==manager.session||first.until<=Date.now()||next.until<=Date.now())throw Error('target_changed');
-  const current=first.session.mode;
-  first.session.mode=current==='view'||mode==='view'?'view':current==='background'||mode==='background'?'background':'control';
-  manager.followups.delete(insertion);
+  if(!manager)throw Error('target_changed');
+  return manager.serial(async()=>{
+   const first=manager.followups.get(original),next=manager.followups.get(insertion);
+   if(!first?.admitted||!next?.admitted||!first.session||first.session!==next.session||
+      first.session!==manager.session||expiredRequest(first)||expiredRequest(next))throw Error('target_changed');
+   manager.followups.delete(insertion);
+   await manager.narrow(first.session,mode);
+   if(manager.followups.get(original)!==first||first.session!==manager.session)throw Error('target_changed');
+   first.recheck=mergeUploadChecks(first.recheck,next.recheck);
+   return first.recheck;
+  });
+ }
+ // Apply a restriction before creating any new grant. Never write a stale
+ // restriction back over a revoked or replaced relationship.
+ private async narrow(session:PersonalSession,requested:AssistanceMode){
+  const mode=session.mode==='view'||requested==='view'?'view':
+   session.mode==='background'||requested==='background'?'background':'control';
+  if(mode===session.mode)return;
+  if(session===this.session&&session.pages&&this.relationStore){
+   // Atomic replacement preserves the old, broader grant on write failure.
+   // Retire it before the next queued access or a new Host can resume it.
+   const failClosed=async(error:unknown):Promise<never>=>{
+    await this.invalidateSession();
+    throw error;
+   };
+   const saved=await this.relationStore.read().catch(failClosed);
+   if(saved?.relation!==session.pages.relation){
+    // A different saved relationship does not belong to this restriction.
+    if(session===this.session)this.retireSession();
+    throw Error('target_changed');
+   }
+   if(session!==this.session)return failClosed(Error('target_changed'));
+   await this.relationStore.save({...saved,mode}).catch(failClosed);
+   if(session!==this.session)throw Error('target_changed');
+  }
+  session.mode=mode;
  }
  // Authenticate the exact Web input before native delivery. This neither
  // opens the connection nor consumes the optional operation grant.
  async claimAssociation(id:string,text:string,requestId:string,images?:unknown,queued=false){
   const manager=this.conversations.get(id),item=manager?.followups.get(requestId);
   const expired=()=>Error('协助请求已过期或目标已变，请重新确认 /sshme');
-  if(!requestId.startsWith('web-sshme-continue-')||!manager||item?.admitted)throw expired();
+  if(!remoteInput(requestId).associated||!manager||item?.admitted)throw expired();
   const ordinary=manager.ordinaryMessages.get(requestId);
   manager.ordinaryMessages.delete(requestId);
-  if(!item||item.until<=Date.now()){
+  if(!item||expiredRequest(item)){
    manager.followups.delete(requestId);
-   if(queued&&ordinary&&ordinary.digest===assistanceDigest(text,images)){
-    await ordinary.recheck?.().catch(()=>{throw Error('协助附件已变更或上传凭据已过期，请重新上传');});
-    return false;
-   }
+   if(queued&&ordinary&&ordinary===assistanceDigest(text,images))return false;
    throw expired();
   }
   item.admitted=true;
@@ -117,21 +386,21 @@ export class RunnerManager {
    if(item.digest!==assistanceDigest(text,images))throw expired();
    if(item.recheck)await item.recheck().catch(()=>{throw Error('协助附件已变更或上传凭据已过期，请重新上传');});
    if(manager.followups.get(requestId)!==item||!item.session||manager.session!==item.session||
-      manager.changes!==item.generation||item.until<=Date.now())throw expired();
+      manager.changes!==item.generation||expiredRequest(item))throw expired();
    return true;
   }catch(error){
    manager.followups.delete(requestId);
    throw error;
   }
  }
- async assistance(id:string,text:string,requestId?:string,images?:unknown,steer=false){
-  if(!requestId?.startsWith('web-sshme-'))return;
+ async assistance(id:string,text:string,requestId?:string,images?:unknown,steer=false,mode:AssistanceMode='control'){
+  if(!requestId||!remoteInput(requestId).sshme)return;
   const manager=this.conversations.get(id);
   const followup=manager?.followups.get(requestId);
   const prepared=followup??manager?.prepared;
   const expired=()=>Error('协助请求已过期或目标已变，请重新确认 /sshme');
-  if(!manager||!prepared||prepared.id!==requestId||prepared.until<=Date.now()||steer&&!followup)throw expired();
-  if(requestId.startsWith('web-sshme-continue-')&&!followup?.admitted)throw expired();
+  if(!manager||!prepared||prepared.id!==requestId||expiredRequest(prepared)||steer&&!followup)throw expired();
+  if(remoteInput(requestId).associated&&!followup?.admitted)throw expired();
   if(prepared.digest!==assistanceDigest(text,images))throw expired();
   if(prepared.recheck){
    try{await prepared.recheck();}
@@ -153,24 +422,55 @@ export class RunnerManager {
    if(rows.length!==1||prepared.generation!==manager.changes||manager.revision(row)!==prepared.target)throw expired();
    const authority=session?.confirmation??prepared.desktop??prepared.command;
    if(!authority)throw expired();
+   if(session?.pages&&!session.pages.bind(await manager.lookupWorkspace?.()))throw expired();
    await manager.assistanceCredential(row,authority);
-   if(prepared.generation!==manager.changes||prepared.until<=Date.now())throw expired();
+   if(prepared.generation!==manager.changes||expiredRequest(prepared))throw expired();
+   if(session)await manager.narrow(session,mode);
+   const recheckAttachment=session?.pages?.context.work?prepared.recheck:undefined;
    if(steer){
     // Insertion shares the active grant. It cannot create one or retire it.
     if(!manager.activeAssistance||session!==manager.session)throw expired();
-    return manager.target(row,manager.activeAssistance,session);
+    return {...manager.target(row,manager.activeAssistance,session),recheckAttachment};
    }
    // A command-only one-shot also needs revocation and credential pinning.
    // A continuous Windows session requires the desktop revision at creation.
-   const grant={...authority,id:randomUUID(),desktopAuthorized:!!prepared.desktop||!!session&&row.platform==='windows'};
-   manager.activeAssistance=grant;
-   manager.session=session;
-   const target=manager.target(row,grant,session);
-   return {...target,confirmDelivery:async()=>{
+   if(prepared.project!==undefined){
+    const path=projectPath(manager.root);
+    manager.projectEpoch=null;
+    try{
+     if(prepared.project&&session?.pages){
+      const {workspace,generation,identity}=session.pages.context;
+      await manager.atomic(path,JSON.stringify({...prepared.project,workspace,generation:identity??generation}));
+     }
+     else await rm(path,{force:true});
+    }finally{manager.projectEpoch=Symbol();}
+    if(prepared.generation!==manager.changes||expiredRequest(prepared))throw expired();
+   }
+   if(!followup&&session?.pages&&manager.relationStore){
+    const route=await manager.route();
+    if(!route?.row||manager.revision(route.row)!==authority.revision)throw expired();
+    const {context,relation}=session.pages;
+    await manager.relationStore.save({version:1,relation,mode:session.mode,
+     binding:manager.relationStore.binding(context,route.token,authority.credential)});
+    if(prepared.generation!==manager.changes||expiredRequest(prepared)){
+     await manager.invalidateSession();
+     throw expired();
+    }
+    manager.revocation=undefined;
+   }
+   const target=manager.activate(row,authority,requestId,session,!!prepared.desktop);
+   return {...target,recheckAttachment,confirmDelivery:async()=>{
     if(prepared.recheck)await prepared.recheck().catch(()=>{throw Error('协助附件已变更或上传凭据已过期，请重新上传');});
-    if(prepared.until<=Date.now()||!await target.valid())throw expired();
+    if(expiredRequest(prepared)||!await target.valid())throw expired();
    }};
   });
+ }
+ private activate(row:Runner,authority:AssistanceConfirmation,requestId:string,session?:PersonalSession,desktop=false){
+  const grant={...authority,id:randomUUID(),desktopAuthorized:desktop||!!session&&row.platform==='windows'};
+  this.activeAssistance=grant;
+  this.personalTurn=requestId;
+  this.session=session;
+  return this.target(row,grant,session);
  }
  // A staging deployment may share a read-only SSH inventory. It never
  // inherits the dedicated machine policy from the installed Host.
@@ -236,6 +536,7 @@ export class RunnerManager {
    const decision:DesktopDecision={id:randomUUID(),revision:this.revision(row),allowed,
     credential:allowed?await this.credentialStamp(row):''};
    await this.atomic(this.permissionPath(row),JSON.stringify(decision));
+   this.permissionEpoch++;
   }catch{throw Error('未能保存桌面授权，请重新核对设置');}
  }
  // A new Host must never turn "continue" into consent for foreground input.
@@ -278,7 +579,8 @@ export class RunnerManager {
   const revoke=()=>{if(grant&&this.activeAssistance===grant)this.activeAssistance=undefined;};
   const checkRow=async()=>{
    if(this.purpose==='testing'&&await this.testingRestriction(task,'dedicated',revision))throw Error('target_changed');
-   if(session&&(session!==this.session||!await this.route()))throw Error('target_changed');
+   if(session&&(session!==this.session||!await this.route()||
+      session.pages&&!session.pages.bind(await this.lookupWorkspace?.())))throw Error('target_changed');
    const rows=await this.rows();
    if(generation!==this.changes||rows.length!==1||this.revision(rows[0])!==revision)throw Error('target_changed');
   };
@@ -288,14 +590,13 @@ export class RunnerManager {
    return !grant||this.activeAssistance===grant;
   }).catch(()=>{revoke();return false;});
   return {purpose:this.purpose,revision,alias:row.id.slice(0,8),platform:row.platform,windows:row.platform==='windows',valid,
-   ...(grant?{endPersonalTurn:revoke}:{}),
-   ...(session?{restrictAssistance:(mode:AssistanceMode)=>{
-    // A follow-up may narrow the initial desktop mode, never widen it.
-    if(session!==this.session||grant!==this.activeAssistance)throw Error('target_changed');
-    session.mode=mode==='view'||session.mode==='view'?'view':
-     mode==='background'||session.mode==='background'?'background':'control';
-    return session.mode;
-   }}:{}),
+   // Read-only routing metadata for an independently authenticated client.
+   // In particular this never calls withConnection or exposes its password.
+   nativeRoute:()=>({host:row.host,port:row.port,username:row.username,managed:!!row.credentialFile}),
+   // Bind receipts to this relationship, including through a page refresh.
+   // Reconfirming an identical saved login must never revive one-shot work.
+   ...(grant?{endPersonalTurn:revoke,workVersion:session?.pages?.relation??session?.confirmation.id??grant.id}:{}),
+   ...(session?{assistanceMode:session.mode}:{}),
    ...(grant?.desktopAuthorized&&row.platform==='windows'?{assistanceGrant:{id:grant.id,revision,runnerRoot:this.root,current:valid,revoke}}:{}),
    withConnection:async<T>(open:(r:Runner,knownHosts:string,password?:string)=>T)=>{
     return this.serial(async()=>{
@@ -305,10 +606,9 @@ export class RunnerManager {
      return open({...row,...validate(row)},join(this.root,'known_hosts'),password);
     });
    },
-   runner:{stateRoot:this.decisionRoot,workdir:row.workdir,run:async(operation:RunnerOperation)=>{
+   runner:{stateRoot:this.decisionRoot,workdir:row.workdir,run:async(operation:RunnerOperation,current?:TestDestination['current'])=>{
     if(!await valid())throw Error('target_changed');
-    if(grant)return this.run(row.id,operation,revision,grant.id);
-    return this.run(row.id,operation,revision,undefined,task);
+    return this.run(row.id,operation,revision,grant?.id,task,current?{row,current}:undefined);
    }}};
  }
  async boundTarget(task?:string){
@@ -322,18 +622,73 @@ export class RunnerManager {
   });
  }
  private readonly conversations=new Map<string,RunnerManager>();
- constructor(root:string,private readonly purpose:'testing'|'sshme'='testing',private readonly decisionRoot=resolve(root)){this.root=resolve(root);this.configPath=join(this.root,'runners.json');}
- forConversation(id:unknown):RunnerManager {
-  if(this.purpose!=='sshme'||typeof id!=='string'||! /^[a-zA-Z0-9_-]{1,128}$/.test(id))throw new Error('A valid conversation is required for SSHME');
-  let manager=this.conversations.get(id);if(!manager){manager=new RunnerManager(join(this.root,'conversations',id),'sshme');this.conversations.set(id,manager);}return manager;
+ private workConnections?:WorkConnections;
+ private readonly sharedConnections=new Map<string,WorkConnections>();
+ get connections(){
+  if(!this.relationStore)throw Error('A conversation is required');
+  return this.workConnections??=new WorkConnections(this.root,fn=>this.serial(fn),(p,s)=>this.atomic(p,s),validate);
  }
- // Logout invalidates both prepared and consumed requests.
- revokeAssistance(){
-  if(this.purpose!=='sshme')return;
+ // Only the authenticated manager can resolve these stores. Project IDs
+ // come from the active workspace, never from the browser or an Agent.
+ connectionStores(task:string,identity:string,projectId?:string):ConnectionStore[]{
+  const local=this.forConversation(task);
+  const stores:ConnectionStore[]=[{scope:'conversation',project:identity,store:local.connections}];
+  for(const scope of ['project','account'] as const){
+   if(scope==='project'&&!projectId)continue;
+   const project=createHash('sha256').update(JSON.stringify([scope,scope==='project'?projectId:null])).digest('hex');
+   let store=this.sharedConnections.get(project);
+   if(!store){
+    store=new WorkConnections(this.root,fn=>this.serial(fn),(p,s)=>this.atomic(p,s),validate);
+    this.sharedConnections.set(project,store);
+   }
+   stores.push({scope,project,store});
+  }
+  return stores;
+ }
+ constructor(root:string,private readonly purpose:'testing'|'sshme'='testing',private readonly decisionRoot=resolve(root)){this.root=resolve(root);this.configPath=join(this.root,'runners.json');}
+ forConversation(id:unknown,lookup?:AssistanceWorkspace):RunnerManager {
+  if(this.purpose!=='sshme'||typeof id!=='string'||!taskPattern.test(id))throw new Error('A valid conversation is required for SSHME');
+  let manager=this.conversations.get(id);if(!manager){manager=new RunnerManager(join(this.root,'conversations',id),'sshme');this.conversations.set(id,manager);}
+  manager.relationStore??=new SavedAssistance(this.root,id);
+  if(lookup)manager.lookupWorkspace=lookup;
+  return manager;
+ }
+ // Retire active and queued access immediately. No I/O can prolong a grant.
+ private retireSession(){
   this.changes++;
   this.clearPrepared();this.clearSession();
   this.confirmation=this.activeAssistance=undefined;
-  for(const manager of this.conversations.values())manager.revokeAssistance();
+ }
+ private async invalidateSession(){
+  this.retireSession();
+  if(!this.relationStore)return;
+  this.revocation='pending';
+  try{await this.relationStore.forget();}
+  catch{
+   // The active directory can be read-only even when this task's private
+   // login directory is writable. Rotate only the binding nonce, so that
+   // a new process cannot redeem the old record. Keep the login intact.
+   try{
+    const [parent,root,file]=await Promise.all([dirname(this.root),this.root,this.configPath].map(p=>lstat(p)));
+    if(!parent.isDirectory()||!root.isDirectory()||!file.isFile()||file.nlink!==1)throw Error();
+    const route=await this.route();
+    if(!route?.row)throw Error();
+    await this.atomic(this.configPath,JSON.stringify({...route.inventory,routeRevision:randomUUID()},null,2)+'\n',true);
+   }catch{
+    console.warn('[pi-coffee] sshme_revocation_pending');
+    throw new UnconfirmedAssistanceRevocation();
+   }
+  }
+  this.revocation='retired';
+ }
+ async revokeAssistance(){
+  if(this.purpose!=='sshme')return;
+  this.retireSession();
+  if(this.relationStore)return this.serial(async()=>{await this.invalidateSession();});
+  // A logout must also cover dormant relationships not opened since boot.
+  for(const id of this.conversations.keys())this.retireConversation(id);
+  const ids=new Set([...await this.savedTasks(),...this.conversations.keys()]);
+  await Promise.all([...ids].map(id=>this.revokeConversation(id)));
  }
  private testingInstruction():string {
   return `Read ${this.configPath} only when the current request requires remote execution or testing. Do not run tests on this Linux host.`;
@@ -349,27 +704,25 @@ export class RunnerManager {
   if(value?.version!==1||!Array.isArray(value.runners)||value.runners.length>1)throw Error('Invalid SSHME inventory');
   const row=value.runners[0];
   if(value.useTesting===true||(!row&&!value.routeRevision))return;
-  return {row,token:createHash('sha256').update(JSON.stringify([this.root,this.revision(row),value.routeRevision])).digest('hex')};
+  return {row,inventory:value,token:createHash('sha256').update(JSON.stringify([this.root,this.revision(row),value.routeRevision])).digest('hex')};
  }
  // Operator-owned policy, read afresh for the authenticated scope. SSHME
  // cannot update this file. A task exception cannot relax an account pause.
  async testingRestriction(task?:string,destination:'dedicated'|'personal'='dedicated',revision?:string){
   const policy=await this.pauseReason(task,destination);
-  if(policy||destination==='personal'||!revision)return policy;
+  if(policy||!revision)return policy;
   // Negative observations expire. Never open SSH during discovery or infer a
   // machine reservation from an unrelated task or a stale account setting.
-  const path=join(this.decisionRoot,'testing-availability.json');
-  const now=Date.now();
   try{
-   const info=await lstat(path);
-   if(!info.isFile()||info.nlink!==1||info.size>2048)return 'testing_policy_unknown' as const;
-   const status=JSON.parse(await readFile(path,'utf8'));
-   if(status.version!==1||!Number.isSafeInteger(status.until)||typeof status.revision!=='string'||
-    !['busy','offline'].includes(status.state))return 'testing_policy_unknown' as const;
-   if(status.until>now&&status.revision===revision)
+   const status=await readAvailability(this.decisionRoot);
+   if(status?.revision===revision)
     return status.state==='busy'?'runner_busy' as const:'runner_offline' as const;
-  }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')return 'testing_policy_unknown' as const;}
-  if(this.lastOffline?.revision===revision&&this.lastOffline.until>now)return 'runner_offline' as const;
+  }catch{return 'testing_policy_unknown' as const;}
+  if(this.lastOffline?.revision===revision&&this.lastOffline.until>Date.now())return 'runner_offline' as const;
+ }
+ async equivalentTest(task:string,request:EquivalentRequest){
+  if(this.purpose!=='testing'||await this.pauseReason(task,request.from==='testing'?'dedicated':'personal'))return;
+  return equivalentEvidence(this.decisionRoot,request).catch(()=>undefined);
  }
  private async pauseReason(task?:string,destination:'dedicated'|'personal'='dedicated'):Promise<'testing_paused'|'testing_policy_unknown'|undefined>{
   if(this.purpose!=='testing')throw Error('Invalid testing scope');
@@ -415,9 +768,9 @@ export class RunnerManager {
   try {const value=JSON.parse(await readFile(this.configPath,'utf8'));if(value.version!==1||!Array.isArray(value.runners))throw new Error('Unsupported runner configuration');return value.runners;}
   catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return [];throw error;}
  }
- private async atomic(path:string,content:string){
+ private async atomic(path:string,content:string,flush=false){
   const temp=path+'.'+randomUUID()+'.tmp';
-  try{await writeFile(temp,content,{mode:0o600,flag:'wx'});await rename(temp,path);}finally{await rm(temp,{force:true});}
+  try{await writeFile(temp,content,{mode:0o600,flag:'wx',flush});await rename(temp,path);}finally{await rm(temp,{force:true});}
  }
  private async persist(runners:Runner[],useTesting=false){
   const cli=fileURLToPath(new URL('./runner-cli.js',import.meta.url));
@@ -427,6 +780,11 @@ export class RunnerManager {
     ? 'This connection is exclusively for explicit assistance on the Web user computer; it is independent of test servers. Use the command array without concatenating unquoted shell arguments. Use the CLI to keep credentials out of command arguments. Match the confirmed endpoint and platform before each operation. Linux and macOS exec use the native POSIX shell; omit --env. Windows exec uses PowerShell; optionally use --env wsl for its default WSL distribution. WSL has no separate SSH endpoint. Upload/download use absolute native SFTP paths. Remote changes persist. Existing SSH agent/default keys are used when no password is stored.'
     : 'Read this file when remote testing is needed. Execute the command array without concatenating unquoted shell arguments. Use the CLI so credentials stay out of command arguments. One Windows computer provides both environments through the same Windows SSH connection. exec defaults to PowerShell; for Linux use exec <id> --env wsl -- <command>, which invokes wsl.exe and sh in the Windows SSH user’s default distribution. WSL needs no separate IP, credentials or SSH daemon. Test WSL readiness before Linux work. Upload/download use Windows SFTP paths; WSL accesses them through /mnt/c. Remote changes persist. Existing SSH agent/default keys are used when no password is stored.'},
    runners},null,2)+'\n');
+  if(this.relationStore){
+   // Publishing a fresh route already invalidates every older binding.
+   this.revocation='retired';
+   await this.relationStore.forget().catch(()=>undefined);
+  }
  }
  private serial<T>(operation:()=>Promise<T>):Promise<T>{const next=this.writes.then(operation);this.writes=next.catch(()=>undefined);return next;}
  async instruction():Promise<string|undefined>{return this.serial(async()=>{
@@ -452,9 +810,15 @@ export class RunnerManager {
   const continuous=Object.hasOwn(input,'continuous');
   const extend=Object.hasOwn(input,'continuation');
   const sessionRequest=Object.hasOwn(input,'sessionRevision');
+  const resume=input.resumable===true;
+  const explicitlyContinue=input.action==='continue_sshme';
+  const projectRequested=Object.hasOwn(input,'projectDirectory');
+  if(Object.hasOwn(input,'resumable')&&(!resume||!sessionRequest)||
+     explicitlyContinue&&!extend||projectRequested&&(!resume||input.multiResource!==true||
+      input.temporaryTest===true||typeof input.projectDirectory!=='string'))throw Error('无效的连续协助请求');
   if((continuous||extend||sessionRequest)&&(this.purpose!=='sshme'||
     continuous&&(input.action!=='save'||input.continuous!==true)||
-    extend&&(!['sshme','end_sshme','associate'].includes(String(input.action))||typeof input.continuation!=='string'||!idPattern.test(input.continuation))||
+    extend&&(!['sshme','end_sshme','associate','continue_sshme'].includes(String(input.action))||typeof input.continuation!=='string'||!idPattern.test(input.continuation))||
     sessionRequest&&(extend||input.action!=='sshme'||typeof input.sessionRevision!=='string'||!idPattern.test(input.sessionRevision))))
    throw Error('无效的连续协助请求');
   const asked=Object.hasOwn(input,'desktopAllowed');
@@ -473,15 +837,26 @@ export class RunnerManager {
   });
   if(this.purpose==='sshme'&&input.action==='list')return this.serial(async()=>{
    const route=await this.route();
-   return {supportsContinuous:true,supportsResources:true,runners:(await this.rows()).map(view),...(route?{resumeToken:route.token,...(!route.row?{pausedWithoutLogin:true}:{})}:{})};
+   const context=await this.lookupWorkspace?.();
+   const project=context?.work?await readProject(this.root,context):undefined;
+   return {supportsContinuous:true,supportsResources:true,...(context!==undefined?{supportsResume:true}:{}),
+    ...(context===null?{pendingTask:true}:{}),
+    ...(project?{projectDirectory:project.workdir,projectMatches:project.revision===this.revision(route?.row)}:{}),
+    runners:(await this.rows()).map(view),...(route?{resumeToken:route.token,...(!route.row?{pausedWithoutLogin:true}:{})}:{})};
   });
   if(input.action==='list')return this.list();
+  if(this.purpose==='sshme'&&input.action==='resume_sshme')return this.serial(async()=>{
+   const active=await this.resumeSession();
+   if(!active?.pages||Object.hasOwn(input,'relation')&&active.pages.relation!==input.relation||
+      !await this.validSession(active))return {active:false};
+   return {active:true,id:active.device,multiResource:active.pages.context.work,...active.pages.issue()};
+  });
   if(this.purpose==='sshme'&&input.action==='end_sshme')return this.serial(async()=>{
    if(!extend)throw Error('请确认结束本页协助');
-   const active=this.session??this.prepared?.session;
+   const active=this.prepared?.session??await this.resumeSession();
    if(!active)return {ok:true,inactive:true};
-   if(input.continuation!==active.token)throw Error('协助已改变，请重新打开 /sshme');
-   this.revokeAssistance();
+   if(!ownsPage(active,input.continuation))throw Error('协助已改变，请重新打开 /sshme');
+   await this.invalidateSession();
    return {ok:true};
   });
   if(this.purpose==='sshme'&&input.action==='resume_testing')return this.serial(async()=>{
@@ -497,12 +872,12 @@ export class RunnerManager {
    throw Error('仅可为本次明确确认的协助指定临时测试');
   const optional=input.action==='associate';
   if(optional&&!extend)throw Error('连续协助失效');
-  if(input.action==='sshme'||optional){
+  if(input.action==='sshme'||optional||explicitlyContinue){
    if(this.purpose!=='sshme')throw new Error('Use the separate SSHME connection');
    if(typeof input.request!=='string'||!input.request.trim()||input.request.length>65536||input.request.includes('\0'))throw new Error('请输入 /sshme 后需要协助的内容');
    if(/^\/[\w-]+(?:\s|$)/u.test(input.request.trim()))throw Error('请用一句话描述远程操作，不能在 /sshme 中嵌套命令');
    const started=this.changes;
-   const prompt=input.request.trim(),manifest=input.manifest??'';
+   const prompt=input.request,manifest=input.manifest??'';
    if(typeof manifest!=='string'||manifest.length>65536||/(?:^|\n)\[已上传到工作目录的文件\](?:\r?\n|$)/u.test(prompt))throw Error('协助附件清单无效');
    let recheck:(()=>Promise<void>)|undefined;
    if(manifest||input.files!==undefined){
@@ -515,44 +890,63 @@ export class RunnerManager {
    if(extend)return this.serial(async()=>{
     const session=this.session;
     if(this.prepared?.session?.token===input.continuation)throw Error('首条协助请求尚未确认，请稍后发送');
-    if(!session||session.token!==input.continuation||desktopRequest)throw changed();
+    if(optional&&session?.pages?.context.work&&input.id===session.device&&!ownsPage(session,input.continuation))
+     throw new ExpiredAssistancePage();
+    if(!session||!ownsPage(session,input.continuation)||desktopRequest||explicitlyContinue&&!session.pages||
+       optional&&session.pages&&!session.pages.context.work)throw changed();
     // Associating a page is not an SSH request. Resolve the account,
     // credentials and exact content only if the model requests this resource.
     if(optional){
      if(input.id!==session.device)throw changed();
-     for(const [key,item] of this.followups)if(item.until<=Date.now())this.followups.delete(key);
+     for(const [key,item] of this.followups)if(expiredRequest(item))this.followups.delete(key);
      if(this.followups.size>=100)throw Error('协助队列已满');
      const requestId='web-sshme-continue-'+randomUUID();
      for(const key of this.ordinaryMessages.keys()){
       if(this.ordinaryMessages.size<200)break;
       this.ordinaryMessages.delete(key);
      }
-     this.ordinaryMessages.set(requestId,{digest,recheck});
+     // A legacy queued plain message may survive losing optional access.
+     // Never allow a file or image to follow that fallback.
+     if(!manifest&&(!Array.isArray(input.images)||!input.images.length))this.ordinaryMessages.set(requestId,digest);
      this.followups.set(requestId,{id:requestId,generation:started,digest,until:Date.now()+600000,
       target:session.confirmation.revision,recheck,session});
      return {requestId};
     }
     const route=await this.route(),row=route?.row;
     if(!row||session.confirmation.revision!==this.revision(row)){
-     if(session===this.session)this.revokeAssistance();
+     if(session===this.session)await this.invalidateSession();
      throw changed();
     }
     if(row.id!==input.id)throw changed();
     try{await this.assistanceCredential(row,session.confirmation);}
-    catch{if(session===this.session)this.revokeAssistance();throw changed();}
+    catch{if(session===this.session)await this.invalidateSession();throw changed();}
     if(session!==this.session||started!==this.changes)throw changed();
-    for(const [key,item] of this.followups)if(item.until<=Date.now())this.followups.delete(key);
+    for(const [key,item] of this.followups)if(expiredRequest(item))this.followups.delete(key);
     if(this.followups.size>=100)throw Error('协助队列已满，请等待现有请求处理完成');
-    const requestId='web-sshme-'+randomUUID();
+    if(session.pages&&!session.pages.bind(await this.lookupWorkspace?.()))throw changed();
+    if(session!==this.session||started!==this.changes)throw changed();
+    const requestId=(explicitlyContinue&&session.pages?.context.work?'web-sshme-work-':'web-sshme-')+randomUUID();
     this.followups.set(requestId,{id:requestId,generation:started,digest,until:Date.now()+600000,
      target:session.confirmation.revision,recheck,session});
     return {prompt,requestId};
    });
-   const {row,desktop,command,generation,session}=await this.serial(async()=>{
+   const {row,desktop,command,generation,session,project}=await this.serial(async()=>{
     const rows=await this.rows(),row=rows[0];
     if(rows.length!==1||row.id!==input.id||!['windows','linux','macos'].includes(row.platform))throw Error('请先配置你的电脑 SSH 连接');
     if(sessionRequest&&(input.sessionRevision!==this.pendingSession||!this.confirmation||desktopRequest!==(row.platform==='windows')))throw changed();
     const session:PersonalSession|undefined=sessionRequest?{token:randomUUID(),device:row.id,confirmation:this.confirmation!,mode:'control'}:undefined;
+    let project:PersonalProject|null|undefined;
+    if(resume){
+     const context=await this.lookupWorkspace?.();
+     const work=input.multiResource===true;
+     if(context===undefined||!session||context&&context.work!==work||started!==this.changes)throw changed();
+     session.pages=new AssistancePages(context,work);
+     if(projectRequested){
+      if(input.projectDirectory!==row.workdir)throw Error('个人工程目录与已保存的路径不一致');
+      project=row.workdir?{version:1,workspace:session.pages.context.workspace,generation:session.pages.context.generation,
+       revision:this.revision(row),workdir:row.workdir}:null;
+     }
+    }
     const desktop=desktopRequest&&row.platform==='windows'?this.confirmation:undefined;
     if(session&&!desktop)await this.assistanceCredential(row,session.confirmation);
     if(desktopRequest){
@@ -562,7 +956,7 @@ export class RunnerManager {
     if(started!==this.changes)throw changed();
     const command=session||desktop?undefined:{id:randomUUID(),revision:this.revision(row),
      credential:(await this.assistanceCredential(row)).credential};
-    return {row,desktop,command,generation:this.changes,session};
+    return {row,desktop,command,generation:this.changes,session,project};
    });
    const tested=await this.handle({action:'test',id:row.id}) as {ok:boolean;message:string;wslReady?:boolean};
    if(!tested.ok)throw new Error(tested.message);
@@ -581,10 +975,10 @@ export class RunnerManager {
     this.clearPrepared();this.clearSession();
     this.activeAssistance=undefined;
     this.confirmation=undefined;
-    this.prepared={id:requestId,generation,digest,until:Date.now()+600000,target:this.revision(row),recheck,desktop,command,session};
+    this.prepared={id:requestId,generation,digest,until:Date.now()+600000,target:this.revision(row),recheck,desktop,command,session,project};
     this.expiry=setTimeout(()=>this.clearPrepared(),600000);
     this.expiry.unref();
-    return {prompt,requestId,message:tested.message,...(session?{continuation:session.token}:{})};
+    return {prompt,requestId,message:tested.message,...(session?session.pages?.issue(session.token)??{continuation:session.token}:{})};
    });
   }
   if(input.action==='test'){
@@ -594,7 +988,7 @@ export class RunnerManager {
     const probe=this.purpose==='testing'?(await this.rows()).find(r=>r.id===input.id):undefined;
     const result=await this.run(String(input.id),{kind:'test'});
     if(probe)this.lastOffline=ready(result)?undefined:{revision:this.revision(probe),until:Date.now()+15000};
-    if(!ready(result))return {ok:false,code:result.code,message:'SSH 连接失败，请检查 SSH 地址、认证、工作目录和主机密钥。'};
+    if(!ready(result))return {ok:false,code:result.code,message:'SSH 连接检查未通过，请核对地址、认证和主机密钥。本次检查不依赖工作目录。'};
     const row=(await this.rows()).find(r=>r.id===input.id);
     if(row?.platform!=='windows')return {ok:true,message:'SSH 连接正常。'};
     let wslReady=false;
@@ -621,10 +1015,13 @@ export class RunnerManager {
    }
    if(input.action==='delete'){
     const row=rows.find(r=>r.id===input.id);if(!row)throw new Error('Unknown runner');
-    await this.persist(rows.filter(r=>r.id!==row.id));this.changes++;
-    if(this.purpose==='testing')await rm(this.permissionPath(row),{force:true});
-    if(this.purpose==='sshme'){this.clearPrepared();this.clearSession();this.confirmation=this.activeAssistance=undefined;}
-    if(row.credentialFile)await rm(row.credentialFile,{force:true});return {ok:true};
+    // Retain the inventory row until cleanup succeeds. A failure can then
+    // be retried against exactly the same device without reviving access.
+    if(this.purpose==='sshme')await this.invalidateSession();
+    await deletePrivateConnections(this.root,{id:row.id}).catch(()=>{throw Error('未能清理登录凭据，请重试删除');});
+    await this.persist(rows.filter(r=>r.id!==row.id));
+    if(this.purpose==='testing'){this.changes++;await rm(this.permissionPath(row),{force:true});}
+    return {ok:true};
    }
    const value=validate(input.runner),r=input.runner as Record<string,unknown>;
    if(this.purpose==='testing'&&value.platform!=='windows')throw new Error('请配置 Windows 电脑；Linux 通过这台电脑的 WSL 运行');
@@ -664,13 +1061,14 @@ export class RunnerManager {
     throw error;
    }
    if(existing&&changed&&this.purpose==='testing')await rm(this.permissionPath(existing),{force:true});
-   if(existing?.credentialFile&&existing.credentialFile!==credentialFile)await rm(existing.credentialFile,{force:true});
+   if(existing)await deletePrivateConnections(this.root,{id,keep:credentialFile})
+    .catch(()=>{throw Error('登录已更新，但旧凭据未能清理，请重试保存');});
    return {runner:web?await this.webView(row,rows.length===1||!existing):view(row),
     ...(this.pendingSession?{sessionRevision:this.pendingSession}:{}),
     ...(confirmation&&row.platform==='windows'?{desktopRevision:confirmation.id}:{})};
   });
  }
- async run(id:string,operation:RunnerOperation,expectedRevision?:string,assistanceId?:string,task?:string){
+ async run(id:string,operation:RunnerOperation,expectedRevision?:string,assistanceId?:string,task?:string,testTarget?:TestDestination){
   // Serialize credential reads against replacement/deletion; execution itself does not block saves.
   const {runner,password}=await this.serial(async()=>{
    const rows=await this.rows(),row=rows.find(r=>r.id===id);if(!row)throw new Error('Unknown runner');
@@ -683,6 +1081,6 @@ export class RunnerManager {
    return {runner:{...row,...validate(row)},password};
   });
   if(assistanceId&&this.activeAssistance?.id!==assistanceId)throw Error('target_changed');
-  return runRunner(runner,password,join(this.root,'known_hosts'),operation);
+  return runRunner(runner,password,join(this.root,'known_hosts'),operation,testTarget);
  }
 }

@@ -60,10 +60,10 @@ function recordReceipt(db: DatabaseSync, current: any, command: any, inputDigest
     ON CONFLICT(id) DO UPDATE SET body=excluded.body`).run(
       command.requestId, current.metadata?.recoveryGeneration ?? '', JSON.stringify(command), inputDigest ?? null);
 }
-function initial() { return { bindingEpoch: randomUUID(), headRevision: '0', oldestAvailableRevision: '0', snapshotId: randomUUID(), sourceFreshness: 'unknown', lastSourceCheckAt: null, runState: 'unknown', binding: null, sourceGeneration: null, pendingRequests: [], metadata: {}, deleted: false }; }
+function initial() { return { bindingEpoch: randomUUID(), headRevision: '0', oldestAvailableRevision: '0', snapshotId: randomUUID(), sourceFreshness: 'unknown', lastSourceCheckAt: null, runState: 'unknown', binding: null, sourceGeneration: null, retainedUserHistory:false, pendingRequests: [], metadata: {}, deleted: false }; }
 function state(db: DatabaseSync): any { const row = db.prepare('SELECT value FROM state WHERE id=1').get(); return row ? JSON.parse(String(row.value)) : initial(); }
 function save(db: DatabaseSync, s: any) { db.prepare('INSERT INTO state(id,value) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(JSON.stringify(s)); }
-function identity(s: any, id: string) { return { syncProtocol: 2, conversationId: id, bindingEpoch: s.bindingEpoch, headRevision: s.headRevision, oldestAvailableRevision: s.oldestAvailableRevision, snapshotId: s.snapshotId, sourceFreshness: s.sourceFreshness, lastSourceCheckAt: s.lastSourceCheckAt, runState: s.runState }; }
+function identity(s: any, id: string) { return { syncProtocol: 2, conversationId: id, bindingEpoch: s.bindingEpoch, headRevision: s.headRevision, oldestAvailableRevision: s.oldestAvailableRevision, snapshotId: s.snapshotId, sourceFreshness: s.sourceFreshness, lastSourceCheckAt: s.lastSourceCheckAt, runState: s.runState, ...(s.retainedUserHistory===true?{retainedUserHistory:true}:{}) }; }
 function fail(code: string, s?: any, id?: string): never { throw Object.assign(new Error(code), { code, meta: s && id ? identity(s, id) : undefined }); }
 function assertEpoch(s: any, args: any) { if (args.bindingEpoch !== s.bindingEpoch) fail('reset_required', s, args.id); }
 function bytes(value: unknown) { return Buffer.byteLength(JSON.stringify(value)); }
@@ -216,12 +216,24 @@ function dispatch(db:DatabaseSync,action:string,a:any):any {
   if (action === 'reconcile') {
     return identity(mutate(db, current => {
       if (a.expectedEpoch && a.expectedEpoch !== current.bindingEpoch || a.expectedRevision && a.expectedRevision !== current.headRevision) fail('stale_audit');
+      const sameBinding = typeof a.binding==='string' && a.binding===current.binding;
       if (a.binding && current.binding && current.binding !== a.binding) { const recoveryGeneration=current.metadata?.recoveryGeneration;db.exec('DELETE FROM entities; DELETE FROM changes; DELETE FROM tombstones;'); Object.assign(current, initial());if(recoveryGeneration)current.metadata.recoveryGeneration=recoveryGeneration; }
       current.binding = a.binding ?? current.binding;
-      const beforeOrder=db.prepare('SELECT id FROM entities ORDER BY position').all().map(row=>String(row.id));
+      const previous=db.prepare("SELECT id,json_extract(entry,'$.kind') AS kind FROM entities ORDER BY position").all();
+      const beforeOrder=previous.map(row=>String(row.id));
       const seen = new Set<string>();
-      for (let i = 0; i < a.entries.length; i++) { const entry = a.entries[i]; if (seen.has(entry.id)) fail('duplicate_entity'); seen.add(entry.id); upsert(db,current,entry,i); }
-      for (const row of db.prepare('SELECT id FROM entities').all()) if (!seen.has(String(row.id))) remove(db,current,String(row.id));
+      for (const entry of a.entries) { if (seen.has(entry.id)) fail('duplicate_entity'); seen.add(entry.id); }
+      // Compaction changes model context, not the user's transcript. A same-binding
+      // native snapshot missing a durable user ID cannot prove a complete history.
+      // Preserve the last projection and its audit timestamp; wait for a full read.
+      // Pi live:* placeholders are intentionally replaceable by canonical IDs.
+      // Explicit branch/rollback/recovery changes the binding and bypasses this guard.
+      if (sameBinding && a.sourceFreshness==='current' && previous.some(row=>row.kind==='user'&&!String(row.id).startsWith('live:')&&!seen.has(String(row.id)))) {
+        current.sourceFreshness='unknown';current.retainedUserHistory=true;return;
+      }
+      current.retainedUserHistory=false;
+      for (let i = 0; i < a.entries.length; i++) upsert(db,current,a.entries[i],i);
+      for (const id of beforeOrder) if (!seen.has(id)) remove(db,current,id);
       const afterOrder=a.entries.map((entry:any)=>entry.id);
       if(JSON.stringify(beforeOrder)!==JSON.stringify(afterOrder)&&beforeOrder.length)operation(db,current,'setMetadata','$metadata',current.headRevision,{pagesInvalidated:true});
       current.sourceGeneration = a.sourceGeneration ?? null; current.sourceFreshness = a.sourceFreshness ?? 'unknown'; current.lastSourceCheckAt = a.checkedAt ?? null;
@@ -275,10 +287,14 @@ function dispatch(db:DatabaseSync,action:string,a:any):any {
     }, a.retainBytes),a.id);
   }
   if(action==='ingest_loss')return identity(mutate(db,current=>{current.sourceFreshness='unknown';if(current.runState==='running'){current.runState='unknown';operation(db,current,'setRunState','$run',current.headRevision,{runState:'unknown'});}},a.retainBytes),a.id);
-  if (action === 'freshness') return identity(mutate(db,current=>{current.sourceFreshness=a.freshness;},a.retainBytes),a.id);
-  if (action === 'delete') { s = mutate(db,c=>{c.deleted=true;c.bindingEpoch=randomUUID();c.sourceFreshness='unknown';c.pendingRequests=[];db.exec('DELETE FROM entities; DELETE FROM changes; DELETE FROM tombstones;');},a.retainBytes);return identity(s,a.id); }
+  if (action === 'freshness') return identity(mutate(db,current=>{current.sourceFreshness=a.freshness;if(a.invalidateRetainedHistory)current.retainedUserHistory=false;},a.retainBytes),a.id);
+  if (action === 'delete') { s = mutate(db,c=>{c.deleted=true;c.bindingEpoch=randomUUID();c.sourceFreshness='unknown';c.retainedUserHistory=false;c.pendingRequests=[];db.exec('DELETE FROM entities; DELETE FROM changes; DELETE FROM tombstones;');},a.retainBytes);return identity(s,a.id); }
   const limit = Math.max(1024,Math.min(MAX_BYTES,Number(a.limitBytes)||MAX_BYTES));
   if (action === 'page') {
+    // Retained display admission is checked against the connected native identity.
+    // Full source bindings also carry branch/generation identity, which must be
+    // re-audited by the caller before using this narrow fallback.
+    if(a.expectedNativePrefix && !(typeof s.binding==='string'&&s.binding.startsWith(a.expectedNativePrefix)))return undefined;
     let before: number | undefined;let anchorAdjusted=false;
     if(a.anchorEntityId){if(typeof a.anchorEntityId!=='string'||a.anchorEntityId.length>1024)fail('invalid_anchor');const anchor=db.prepare('SELECT position FROM entities WHERE id=?').get(a.anchorEntityId);if(anchor)before=Number(anchor.position)+1;else anchorAdjusted=true;}
     if (a.cursor) { let cursor:any;try{cursor=JSON.parse(Buffer.from(a.cursor,'base64url').toString());}catch{fail('invalid_cursor');}

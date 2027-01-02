@@ -148,14 +148,28 @@ export async function inspectCandidate(repo,candidate,packages,{archived=false}=
  requireMatch(recovery.version===version&&recovery.release?.sourceCommit===commit&&recovery.node===process.versions.node
     &&recovery.arch===process.arch&&recovery.platform===process.platform&&isDeepStrictEqual({...recoveryFiles},recovery.files)
     &&recovery.files.restic===recovery.restic.sha256,'recovery_kit');
+ // An archived R14-only rollback has its original inventory. New releases bind both pairs.
+ const r16Files={
+  "r16/SHA256SUMS": "470434c10ceec9fde57b06d581021823f8fa4400a79d198023371616a3a93a02",
+  "r16/computer-use-0.16.0-rc.1.zip": "46775e43229a529abdfc99f5bcfc7e5452e7059cbe6e038df4c81ea4bf1813b7",
+  "r16/computer-use-provider-0.16.0-rc.1.tgz": "39eeb65872e957be7061733eb2357174cc701137f2930aac4ffa0ce9b8eaf711",
+  "r16/files.json": "97867d622c52b4dbb42aa63780faa9f4ff16b3ca4b6e249046f93bdcecfaea1c",
+  "r16/pins.json": "c2141b9827b89b5a56451b348c583c669a1a0a7926cd314db3b48c3d5d6782c9",
+  "r16/release.json": "e56abdae8d530e797cc2eed22153aeeaa712673434e6ef5b0160c50398b04692"
+};
+ const paired=!archived||Object.hasOwn(summary,'r16');
+ if(paired)requireMatch(summary.r16?.buildId==='b0760d5d33877562877e82f420a484fb35ebbb72e988150bbcd04f972841f538'&&
+   summary.r16.provider===r16Files['r16/computer-use-provider-0.16.0-rc.1.tgz']&&
+   summary.r16.device===r16Files['r16/computer-use-0.16.0-rc.1.zip'],'r16_pair_missing');
  const binding=await json('ops/binding.json');
  requireMatch(binding.commit===commit&&binding.tree===tree&&binding.version===version,'operations_identity');
  for(const [index,files] of [
   ['ops.sha256',['activate.py','role.py','release.py','launch.py','binding.json'].map(k=>'ops/'+k)],
   ['plan.sha256',['candidate.env','pi-coffee-backup.service.conf','pi-coffee-web.service.conf','pi-coffee-workbench-host.service.conf'].map(k=>'plan/'+k)],
-  ['assets.sha256',['assets/coffee-094.zip']]
+  ['assets.sha256',['assets/coffee-094.zip',...(paired?Object.keys(r16Files):[])]]
  ]){
   const inventory=await verifyInventory(candidate,index,files);
+  if(index==='assets.sha256'&&paired)requireMatch(Object.entries(r16Files).every(([k,v])=>inventory[k]===v),'r16_asset_mismatch');
   if(index==='assets.sha256')requireMatch(inventory['assets/coffee-094.zip']==='9d999d8c72c02d8a35262553ac15664e9fcb36b4bdfee5dabe914c41a86e1d16'&&summary.r14.version==='0.13.2','provider_mismatch');
  }
  const env=(await readFile(at('plan/candidate.env'),'utf8')).split('\n');

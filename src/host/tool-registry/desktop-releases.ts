@@ -37,6 +37,7 @@ export class DesktopReleases implements ManagedProvider {
  get version(){return this.active?.identity.version??'unavailable';}
  get capabilities(){return this.active?.provider.capabilities??[];}
  get reports(){return this.active?.provider.reports;}
+ get savedWindows(){return this.active?.provider.savedWindows===true;}
  get delivery(){return this.active?.provider.delivery;}
  accepts(scope:string,task:string){
   return !!this.active&&this.active.provider.accepts?.(scope,task)!==false;

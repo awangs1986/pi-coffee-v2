@@ -3,16 +3,24 @@ import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {randomUUID} from 'node:crypto';
-import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
+import {lstat,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createInterface} from 'node:readline';
 import {builtinIds} from '../dist/plugin/agents/builtins.js';
 import {Workspaces} from '../dist/src/host/workspaces.js';
+import {desktopRelease} from '../dist/src/host/desktop-artifacts.js';
 import {open} from '../test/fixtures/v2-work.mjs';
 
 const expected=['pi','codex'];
 const deferred=builtinIds.filter(id=>!expected.includes(id));
+const [profile,desktopAssets]=process.argv.slice(2);
+assert.ok(!profile || profile==='--without-desktop' || profile==='--desktop-assets','Unknown desktop probe profile');
+assert.equal(!!desktopAssets,profile==='--desktop-assets','Pass the Windows package directory with --desktop-assets');
+if(profile==='--without-desktop'){
+  await assert.rejects(lstat(join('node_modules',desktopRelease.provider.name)),{code:'ENOENT'});
+  console.log('Desktop package absent from the candidate');
+}
 for(const disabled of [expected.join(','),'']){
   const home=await mkdtemp(join(tmpdir(),'coffee-boot-'));
   const marker=join(home,'excluded-cli-started');
@@ -28,6 +36,9 @@ for(const disabled of [expected.join(','),'']){
   const child=spawn(process.execPath,['dist/src/main.js','all'],{
     stdio:['ignore','pipe','inherit'],
     env:{PATH:process.env.PATH,HOME:home,PI_OFFLINE:'1',
+      // In a disposable profile, try an explicit Windows package directory
+      // or a missing bundle. Neither path opens a remote desktop.
+      ...(!disabled?{COFFEE_DESKTOP_ASSETS:desktopAssets??home}:{}),
       PI_COFFEE_WORKDIR:home,PI_COFFEE_DISABLED_AGENTS:disabled,
       ...(disabled?{PI_COFFEE_CODEX_COMMAND:oldCli}:{}),
       PI_COFFEE_TRANSFER_BIND:'off',PI_COFFEE_HOST_TOKEN:hostToken,
@@ -59,6 +70,9 @@ for(const disabled of [expected.join(','),'']){
     for(const [base,headers] of [[url,{}],[host,hostHeaders]]){
       const directory=await api(base,'engines/directory',200,headers);
       assert.equal(directory.mishuEnabled,false);
+      assert.deepEqual(directory.desktop,!disabled&&desktopAssets
+        ? {policy:'runner-only',availability:'registered',version:desktopRelease.provider.version}
+        : {policy:'runner-only',availability:'unavailable',reason:'desktop_provider_unavailable'});
       assert.deepEqual(directory.engines.map(row=>row.id),expected);
       assert.deepEqual(directory.chatEngines,disabled?[]:expected);
       assert.deepEqual(directory.engines.map(row=>row.enabled),[!disabled,!disabled]);
@@ -84,7 +98,8 @@ for(const disabled of [expected.join(','),'']){
     await assert.rejects(open({base:new URL(url).origin,sockets},task.id),/plugin disabled or unavailable/i);
     assert.ok(!(await api(url,'workspace')).conversations.some(row=>row.id==='outside-release'));
     await assert.rejects(readFile(marker),{code:'ENOENT'});
-    console.log(disabled?'Pi and Codex disabled':'Pi and Codex listed','Host/Web scope OK, excluded launch attempts 0, old binding retained');
+    console.log(disabled?'Pi and Codex disabled':'Pi and Codex listed','Host/Web scope OK, excluded launch attempts 0, old binding retained',
+      !disabled&&desktopAssets?'registered '+desktopRelease.release:'desktop unavailable');
   }finally{
     clearTimeout(timeout);
     for(const socket of sockets)socket.terminate();

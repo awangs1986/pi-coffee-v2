@@ -48,7 +48,7 @@ export function toolCallOf(item: Obj): { name: string; args: Obj } | undefined {
       return { name: "edit", args: { path: paths.join(", ") } };
     }
     case "mcpToolCall":
-      if(item.server==='coffee_tools')return {name:'coffee_tools.'+(['search','exec','target','transfer','status','inspect','run','report'].includes(String(item.tool))?item.tool:'call'),args:{}};
+      if(item.server==='coffee_tools')return {name:'coffee_tools.'+(['search','exec','target','transfer','status','inspect','run','report','select'].includes(String(item.tool))?item.tool:'call'),args:{}};
       if (item.server === 'coffee_desktop') {
         if(item.tool==='status')return {name:'coffee_desktop.status',args:{}};
         const {steps,image} = asObj(item.arguments);

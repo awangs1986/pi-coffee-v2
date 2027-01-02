@@ -8,6 +8,8 @@ const probes=['probe-navigation-settings.mjs','probe-conversation-models.mjs','p
 probes.push('probe-browser-switch.mjs','probe-composer-model.mjs','probe-v2-design.mjs');
 // The backup probe requires the explicit reviewed engine; never download one implicitly.
 if(process.env.PI_COFFEE_TEST_RESTIC)probes.push('probe-task-backup.mjs');
+if(process.env.PI_COFFEE_REMOTE_P0==='1'||process.argv.includes('--remote'))probes.push('probe-remote-work.mjs');
+if(process.argv.includes('--remote'))probes.splice(0,probes.length,'probe-remote-work.mjs','probe-attachment-drafts.mjs','probe-connection-recovery.mjs');
 if(process.argv.includes('--list'))console.log(JSON.stringify(probes));
 else {
  const base=process.env.PI_COFFEE_CHECK_TMP_ROOT||join(homedir(),'.cache','pi-coffee','checks');await mkdir(base,{recursive:true,mode:0o700});const root=await mkdtemp(join(base,'browser-'));

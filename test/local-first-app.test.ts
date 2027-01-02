@@ -361,6 +361,86 @@ describe('idle connection recovery at the app-controller seam', () => {
     expect(document.querySelector('#conn-banner a')).toBeNull();
     expect(allFrames.filter(f=>f.type==='prompt')).toHaveLength(0);
   });
+  it.each([['before',false],['after',false],['before',true]] as const)(
+   'keeps recovered history when models arrive %s late workspace metadata after a 401 (new account: %s)',async(order,otherAccount)=>{
+    const app=await setup('codex',1,()=>{},'project');
+    const initial=await app.select('b',[{kind:'assistant',text:'OLD-PRIVATE-VIEW'}]);
+    const late=initial.onmessage;
+    draft('unsent draft B');
+    const wake=async()=>{window.dispatchEvent(new Event('focus'));await tick(100);};
+    app.network.authStatus=401;
+    initial.close();initial.onclose({code:1006});await wake();
+    expect(thread().textContent).not.toContain('OLD-PRIVATE-VIEW');
+    expect(prompt().value).toBe('');
+    const list=Promise.withResolvers<void>();
+    if(otherAccount)app.network.user='different-recovery-account';
+    app.network.workspaceGate=list.promise;app.network.authStatus=200;await wake();
+    const socket=app.sockets.at(-1)!;
+    expect(socket).not.toBe(initial);
+    expect(allFrames.findLast(frame=>frame.type==='open')).toMatchObject({sessionId:'b'});
+    socket.receive({type:'sessions',sessions:app.conversations});
+    socket.receive({type:'opened',sessionId:'b',engine:'codex',capabilities:{...capabilities,models:true},state:{}});
+    socket.receive({type:'history',sessionId:'b',entries:[{kind:'assistant',text:'FRESH-REPLY-B'}]});
+    const model=()=>socket.receive({type:'models',sessionId:'b',requestId:allFrames.findLast(f=>f.type==='get_models')?.requestId,
+      models:[{provider:'codex',id:'gpt-6-luna'}],current:{provider:'codex',id:'gpt-6-luna'}});
+    if(order==='before')model();
+    await tick(160);
+    expect(thread().textContent).toContain('FRESH-REPLY-B');
+    if(order==='before')expect(document.querySelector('#agent-name')?.textContent).toBe('gpt-6-luna');
+    list.resolve();await tick(250);
+    if(order==='after'){model();await tick();}
+    late({data:JSON.stringify({type:'history',sessionId:'b',entries:[{kind:'assistant',text:'OLD-PRIVATE-VIEW'}]})});
+    await tick();
+    expect(thread().textContent).toContain('FRESH-REPLY-B');
+    expect(thread().textContent).not.toContain('OLD-PRIVATE-VIEW');
+    expect(document.querySelector('#agent-name')?.textContent).toBe('gpt-6-luna');
+    expect(prompt().value).toBe(otherAccount?'':'unsent draft B');
+    expect(prompt().disabled).toBe(false);
+    expect(allFrames.filter(f=>['prompt','set_model','set_thinking'].includes(f.type))).toEqual([]);
+    // Actual replacements and archive notices must still retire the view.
+    Object.assign(app.conversations[1],order==='after'?{archived:true}:{nativeBinding:{id:'replacement-B'}});
+    socket.receive({type:'sessions',sessions:app.conversations});await tick(100);
+    expect(thread().textContent).not.toContain('FRESH-REPLY-B');
+    expect(document.querySelector('#agent-name')?.textContent).not.toBe('gpt-6-luna');
+  });
+  it('retires a rebound indexed conversation even when the preview timer ran before the first workspace list',async()=>{
+    const app=await setup('codex',2,()=>{},'project');
+    const first=await app.select('b');
+    draft('pending indexed draft');
+    const wake=async()=>{window.dispatchEvent(new Event('focus'));await tick(100);};
+    app.network.authStatus=401;first.close();first.onclose({code:1006});await wake();
+    expect(thread().textContent).not.toContain('SYNC-b');
+    const gate=Promise.withResolvers<void>();
+    let nativeId='first-native-b';
+    const original=vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async(url,init)=>{
+      const response=await original(url,init);
+      if(url!=='/api/workspace'||init?.body)return response;
+      // Real workspace responses do not share mutable rows between reads.
+      const state=await response.json();
+      return Response.json({...state,conversations:state.conversations.map((task:any)=>
+        task.id==='b'?{...task,nativeBinding:{id:nativeId}}:task)});
+    });
+    app.network.workspaceGate=gate.promise;app.network.authStatus=200;await wake();
+    const socket=app.sockets.at(-1)!;
+    const refresh=()=>socket.receive({type:'sessions',sessions:app.conversations});
+    refresh();
+    socket.receive({type:'opened',engine:'codex',sessionId:'b',state:{},capabilities:{...capabilities,models:true},
+      syncProtocol:2,bindingEpoch:'epoch-b'});
+    socket.receive({type:'history',...app.snapshot('b')});
+    socket.receive({type:'models',sessionId:'b',current:{provider:'codex',id:'gpt-6-luna'},models:[]});
+    await tick(750);
+    expect(thread().textContent).toContain('SYNC-b');
+    gate.resolve();await tick(400);
+    refresh();await tick(150);
+    expect(thread().textContent).toContain('SYNC-b');
+    expect(document.querySelector('#agent-name')?.textContent).toBe('gpt-6-luna');
+    nativeId='replacement-native-b';refresh();await tick(150);
+    expect.soft(thread().textContent).not.toContain('SYNC-b');
+    expect.soft(document.querySelector('#agent-name')?.textContent).not.toBe('gpt-6-luna');
+    expect(prompt().value).toBe('pending indexed draft');
+    expect(allFrames.filter(f=>['prompt','set_model','set_thinking'].includes(f.type))).toEqual([]);
+  });
   it('coalesces overlapping wake events while identity verification is pending',async()=>{
     const app=await setup();const socket=await app.select('a');socket.close();socket.onclose?.({code:1006});
     let release!:()=>void;app.network.authGate=new Promise<void>(resolve=>{release=resolve;});
@@ -2034,4 +2114,145 @@ it.each([true,false])('uses actual Host turn activity, not the busy error, when 
  expect(next.text).toBe('explicit new instruction');
  expect(next.mode).toBe(runActive?'follow_up':undefined);
  expect(allFrames.filter(f=>f.type==='prompt')).toHaveLength(2);
+});
+
+describe('temporary SSH inputs in the real composer',()=>{
+ const password='synthetic-ephemeral-credential';
+ const temporaryId='web-temporary-12345678-1234-4123-8123-123456789012';
+ const submit=()=>document.querySelector<HTMLFormElement>('#composer')!.dispatchEvent(new Event('submit',{cancelable:true}));
+ const frames=()=>allFrames.filter(f=>f.type==='prompt');
+ function intercept(prepare:(body:any)=>Promise<Response>,personal=false,retention=false){
+  const original=vi.mocked(fetch).getMockImplementation()!;
+  const requests:any[]=[];
+  vi.mocked(fetch).mockImplementation(async(url,init)=>{
+   const body=init?.body?JSON.parse(String(init.body)):{};
+   if(url==='/api/runners'&&body.action==='temporary'){
+    expect(new Headers(init!.headers).get('x-coffee-expected-scope')).toBe('synthetic-local-first-user');
+    requests.push(body);return prepare(body);
+   }
+   if(personal&&url==='/api/sshme'){
+    expect(body.action).toBe('resume_sshme');
+    return Response.json({active:true,relation:'personal',id:'home',continuation:'page-ticket',multiResource:true,expiresInMs:600000});
+   }
+   const result=await original(url,init);
+   if((personal||retention)&&url==='/api/workspace'&&!body.action){
+    const data=await result.json();
+    return Response.json({...data,sshmeActive:['a'],capabilities:{...data.capabilities,sshmeResume:true,sshmePlainInput:true,workConnections:retention}});
+   }
+   expect(JSON.stringify(body)).not.toContain(password);
+   return result;
+  });
+  return requests;
+ }
+ const ready=async()=>Response.json({requestId:temporaryId,targets:['T1']});
+ it.each(['pi','codex'] as const)('delivers ordinary SSH text untouched without login registration on %s',async engine=>{
+  const app=await setup(engine,1,()=>{},'project');
+  const requests=intercept(ready,false,true);
+  await app.select('a');
+  const original='用 ops@one.test 密码 '+password+' 看日志，再用 ssh://ops:fixture@two.test:2222 测试';
+  draft(original);await tick(300);
+  expect(prompt().value).toBe(original);
+  expect(document.getElementById('work-ssh-retention')?.hidden).toBe(true);
+  submit();await tick();
+  expect(requests).toHaveLength(0);
+  expect(frames().map(f=>f.text)).toEqual([original]);
+ });
+ async function once(host='server.test'){
+  const field=(suffix:string)=>document.querySelector<HTMLInputElement>('#once-login-'+suffix)!;
+  expect(document.querySelector('#work-ssh-btn,#work-ssh-dialog')).toBeNull();
+  expect(field('btn').hidden).toBe(false);
+  field('btn').click();
+  expect(field('form').hidden).toBe(false);
+  field('host').value=host;field('username').value='ops';field('password').value=password;
+  field('attach').click();await tick();
+  expect(field('form').hidden).toBe(true);
+  expect(field('password').value).toBe('');
+ }
+ it('does not send a draft prematurely or retain unsubmitted private input across Work navigation',async()=>{
+  const app=await setup('pi',1,()=>{},'project');
+  const requests=intercept(ready,false,true);
+  await app.select('a');draft('第一条');
+  document.getElementById('once-login-btn')!.click();
+  const field=document.querySelector<HTMLInputElement>('#once-login-password')!;
+  field.value=password;submit();await tick();
+  expect(frames()).toHaveLength(0);expect(prompt().value).toBe('第一条');
+  await app.select('b');
+  expect(field.value).toBe('');
+  expect(document.getElementById('once-login-form')!.hidden).toBe(true);
+  draft('第二条');submit();await tick();
+  expect(requests).toHaveLength(0);
+  expect(frames().map(f=>f.text)).toEqual(['第二条']);
+ });
+ it.each(['pi','codex'] as const)('binds only explicitly supplied private fields once on %s',async engine=>{
+  const app=await setup(engine,1,()=>{},'project');
+  const requests=intercept(ready,true,true);
+  await app.select('a');await once();
+  draft('请在指定电脑看日志');await tick(300);
+  expect(document.getElementById('work-ssh-retention')!.textContent).toContain('server.test');
+  expect(JSON.stringify([sessionStorage,localStorage])).not.toContain(password);
+  submit();submit();await tick(100);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({retention:'once',conversationId:'a',targets:[{username:'ops',host:'server.test',password}]});
+  expect(frames()).toMatchObject([{requestId:temporaryId,text:'请在指定电脑看日志'}]);
+  expect(document.getElementById('work-ssh-retention')!.hidden).toBe(true);
+  expect(JSON.stringify([allFrames,sessionStorage,localStorage,document.body.textContent])).not.toContain(password);
+ });
+ it('removes only the selected private login, without altering the next message',async()=>{
+  const app=await setup('pi',1,()=>{},'project');
+  const requests=intercept(ready,false,true);
+  await app.select('a');draft('查看状态');await once('one.test');await once('two.test');
+  const list=document.getElementById('work-ssh-retention')!;
+  expect(list.querySelectorAll('button')).toHaveLength(2);
+  list.querySelector('button')!.click();
+  expect(prompt().value).toBe('查看状态');
+  submit();await tick(100);
+  expect(requests[0].targets.map((x:any)=>x.host)).toEqual(['two.test']);
+  expect(frames().map(f=>f.text)).toEqual(['查看状态']);
+ });
+ it('does not retain a private login on navigation',async()=>{
+  const app=await setup('pi',1,()=>{},'project');
+  const requests=intercept(ready,false,true);
+  await app.select('a');await once();await app.select('b');
+  draft('HI');submit();await tick(100);
+  expect(requests).toHaveLength(0);
+  expect(frames().map(f=>f.text)).toEqual(['HI']);
+ });
+ it('keeps first-message SSH credentials in native text without creating settings',async()=>{
+  const app=await setup();
+  const requests=intercept(ready);
+  document.querySelector<HTMLButtonElement>('#new-task')!.click();await tick();
+  const kind=document.querySelector<HTMLSelectElement>('#task-kind')!;kind.value='project';kind.dispatchEvent(new Event('change'));
+  const select=document.querySelector<HTMLSelectElement>('#project-select')!;select.add(new Option('Synthetic repo','project-1'));select.value='project-1';
+  app.network.afterCreateGate=new Promise(()=>{});
+  draft('去 192.0.2.10 用户名 builder 密码 '+password+' 跑测试');
+  submit();await tick();
+  expect(requests).toHaveLength(0);
+  expect(app.network.creates).toHaveLength(1);
+  const id=app.network.creates[0].id,socket=app.sockets.at(-1)!;
+  socket.receive({type:'opened',engine:'pi',sessionId:id,state:{},capabilities:{...capabilities,models:true}});
+  socket.receive({type:'history',sessionId:id,entries:[]});
+  expect(requests).toHaveLength(0);
+  const model={provider:'fixture',id:'synthetic-test'};
+  socket.receive({type:'models',sessionId:id,models:[model],current:model,thinkingLevel:'medium',thinkingLevels:['medium'],context:{preset:'272k'}});
+  await tick(300);
+  expect(requests).toHaveLength(0);
+  expect(frames().map(f=>f.text)).toEqual(['去 192.0.2.10 用户名 builder 密码 '+password+' 跑测试']);
+ });
+ it.each(['switch','rejected','edited','malformed'])('keeps temporary SSH separate when the reservation is %s',async fault=>{
+  const app=await setup('pi',1,()=>{},'project'),pending=Promise.withResolvers<Response>();
+  const requests=intercept(()=>pending.promise,false,true);
+  await app.select('a');await once();
+  draft('在指定电脑跑回归');
+  submit();await tick();
+  expect(requests).toHaveLength(1);
+  if(fault==='switch')await app.select('b');
+  if(fault==='edited')draft('a different draft');
+  pending.resolve(fault==='rejected'?Response.json({error:'never_echo_this'},{status:409}):fault==='malformed'?
+   Response.json({requestId:'web-forged',targets:['T1']}):await ready());
+  await tick(100);
+  expect(frames()).toEqual([]);
+  expect(requests).toHaveLength(1);
+  expect(document.body.textContent).not.toContain('never_echo_this');
+  if(fault==='edited')expect(prompt().value).toBe('a different draft');
+ });
 });

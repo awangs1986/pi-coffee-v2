@@ -8,7 +8,7 @@ import {codexTools,fixedTools,projectModelReport} from '../src/host/tool-registr
 import piExtension from '../plugin/runtime/pi/pi-environment-extension.js';
 import type {ExtensionAPI} from '@earendil-works/pi-coding-agent';
 
-const names=['search','target','exec','transfer','status','inspect','run','report'];
+const names=['search','target','exec','transfer','status','inspect','run','report','select'];
 const tools=Object.fromEntries(names.map(name=>[name,{name}]));
 const inventory=(entries:unknown)=>({data:[{name:'coffee_tools',tools:entries}]});
 it('requires the complete named inventory including report before enabling Coffee Tools',async()=>{

@@ -45,10 +45,12 @@ it('recovers a pending desktop stop without an event, ignores stale replies and 
  const notify=(revision:number,sessionId=task.id)=>ws.receive({type:'event',sessionId,event:{type:'desktop_stopped',revision,confirmed:true}});
  const before=read.mock.calls.length;
  notify(5,'unrelated');await tick();expect(read.mock.calls.length).toBe(before);
- read.mockResolvedValueOnce(reply({revision:5,outcome:'delivered',display:'returned',confirmed:false}));
+ read.mockResolvedValueOnce(reply({revision:5,purpose:'saved',outcome:'delivered',display:'returned',confirmed:false}));
  notify(5);await tick();
  expect(status.textContent).toContain('尚未确认桌面控制已停止');
  expect(status.textContent).toContain('输入已送达');
+ expect(status.textContent).toContain('已保存的 SSH 连接');
+ expect(status.textContent).not.toContain('上次操作已核验');
  expect(status.textContent).toContain('显示会话已归还');
  notify(4);await tick();expect(status.textContent).toContain('输入已送达');
  expect(document.querySelectorAll('#desktop-receipt-status')).toHaveLength(1);

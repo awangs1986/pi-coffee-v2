@@ -32,7 +32,7 @@ async function setup(kind?:'project'){
  }});await host.start();
  const base=`http://127.0.0.1:${host.address().port}`;
  const call=async(body:object,user='alice',token='runner-test',path='/api/runners')=>{const r=await fetch(base+path,{method:'POST',headers:{authorization:`Bearer ${token}`,'x-pi-coffee-user':user,'content-type':'application/json'},body:JSON.stringify(body)});return {status:r.status,body:await r.json()};};
- return {manager,assistance:(user:string)=>assistance(user).forConversation('task-a'),base,call,assist:(body:object,user='alice',conversationId='task-a')=>call({...body,conversationId},user,'runner-test','/api/sshme')};
+ return {manager,personal:assistance,assistance:(user:string)=>assistance(user).forConversation('task-a'),base,call,assist:(body:object,user='alice',conversationId='task-a')=>call({...body,conversationId},user,'runner-test','/api/sshme')};
 }
 const input={name:'Windows test',host:'192.0.2.10',port:22,username:'tester',platform:'windows',workdir:'C:/work',password:'fixture-private-password'};
 it('queries desktop reports through the authenticated runner route without accepting caller-selected owners or tasks',async()=>{
@@ -169,4 +169,124 @@ it('does not reuse a saved password after the SSH target changes without an expl
  const {call}=await setup();const saved=await call({action:'save',runner:input}),id=saved.body.runner.id;
  expect((await call({action:'save',runner:{...input,id,password:'',host:'192.0.2.11'}})).status).toBe(409);
  expect((await call({action:'save',runner:{...input,id,password:'',host:'192.0.2.11',clearPassword:true}})).body.runner.hasPassword).toBe(false);
+});
+
+it('reissues short-lived SSHME page tickets only for a consumed, current personal Work relationship',async()=>{
+ const {assist,assistance,personal}=await setup('project');
+ const account=assistance('alice');
+ const run=vi.spyOn(account,'run').mockResolvedValue({code:0,stdout:'coffee-runner-ready',stderr:''});
+ const {body:save}=await assist({action:'save',continuous:true,runner:input});
+ const {id}=save.runner;
+ const {body:first}=await assist({action:'sshme',multiResource:true,resumable:true,id,request:'工程调试',
+  projectDirectory:input.workdir,sessionRevision:save.sessionRevision,desktopForTurn:true,desktopRevision:save.desktopRevision});
+ expect(first.requestId).toMatch(/^web-sshme-work-/);
+ expect((await assist({action:'resume_sshme'})).body).toEqual({active:false});
+ const manager=personal('alice');
+ await manager.assistance('task-a','工程调试',first.requestId);
+ expect(await manager.projectSource('task-a',first.requestId)).toMatchObject({workdir:input.workdir,available:true});
+ const probes=run.mock.calls.length;
+ const {body:page}=await assist({action:'resume_sshme'});
+ expect(page).toMatchObject({active:true,id,multiResource:true,relation:first.relation});
+ expect(page.continuation).not.toBe(first.continuation);
+ expect(page.expiresInMs).toBeGreaterThan(0);
+ expect((await assist({action:'resume_sshme'},'bob')).body).toEqual({active:false});
+ expect((await assist({action:'resume_sshme'},'alice','task-b')).body).toEqual({active:false});
+ const list=(await assist({action:'list'})).body;
+ expect(list).toMatchObject({supportsResume:true,projectDirectory:input.workdir});
+ expect(JSON.stringify(list)).not.toContain(page.continuation);
+ const follow={id,continuation:page.continuation,request:'再次执行'};
+ const {body:next}=await assist({action:'continue_sshme',...follow});
+ expect(next.requestId).toMatch(/^web-sshme-work-/);
+ await manager.assistance('task-a',follow.request,next.requestId);
+ await expect(manager.assistance('task-a',follow.request,next.requestId)).rejects.toThrow();
+ const {body:ordinary}=await assist({action:'associate',...follow});
+ expect(await manager.claimAssociation('task-a',follow.request,ordinary.requestId)).toBe(true);
+ expect(await manager.projectSource('task-a',ordinary.requestId)).toMatchObject({available:true});
+ expect(await manager.projectSource('task-a','web-unassociated')).toMatchObject({available:false});
+ expect(await manager.projectSource('task-a',ordinary.requestId,'/different')).toBeUndefined();
+ expect(run.mock.calls.length).toBe(probes);
+ const now=Date.now();
+ const clock=vi.spyOn(Date,'now').mockReturnValue(now+page.expiresInMs+1);
+ try{
+  expect((await assist({action:'continue_sshme',...follow})).status).toBe(409);
+  expect(await assist({action:'associate',...follow})).toMatchObject({status:409,body:{code:'sshme_page_expired'}});
+  const {body:renewed}=await assist({action:'resume_sshme',relation:first.relation});
+  expect(renewed.active).toBe(true);
+  expect(renewed.continuation).not.toBe(page.continuation);
+  await assist({action:'end_sshme',continuation:renewed.continuation});
+  expect((await assist({action:'resume_sshme'})).body).toEqual({active:false});
+  expect(await manager.projectSource('task-a',ordinary.requestId)).toMatchObject({available:false});
+  expect((await assist({action:'continue_sshme',...follow,continuation:renewed.continuation})).status).toBe(409);
+ }finally{clock.mockRestore();}
+});
+
+it('does not infer project location or a resumable session from saved settings, temporary loans or legacy confirmations',async()=>{
+ const {assist,assistance,personal}=await setup('project');
+ vi.spyOn(assistance('alice'),'run').mockResolvedValue({code:0,stdout:'coffee-runner-ready',stderr:''});
+ const runner=await assist({action:'save',continuous:true,runner:input});
+ const {runner:{id},sessionRevision,desktopRevision}=runner.body;
+ const ask={action:'sshme',id,sessionRevision,desktopForTurn:true,desktopRevision,request:'读取文件',multiResource:true};
+ for(const change of [{projectDirectory:'D:/other',resumable:true},{projectDirectory:input.workdir,resumable:true,temporaryTest:true}]){
+  expect((await assist({...ask,...change})).status).toBe(409);
+ }
+ const {body:first}=await assist(ask);
+ await personal('alice').assistance('task-a',ask.request,first.requestId);
+ expect((await assist({action:'resume_sshme'})).body).toEqual({active:false});
+ expect(await personal('alice').projectSource('task-a',first.requestId)).toBeUndefined();
+ const {body:saved}=await assist({action:'save',continuous:true,runner:{...input,id}});
+ const {body:borrow}=await assist({...ask,sessionRevision:saved.sessionRevision,desktopRevision:saved.desktopRevision,resumable:true,temporaryTest:true});
+ expect(borrow.requestId).toMatch(/^web-sshme-work-test-/);
+ await personal('alice').assistance('task-a',ask.request,borrow.requestId);
+ expect(await personal('alice').projectSource('task-a',borrow.requestId)).toBeUndefined();
+ await assist({action:'save',runner:{...input,id,host:'new.invalid'}});
+ expect((await assist({action:'resume_sshme',relation:borrow.relation})).body).toEqual({active:false});
+});
+
+it('issues independent page tickets to two tabs of the same account and revokes both on end',async()=>{
+ const {assist,assistance,personal}=await setup('project');
+ const client=assistance('alice'),manager=personal('alice');
+ const probe=vi.spyOn(client,'run').mockResolvedValue({code:0,stdout:'coffee-runner-ready',stderr:''});
+ const {body:save}=await assist({action:'save',runner:input,continuous:true});
+ const id=save.runner.id;
+ const {body:first}=await assist({action:'sshme',multiResource:true,resumable:true,id,request:'连接一次',
+  sessionRevision:save.sessionRevision,desktopForTurn:true,desktopRevision:save.desktopRevision});
+ await manager.assistance('task-a','连接一次',first.requestId);
+ const count=probe.mock.calls.length;
+ const pages=await Promise.all([1,2].map(()=>assist({action:'resume_sshme'}).then(r=>r.body)));
+ expect(pages.every(page=>page.active&&page.relation===first.relation)).toBe(true);
+ expect(new Set(pages.map(page=>page.continuation)).size).toBe(2);
+ const send=(index:number)=>assist({action:'associate',id,request:'同一账号 '+index,continuation:pages[index].continuation});
+ const messages=await Promise.all([send(0),send(1)]);
+ expect(messages.every(r=>r.status===200)).toBe(true);
+ const [a,b]=messages.map(r=>r.body.requestId);
+ expect(a).not.toBe(b);
+ expect(await manager.claimAssociation('task-a','同一账号 0',a)).toBe(true);
+ const active=await manager.assistance('task-a','同一账号 0',a);
+ expect(await active?.valid()).toBe(true);
+ expect(probe.mock.calls.length).toBe(count);
+ expect((await assist({action:'end_sshme',continuation:pages[1].continuation})).status).toBe(200);
+ expect(await active?.valid()).toBe(false);
+ await expect(manager.claimAssociation('task-a','同一账号 1',b)).rejects.toThrow();
+ expect((await Promise.all([send(0),send(1)])).map(r=>r.status)).toEqual([409,409]);
+ expect((await assist({action:'resume_sshme'})).body).toEqual({active:false});
+});
+
+it('binds a Work connection catalog to the authenticated project and never persists the HTTP reservation itself',async()=>{
+ const {call,assist}=await setup('project');
+ const list={action:'connections',conversationId:'task-a'};
+ expect(await call(list)).toEqual({status:200,body:{connections:[]}});
+ expect((await call({...list,conversationId:'other'})).status).not.toBe(200);
+ expect((await call({...list,scope:'other'})).status).not.toBe(200);
+ expect((await call(list,'alice','wrong')).status).toBe(401);
+ expect((await assist(list)).status).not.toBe(200);
+ const request={...list,action:'temporary',retention:'conversation',text:'Test [T1]',targets:[input]};
+ const {body,status}=await call(request);
+ expect(status).toBe(200);
+ expect(body).toMatchObject({retention:'conversation',targets:['T1']});
+ expect(JSON.stringify(body)).not.toContain(input.password);
+ expect((await call({...request,retention:'forever'})).status).toBe(400);
+ expect((await call({...request,retention:undefined})).body.retention).toBeUndefined();
+ expect((await call({...list,action:'forget_connection',target:'../users'})).status).toBe(400);
+ expect((await call(list)).body).toEqual({connections:[]});
+ expect((await call(list,'bob')).body).toEqual({connections:[]});
 });

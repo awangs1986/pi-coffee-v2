@@ -41,6 +41,11 @@ class FakePiSession implements PiSession {
   /** Optional Agent side effect, e.g. editing the checkout during the turn. */
   onPrompt?: (text: string) => Promise<void>;
 
+  inputFacts?:unknown;
+  async promptWithContext(text:string,images:ImageInput[]|undefined,facts:unknown){
+    this.inputFacts=facts;
+    await this.prompt(text,images);
+  }
   async prompt(text: string, _images?: ImageInput[]): Promise<void> {
     await this.onPrompt?.(text);
     this.state = { ...this.state, isStreaming: true };
@@ -280,13 +285,13 @@ describe("Host WebSocket seam", () => {
         'Private path: http://gitea.test/owner/demo/src/branch/main/.git/config',
       ].join('\n');
       const delivered=await send(conversation.id,input);
-      expect(delivered).toContain('http://gitea.test:3000/owner/demo/src/branch/main/README.md');
-      expect(delivered).toContain('http://gitea.test:3000/owner/demo/src/branch/feature/README.md');
-      expect(delivered).toContain('./README.md');
-      expect(delivered.split('[PI Coffee 仓库链接]')[1]).not.toMatch(/branch\/feature|\.git\/config/);
-      expect(delivered).toContain('origin');
-      expect(delivered).toContain('http://gitea.test/owner/other/src/branch/main/README.md');
-      expect(delivered).toContain('http://gitea.test:4000/owner/demo/src/branch/main/README.md');
+      expect(delivered).toBe(input);
+      const facts=factory.sessions.get(conversation.id)!.inputFacts;
+      expect(facts).toEqual({kind:'links',links:[
+        {url:'http://gitea.test:3000/owner/demo/src/branch/main/README.md',checkoutPath:'./README.md'},
+        {url:'http://gitea.test:3000/owner/demo/src/branch/feature/README.md'}
+      ]});
+      expect(JSON.stringify(facts)).not.toMatch(/\.git\/config|other|:4000/);
       expect(await send(chat.id,input)).toBe(input);
     }finally{for(const ws of sockets)ws.close();await server.close();server=undefined;rmSync(root,{recursive:true,force:true});}
   });

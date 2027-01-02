@@ -4,6 +4,8 @@ import {open} from 'node:fs/promises';
 import {basename,dirname,isAbsolute,join,resolve} from 'node:path';
 import type {createWindowsDisplay,freeRdpConnector,TurnDecision} from '@pi-coffee/desktop-provider';
 import type {InitializeTurn} from './desktop-r10.js';
+import type {DesktopAuthority} from './desktop-authority.js';
+import type {DesktopBinding} from './desktop-provider.js';
 
 type API={createWindowsDisplay:typeof createWindowsDisplay;freeRdpConnector:typeof freeRdpConnector};
 type Prepare=NonNullable<TurnDecision['prepareDisplay']>;
@@ -26,8 +28,7 @@ async function privateText(path:string,limit:number){
   return await file.readFile('utf8');
  }finally{await file.close();}
 }
-export function registeredDisplays(file:string,runtimeRoot:string|undefined,api:API):InitializeTurn{
- const cache=new Map<string,{signature:string;prepare:Promise<Prepare>}>();
+export async function registeredDisplayTarget(file:string,b:DesktopBinding,grant:DesktopAuthority){
  async function registration(scope:string,revision:string){
   const config=JSON.parse(await privateText(file,65536));
   if(config?.version!==1||!Array.isArray(config.devices))throw unavailable();
@@ -40,11 +41,10 @@ export function registeredDisplays(file:string,runtimeRoot:string|undefined,api:
     typeof d.fingerprint!=='string'||!/^[a-f0-9]{64}$/i.test(d.fingerprint))throw unavailable();
   return d;
  }
- return async(b,grant)=>{
   const {scope,target:{alias,purpose,revision}}=b;
-  if(purpose!=='testing'||!scope||!/^[a-f0-9]{64}$/.test(revision))return {};
+  if(purpose!=='testing'||!scope||!/^[a-f0-9]{64}$/.test(revision))return;
   const d=await registration(scope,revision);
-  if(!d)return {};
+  if(!d)return;
   const runnerRoot=resolve(grant.runnerRoot),key=hash([scope,runnerRoot,revision]),signature=hash(d);
   const authorized=async()=>signature===hash(await registration(scope,revision)??null);
   const selected=async()=>{
@@ -57,18 +57,27 @@ export function registeredDisplays(file:string,runtimeRoot:string|undefined,api:
    return row;
   };
   const row=await selected();
+  const password=async(signal:AbortSignal)=>{
+   if(signal.aborted||!await authorized())throw unavailable();
+   const current=await selected();
+   const value=await privateText(current.credentialFile,4096);
+   if(signal.aborted||!await authorized())throw unavailable();
+   return value;
+  };
+  return {scope,revision,d,runnerRoot,key,signature,authorized,password,
+   host:row.host as string,user:row.username as string,port:row.port as number};
+}
+export function registeredDisplays(file:string,runtimeRoot:string|undefined,api:API):InitializeTurn{
+ const cache=new Map<string,{signature:string;prepare:Promise<Prepare>}>();
+ return async(b,grant)=>{
+  const target=await registeredDisplayTarget(file,b,grant);
+  if(!target)return {};
+  const {scope,revision,d,runnerRoot,key,signature,authorized,password,host,user}=target;
   let slot=cache.get(key);
   // A changed grant must not create a second operator over a live reservation.
   if(slot&&slot.signature!==signature)throw unavailable();
   if(!slot){
-   const start=api.freeRdpConnector({host:row.host,user:row.username,domain:d.domain,
-    fingerprint:d.fingerprint,runtimeRoot,password:async signal=>{
-     if(signal.aborted||!await authorized())throw unavailable();
-     const current=await selected();
-     const value=await privateText(current.credentialFile,4096);
-     if(signal.aborted||!await authorized())throw unavailable();
-     return value;
-    }});
+   const start=api.freeRdpConnector({host,user,domain:d.domain,fingerprint:d.fingerprint,runtimeRoot,password});
    const prepare=api.createWindowsDisplay({runnerRoot,start,allowReconnect:d.allowReconnect,allowLogin:d.allowLogin})
     .then(operator=>async(binding,signal)=>{
      if(binding.scope!==scope||binding.target.revision!==revision||!await authorized())throw unavailable();
