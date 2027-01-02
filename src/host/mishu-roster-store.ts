@@ -249,6 +249,56 @@ export class RosterStore {
     return row ? JSON.parse(String(row.entries)) : undefined;
   }
 
+  // Arm only the latest, still-authorized grant for each target at the switch.
+  // A later dispatch in the same conversation can never replace that grant.
+  private armHandoffs(db:DatabaseSync,state:Selection) {
+    const source=state.source;
+    if(!source?.roleId || !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='assignments'").get())return;
+    db.exec(`CREATE TABLE IF NOT EXISTS brain_handoffs(
+      role TEXT NOT NULL, target TEXT NOT NULL, revision INTEGER NOT NULL, assignment TEXT NOT NULL,
+      request TEXT, fingerprint TEXT, packet TEXT, status TEXT NOT NULL,
+      PRIMARY KEY(role,target), UNIQUE(role,request))`);
+    for(const target of state.targets){
+      db.prepare(`INSERT INTO brain_handoffs(role,target,revision,assignment,status)
+        SELECT ?,targetId,liveRevision,id,
+          CASE WHEN EXISTS(SELECT 1 FROM brain_handoffs h WHERE h.assignment=assignments.id
+            AND h.status IN ('pending','unknown')) THEN 'unknown' ELSE 'ready' END
+        FROM assignments WHERE sourceId=? AND sourceBinding=?
+        AND liveRevision=? AND targetId=? AND targetBinding=? AND membershipEpoch=?
+        ORDER BY rowid DESC LIMIT 1`).run(source.roleId,source.id,source.binding,state.revision,
+          target.id,target.binding,target.epoch??0);
+    }
+  }
+
+  handoff(source:Secretary,target:Member,revision:number) {
+    const db=this.open();
+    if(!source.roleId||!db?.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='brain_handoffs'").get())return;
+    return db.prepare(`SELECT h.status,h.request,h.fingerprint,h.assignment,a.original,a.work,a.nativeRunId,a.requestId,a.state
+      FROM brain_handoffs h JOIN assignments a ON a.id=h.assignment
+      WHERE h.role=? AND h.target=? AND h.revision=? AND a.targetId=h.target AND a.liveRevision=h.revision
+      AND a.sourceId=? AND a.sourceBinding=? AND a.targetBinding=? AND a.membershipEpoch=?
+      AND NOT EXISTS (SELECT 1 FROM assignments n WHERE n.sourceId=a.sourceId AND n.targetId=a.targetId AND n.rowid>a.rowid)`)
+      .get(source.roleId,target.id,revision,source.id,source.binding,target.binding,target.epoch??0);
+  }
+
+  handoffStatus(source:Secretary,target:Member,revision:number,assignment?:string) {
+    if(!assignment)return;
+    const row=this.handoff(source,target,revision);
+    if(row?.assignment===assignment)return {mode:'lightweight',state:row.status,requestId:row.request};
+  }
+
+  bindHandoff(role:string,target:string,revision:number,assignment:string,request:string,fingerprint:string,packet:string){
+    const result=this.assignmentStorage().prepare(`UPDATE brain_handoffs SET request=?,fingerprint=?,packet=?,status='pending'
+      WHERE role=? AND target=? AND revision=? AND assignment=? AND status='ready'`)
+      .run(request,fingerprint,packet,role,target,revision,assignment);
+    if(!result.changes)throw Error('Handoff already bound');
+  }
+
+  endHandoff(role:string,request:string,settled:boolean){
+    this.assignmentStorage().prepare(`UPDATE brain_handoffs SET status=? WHERE role=? AND request=? AND status='pending'`)
+      .run(settled?'consumed':'unknown',role,request);
+  }
+
   private saveSelection(db:DatabaseSync, state:Selection, operationId?:string) {
     const before = this.read();
     updateTaskMemoryScope(db, before, state);
@@ -272,7 +322,10 @@ export class RosterStore {
     const db = this.open(true)!;
     db.exec('BEGIN IMMEDIATE');
     try {
+      const before=this.read().source;
       const chain = this.saveSelection(db,state,operationId);
+      if(before && state.source && before.id===state.source.id && before.binding===state.source.binding &&
+         before.roleId!==state.source.roleId && display) this.armHandoffs(db,state);
       if (change && state.source) {
         const history = change.action === 'add' ? 'roster_additions' : 'watch_changes';
         db.exec(`CREATE TABLE IF NOT EXISTS ${history} (

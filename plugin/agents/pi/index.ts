@@ -15,7 +15,7 @@ export default {
       commands:pi.commandCatalog?()=>withFactory(pi,()=>pi.commandCatalog!('pi')):undefined,
       open({task,sessionId,selectedPi}){
         return (selectedPi??pi).create({sessionId:task.nativeBinding?.id??sessionId,workspaceSessionId:sessionId,
-          requireExisting:Boolean(task.takeoverSegments?.length||task.contextReset||task.recoveryReceipt)});
+          requireExisting:Boolean(task.lastRunStatus==='interrupted'||task.takeoverSegments?.length||task.contextReset||task.recoveryReceipt)});
       },
       async readHistory(_task,nativeId){return pi.readHistory?.(nativeId);},
       async close(){await pi.close?.();}

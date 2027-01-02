@@ -54,6 +54,7 @@ class BusinessProcess {
   private sequence = 0;
   private stopped = false;
   readonly exited: Promise<void>;
+  historyPageEntries = 40;
   refs = 0;
   admissions = 0;
   draining = false;
@@ -87,6 +88,11 @@ class BusinessProcess {
   async start(source: string, hash: string) {
     const hello = await this.request({kind: 'start', source}) as any;
     if (hello?.hash !== hash || hello.pid !== this.pid || hello.hostProtocol !== hostProtocol) throw Error('Host policy handshake failed');
+    if (hello.historyPageEntries !== undefined) {
+      const count = hello.historyPageEntries;
+      if (!Number.isSafeInteger(count) || count < 1 || count > 40) throw Error('Invalid history page size');
+      this.historyPageEntries = count;
+    }
     for (const engine of ['pi', 'codex']) {
       await this.admit({kind: 'create', engine, workspace: 'chat', imageCount: 0});
       await this.admit({kind: 'prompt', engine, workspace: 'project', imageCount: 0});
@@ -180,6 +186,8 @@ export class HostBusinessController {
       },
     });
   }
+
+  get historyPageEntries() { return this.active?.historyPageEntries ?? 40; }
 
   acquire(): BusinessLease {
     const worker = this.active;

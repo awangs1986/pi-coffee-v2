@@ -20,7 +20,7 @@
 | `PI_COFFEE_CODEX_COMMAND` | Codex 可执行文件路径。需能在服务账号下启动 app-server |
 | `PI_COFFEE_DISABLED_AGENTS` | 启动时排除不使用的引擎，例如 `codex` |
 | `PI_COFFEE_GOALPLUS` | 配置为 `off` 可停用 Pi 的目标扩展 |
-| `PI_COFFEE_BACKUP_ADMIN` | 显式指定获授权的备份管理员登录名。公开版不预置个人管理员。启用备份前在 Host 与运维客户端统一配置 |
+| `PI_COFFEE_BACKUP_ADMIN` | 显式指定获授权的备份管理员登录名。公开版不预置个人管理员。该身份也能发起单任务 Host 隔离测试。请在 Host 与受信运维客户端统一配置小写登录名 |
 | `PI_COFFEE_TRANSFER_BIND` | 示例默认关闭。启用时显式选择受保护地址。端口由 `PI_COFFEE_TRANSFER_PORT` 指定，缺省 53317 |
 | `PI_COFFEE_UPSTREAM_URL` | 可选 Relay 的上游地址。公开版不预置可用的私人上游，使用前显式配置 |
 

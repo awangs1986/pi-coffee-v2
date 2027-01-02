@@ -2,12 +2,13 @@ import {isDeepStrictEqual} from 'node:util';
 import {releaseVersion} from '../../shared/release.js';
 import type {ManagedProvider,WithdrawalListener} from '../desktop-authority.js';
 import type {DesktopBinding,DesktopSession} from '../desktop-provider.js';
-import type {ReceiptScope} from '../desktop-journal.js';
+import {DesktopJournal,type ReceiptScope} from '../desktop-journal.js';
 import {ReleasePool,type ToolIdentity} from './releases.js';
 import {ReleaseRefs} from './release-refs.js';
 
 export interface DesktopSource extends ToolIdentity {
  readonly assets:string;
+ readonly paired?:boolean;
  readonly coexist:boolean;
  load():Promise<ManagedProvider>;
 }
@@ -26,8 +27,9 @@ const hash=(value:string)=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value)
 export class DesktopReleases implements ManagedProvider {
  readonly id='desktop-runner';
  private active?:Entry;
+ private offline?:{identity:ToolIdentity;journal?:DesktopJournal};
  private previous?:DesktopSource;
- private policy?:{assets:string;capabilities:ManagedProvider['capabilities'];journal:boolean;reports:boolean};
+ private policy?:{assets:string;paired?:boolean;capabilities:ManagedProvider['capabilities'];journal:boolean;reports:boolean};
  private readonly allocated=new WeakSet<ManagedProvider>();
  private readonly pool:ReleasePool<Entry>;
  constructor(capacity=4){this.pool=new ReleasePool(capacity);}
@@ -36,7 +38,11 @@ export class DesktopReleases implements ManagedProvider {
  private closed=false;
  get version(){return this.active?.identity.version??'unavailable';}
  get capabilities(){return this.active?.provider.capabilities??[];}
+ get unavailable(){return !!this.offline;}
+ get journal(){return this.active?.provider.journal??this.offline?.journal;}
  get reports(){return this.active?.provider.reports;}
+ get viewOnly(){return this.active?.provider.viewOnly;}
+ get targetPlatforms(){return this.active?.provider.targetPlatforms;}
  get savedWindows(){return this.active?.provider.savedWindows===true;}
  get delivery(){return this.active?.provider.delivery;}
  accepts(scope:string,task:string){
@@ -47,8 +53,22 @@ export class DesktopReleases implements ManagedProvider {
   this.listeners.add(listener);
   return ()=>{this.listeners.delete(listener);};
  }
- async lastStop(binding:ReceiptScope){return this.active?.provider.lastStop?.(binding);}
- current(){return this.active?.identity;}
+ async lastStop(binding:ReceiptScope){return this.offline?.journal?.latest(binding)??this.active?.provider.lastStop?.(binding);}
+ current(){return this.active?.identity??this.offline?.identity;}
+ // A sealed selection is evidence of identity only. Do not publish a
+ // provider, capabilities or an active reference for an unavailable pair.
+ async prepareUnavailable({id,version,digest}:ToolIdentity,root?:string){
+  const identity=Object.freeze({id,version,digest});
+  const journal=root?await DesktopJournal.readExisting(root).catch(()=>undefined):undefined;
+  const assertReady=()=>{
+   if(this.closed||this.current())throw Error('Desktop release changed');
+  };
+  return {assertReady,activate:()=>{
+   assertReady();
+   this.offline={identity,journal};
+   console.warn('[pi-coffee] desktop_rust_pair_unavailable');
+  },discard:()=>journal?.close()};
+ }
  observe(identity:ToolIdentity){return this.pool.observe(identity);}
  acquire(scope:string,task:string):DesktopLease|undefined{
   const selected=this.active;
@@ -57,13 +77,19 @@ export class DesktopReleases implements ManagedProvider {
   return {identity,provider,refs,release:refs.pin('turn')};
  }
  private checkCoexistence(source:DesktopSource){
-  if(this.policy&&source.assets!==this.policy.assets)throw Error('Desktop assets changed');
+  if(this.offline&&(!source.paired||!this.offline.journal?.retirement().ready))throw Error('desktop_stop_unconfirmed');
+  if(source.paired&&source.coexist!==false)throw Error('Paired desktop requires idle replacement');
+  if(this.policy&&source.assets!==this.policy.assets&&!(this.policy.paired&&source.paired))
+   throw Error('Desktop assets changed');
   for(const entry of this.pool.live.values()){
    const refs=entry.refs.observe();
    if(['retired','prepared'].includes(refs.state))continue;
    if((source.coexist!==true||entry.source.coexist!==true)&&
      (refs.turn||refs.call||refs.device||refs.unconfirmed||refs.state!=='active'))
     throw Error('Desktop provider busy');
+   // In-memory pins vanish on restart. The original journal still owns
+   // unresolved control, display and input receipts.
+   if(entry.source.paired&&!entry.provider.journal?.retirement().ready)throw Error('desktop_stop_unconfirmed');
   }
  }
  async prepare(input:DesktopSource){
@@ -81,7 +107,7 @@ export class DesktopReleases implements ManagedProvider {
   this.allocated.add(provider);
   const prior=this.policy;
   const names=new Map([['desktop.status','read'],['desktop.inspect','observe'],['desktop.run','write']]);
-  if(this.closed||provider.id!==id||provider.version!==version||typeof provider.open!=='function'||
+  if(this.closed||!!source.paired!==(provider.delivery?.release==='Rust')||provider.id!==id||provider.version!==version||typeof provider.open!=='function'||
      !Array.isArray(provider.capabilities)||!provider.capabilities.every(cap=>names.get(cap.name)===cap.effect&&
        names.delete(cap.name)&&cap.inputSchema?.type==='object')||names.size||
      prior&&(!isDeepStrictEqual(prior.capabilities,provider.capabilities)||
@@ -110,10 +136,12 @@ export class DesktopReleases implements ManagedProvider {
   this.assertReady(next,expectedDigest);
   const prior=this.active;
   const entry=this.pool.live.get(next)!;
-  this.policy??={assets:entry.source.assets,capabilities:structuredClone(entry.provider.capabilities),
+  this.policy??={assets:entry.source.assets,paired:entry.source.paired,capabilities:structuredClone(entry.provider.capabilities),
    journal:!!entry.provider.journal,reports:!!entry.provider.reports};
   entry.refs.activate();
   this.active=entry;
+  this.offline?.journal?.close();
+  this.offline=undefined;
   this.previous=prior?.source;
   prior?.refs.drain();
  }
@@ -123,7 +151,7 @@ export class DesktopReleases implements ManagedProvider {
  async rollback(failed:ToolIdentity){
   if(this.current()!==failed)throw Error('Desktop release changed');
   const previous=this.previous;
-  if(previous)this.pool.assertCapacity();
+  if(previous){this.pool.assertCapacity();this.checkCoexistence(previous);}
   let recovered:ToolIdentity|undefined;
   try{
    if(!previous)throw Error('Missing baseline');
@@ -135,12 +163,16 @@ export class DesktopReleases implements ManagedProvider {
   }catch{
    if(recovered)this.discard(recovered);
    if(this.current()!==failed)throw Error('Desktop release changed');
-   this.active?.refs.drain();this.active=undefined;this.previous=undefined;
+   if(!this.active?.source.paired){
+    this.active?.refs.drain();this.active=undefined;this.previous=undefined;
+   }
    throw Error('Desktop rollback unavailable');
   }
  }
  async shutdown(){
   this.closed=true;
+  this.offline?.journal?.close();
+  this.offline=undefined;
   this.active=undefined;this.previous=undefined;
   for(const entry of this.pool.live.values())entry.refs.drain();
  }

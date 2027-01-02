@@ -8,6 +8,9 @@ import type {Writable} from 'node:stream';
 import type {Runner} from './runners.js';
 import {runnerStart,type StartEvidence} from './runner-start.js';
 export type RunnerOperation=({kind:'test';environment?:'windows'|'wsl';requireKnownHost?:true}|{kind:'exec';command:string;workdir?:string;reportStart?:true;inputPrefix?:number;requireKnownHost?:true;localSendInput?:Buffer;desktopSetup?:boolean;desktopInput?:Buffer;desktopTimeoutMs?:number;checkDesktop?:boolean;environment?:'windows'|'wsl'}|{kind:'upload';local:string;requireKnownHost?:true;desktopSetup?:boolean;desktopTimeoutMs?:number;remote:string}|{kind:'download';local:string;remote:string})&{signal?:AbortSignal;singleFile?:boolean};
+// Only a failed spawn of the local uploader proves zero bytes dispatched.
+// Never expose the original spawn arguments, password pipe or local paths.
+export class UploadNotStarted extends Error {}
 export interface RunnerResult {code:number;stdout:string;stderr:string;execution?:StartEvidence;}
 const sh=(s:string)=>"'"+s.replaceAll("'","'\\''")+"'";
 export function validRunnerDirectory(path:string,environment:'windows'|'posix'|'wsl'){
@@ -196,7 +199,13 @@ export async function runRunner(runner:Runner,password:string|undefined,knownHos
   child.once('close',()=>operation.signal?.removeEventListener('abort',cancel));
   const collect=(chunk:Buffer,out:boolean)=>{size+=chunk.length;if(size>1024*1024){fail('Remote output exceeded 1 MiB');return;}if(out)stdout+=chunk.toString();else stderr+=chunk.toString();};
   child.stdout!.on('data',c=>collect(c,true));child.stderr!.on('data',c=>collect(c,false));
-  child.on('error',()=>{clearTimeout(timer);reject(new Error('SSH could not start; install openssh-client and sshpass on the Host for password authentication'));});
+  child.on('error',(error:NodeJS.ErrnoException)=>{
+   clearTimeout(timer);
+   const unavailable=operation.kind==='upload'&&!child.pid&&
+    (error.code==='ENOENT'||error.code==='EACCES')&&error.syscall==='spawn '+(password?'sshpass':'scp');
+   const Failure=unavailable?UploadNotStarted:Error;
+   reject(new Failure('SSH could not start; install openssh-client and sshpass on the Host for password authentication'));
+  });
   child.on('close',code=>{
    clearTimeout(timer);
    if(failure)return;

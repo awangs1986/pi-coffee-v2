@@ -1,6 +1,7 @@
 import {importCodexImage} from '../codex/images.js';
 import {classifyOpenFailure,NativeLaunchError,unavailableAgent} from '../native-launch.js';
 import {homedir} from 'node:os';
+import {testCodexRuntime} from '../administrator-test.js';
 import {relative,resolve} from 'node:path';
 import {checkPreparation} from '../preparation-execution.js';
 import type {ForkPreparationControl} from '../fork.js';
@@ -138,6 +139,11 @@ export class NativeAgentFactory implements AgentSessionFactory {
     }finally{release?.();}
   }
   private hasCodexFactory(){return Boolean(this.options.codexSessionOptions||this.options.codexSessionFactory);}
+  administratorTestCodex(){
+    const codex=this.options.codex;
+    if(!codex||this.options.managedCustody||!this.registry.get('codex'))return;
+    return testCodexRuntime(codex.command,codex.env?.CODEX_HOME);
+  }
   private async buildCodexFactory(id:string,cwd:string,onBound:(nativeId:string)=>Promise<void>,environment?:()=>Promise<Record<string,string>>,preparation?:boolean,interactiveTaskId?:string):Promise<AgentSessionFactory> {
     if(this.options.codexSessionOptions){const configured=this.options.codexSessionOptions(id,cwd,onBound,environment,preparation);
       // Only interactive sessions get the new task's pinned CLI. Keep
@@ -702,9 +708,20 @@ export class NativeAgentFactory implements AgentSessionFactory {
     const task=await this.options.workspaces.lookup(sessionId);
     if(task?.preparationId)await this.options.workspaces.assertPreparationReady(task);
     if(task?.fork&&task.fork.status!=='completed')throw new Error(task.fork.error??'Fork preparation is not complete');
+    // lookup() can return the live registry record. Pin its values before
+    // yielding to an adapter that can itself publish a native binding.
+    const interrupted=task?.lastRunStatus==='interrupted'&&(!task.engine||task.engine==='pi'||task.engine==='codex')
+      ?{nativeId:task.nativeBinding?.id??sessionId,cwd:task.cwd,recovery:task.recoveryReceipt?.operationId}:undefined;
+    if(interrupted&&task){
+      const prior=this.writers.get(sessionId),binding=task.nativeBinding;
+      if((binding&&(binding.writers==='unknown'||binding.state!=='bound'||!binding.id))||
+         (!binding&&task.engine==='codex')||prior?.observed&&(await prior.state()).state!=='quiescent'||
+         await this.options.workspaces.cwd(sessionId)!==interrupted.cwd)
+        throw Error('Interrupted task ownership unavailable');
+    }
     const pinned=this.pinned.get(sessionId);
-    if(pinned)return pinned();
     if(!task){
+      if(pinned)throw Error('Pinned task missing');
       if(this.options.legacyCodex&&(await this.legacyListings()).some(s=>s.id===sessionId)){
         this.registry.require('codex');
         await this.options.beforeNativeExecution?.('codex');
@@ -717,6 +734,27 @@ export class NativeAgentFactory implements AgentSessionFactory {
       return this.options.pi.create({sessionId,workspaceSessionId:sessionId});
     }
     const engine=task.engine??'pi',plugin=this.registry.require(engine);
+    const verify=async(session:AgentSession,selected?:ExecutorRelease)=>{
+      if(selected||interrupted){
+        try{
+          const identity=session.executionIdentity?.();
+          const bound=await this.options.workspaces.lookup(sessionId);
+          if(!bound||(bound.engine??'pi')!==engine||!identity||identity.engine!==engine||identity.state!=='connected'||
+             !identity.nativeId||identity.nativeId!==(bound.nativeBinding?.id??(engine==='pi'?sessionId:undefined))||
+             interrupted&&(identity.nativeId!==interrupted.nativeId||bound.cwd!==interrupted.cwd||
+               bound.nativeBinding&&(bound.nativeBinding.writers==='unknown'||bound.nativeBinding.state!=='bound')||
+               bound.recoveryReceipt?.operationId!==interrupted.recovery)||
+             selected&&!await session.matchesExecutor?.(selected))
+            throw Error('Executor launch unverified');
+          if(selected){
+            session.executorVersion=selected.version;
+            session.executorDigest=sha(JSON.stringify(selected));
+          }
+        }catch(error){await session.stop();throw error;}
+      }
+      return session;
+    };
+    if(pinned)return verify(await pinned());
     const route=engine==='pi'||engine==='codex'?this.admissions.get(engine):undefined;
     const launchKey=engine+':'+sessionId;
     const selected=this.launched.get(launchKey)??(route&&!route.existing.has(sessionId)?route.release:undefined);
@@ -734,19 +772,7 @@ export class NativeAgentFactory implements AgentSessionFactory {
       const selectedPi=selected?await this.verifyAdmission(selected):undefined;
       if(selected)this.launched.set(launchKey,selected);
       const session=await plugin.open({sessionId,task,cwd,env,selectedPi});
-      if(selected){
-        try{
-          const identity=session.executionIdentity?.();
-          const bound=await this.options.workspaces.lookup(sessionId);
-          if(!bound||(bound.engine??'pi')!==engine||!identity||identity.engine!==engine||identity.state!=='connected'||
-             !identity.nativeId||identity.nativeId!==(bound.nativeBinding?.id??(engine==='pi'?sessionId:undefined))||
-             !await session.matchesExecutor?.(selected))
-            throw Error('Executor launch unverified');
-          session.executorVersion=selected.version;
-          session.executorDigest=sha(JSON.stringify(selected));
-        }catch(error){await session.stop();throw error;}
-      }
-      return session;
+      return verify(session,selected);
     };
     if(!this.options.commandCustody||(engine!=='pi'&&engine!=='codex'))return open();
     let group=this.writers.get(sessionId);

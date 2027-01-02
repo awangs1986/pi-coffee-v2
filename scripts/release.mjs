@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import {stageTree} from './lib/artifacts.mjs';
+import {releaseContent} from './lib/release-content.mjs';
 import {copyReleaseWorkspaces} from './lib/pi-release-workspaces.mjs';
 import {checkedReleaseVersion,releaseVersion,assertDeploymentVersion} from './lib/release-version.mjs';
 // Per-machine local staging. Browser activation is separate; never restarts a unit.
@@ -7,6 +9,7 @@ import {resolve,join,dirname} from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {randomUUID} from 'node:crypto';
+import {scoped} from './lib/verification-risk.mjs';
 import {requireVerification} from './lib/verification-receipt.mjs';
 import {sourceIdentity} from './lib/source-identity.mjs';
 import {artifacts,dependencyArtifacts,sha256} from './lib/artifacts.mjs';
@@ -67,10 +70,15 @@ try{
    throw error;
   }finally{await rm(lock,{recursive:true,force:true});}
  }else if(command==='stage'){
+  const shared=!!process.env.COFFEE_CONTENT_ROOT,started=Date.now();
+  let reusedBytes=0;
   const source=resolve(take('--source')||'.'),identity=await sourceIdentity(source),commit=take('--commit'),role=take('--role')||'browser';
   if(!/^[a-f0-9]{40}$/.test(commit)||identity.commit!==commit||!['browser','web','host'].includes(role))throw Error('Choose the checked source commit');
   if((await exec('/usr/bin/git',['status','--porcelain'],{cwd:source})).stdout.trim())throw Error('Commit the exact source before staging');
-  const verification=await load(resolve(take('--verification')));await requireVerification(source,identity,verification,{fixture:args.includes('--fixture')});
+  const file=resolve(take('--verification')),verification=await load(file);
+  await requireVerification(source,identity,verification,{fixture:args.includes('--fixture'),
+   ...(scoped(verification.risk)?{full:await readFile(join(dirname(file),'full.log')),
+    evidence:await readFile(join(dirname(file),'review.md'))}:{})});
   const version=await checkedReleaseVersion(source);
   await checkVersion({version,sourceCommit:commit});
   const directory=join(root,commit+'-'+role),publicRoot=join(source,'dist/public'),assets=await artifacts(publicRoot);
@@ -80,12 +88,23 @@ try{
   const packageMetadata=async base=>{const hashes={};for(const name of ['package.json','package-lock.json','VERSION'])hashes[name]=sha256(await readFile(join(base,name)));return hashes;};
   const metadata=role==='browser'?null:await packageMetadata(source);
   const manifest={formatVersion:1,version,sourceCommit:commit,sourceTree:identity.tree,role,state:'staged',assets,...(role==='browser'?{}:{runtime:verification.artifacts,dependencies,metadata})};
+  if(shared&&metadata)manifest.content=await releaseContent(source,metadata,dependencies);
   let existing;try{existing=await load(join(directory,'release.json'));}catch(error){if(error.code!=='ENOENT')throw error;}
   if(existing){if(JSON.stringify(existing)!==JSON.stringify(manifest)||JSON.stringify(await artifacts(join(directory,'public')))!==JSON.stringify(assets)||(role!=='browser'&&(JSON.stringify(await artifacts(join(directory,'dist')))!==JSON.stringify(manifest.runtime)||JSON.stringify(await dependencyArtifacts(join(directory,'node_modules')))!==JSON.stringify(dependencies)||JSON.stringify(await packageMetadata(directory))!==JSON.stringify(metadata))))throw Error('Immutable release differs');}
   else{
    const pending=directory+'.'+randomUUID();await mkdir(pending,{mode:0o755});
-   try{await cp(publicRoot,join(pending,'public'),{recursive:true});if(role!=='browser'){for(const file of ['dist','node_modules','package.json','package-lock.json','VERSION'])await cp(join(source,file),join(pending,file),{recursive:true,verbatimSymlinks:true});await copyReleaseWorkspaces(source,pending,dependencies);}if(JSON.stringify(await artifacts(join(pending,'public')))!==JSON.stringify(assets)||(role!=='browser'&&(JSON.stringify(await artifacts(join(pending,'dist')))!==JSON.stringify(manifest.runtime)||JSON.stringify(await dependencyArtifacts(join(pending,'node_modules')))!==JSON.stringify(dependencies)||JSON.stringify(await packageMetadata(pending))!==JSON.stringify(metadata))))throw Error('Source artifacts changed during staging');await save(join(pending,'release.json'),manifest);await rename(pending,directory);}catch(error){await rm(pending,{recursive:true,force:true});throw error;}
+   try{
+    const put=async(base,name)=>{
+     if(shared)reusedBytes+=stageTree(base,pending,name);
+     else await cp(join(base,name),join(pending,name),{recursive:true,verbatimSymlinks:true});
+    };
+    await put(join(source,'dist'),'public');
+    if(role!=='browser'){
+     for(const file of ['dist','node_modules','package.json','package-lock.json','VERSION'])await put(source,file);
+     await copyReleaseWorkspaces(source,pending,dependencies);
+    }
+    if(JSON.stringify(await artifacts(join(pending,'public')))!==JSON.stringify(assets)||(role!=='browser'&&(JSON.stringify(await artifacts(join(pending,'dist')))!==JSON.stringify(manifest.runtime)||JSON.stringify(await dependencyArtifacts(join(pending,'node_modules')))!==JSON.stringify(dependencies)||JSON.stringify(await packageMetadata(pending))!==JSON.stringify(metadata))))throw Error('Source artifacts changed during staging');await save(join(pending,'release.json'),manifest);await rename(pending,directory);}catch(error){await rm(pending,{recursive:true,force:true});throw error;}
   }
-  console.log(JSON.stringify({state:'staged',sourceCommit:commit,version,role}));
+  console.log(JSON.stringify({state:'staged',sourceCommit:commit,version,role,...(shared?{reusedBytes,elapsedMs:Date.now()-started}:{})}));
  }else throw Error('Unknown release action');
 }catch{console.error('Release refused: inspect configuration, checked source and immutable artifacts. No service was restarted.');process.exitCode=1;}

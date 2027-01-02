@@ -1,9 +1,9 @@
-import type {InputContext} from '../../../src/host/input-context.js';
+import {currentTestInput,type InputContext} from '../../../src/host/input-context.js';
 import {launchWitness} from '../../../src/host/executor-rollback.js';
 import { PiSubagents } from "./subagents.js";
 import {statusEnvironment,type WorkStatus} from '../../../src/host/work-status.js';
-import {goalPlusBusy,goalPlusCapability,goalPlusDispatch,startGoalPlus} from './goal.js';
-import type {NativeGoal,NativeRun} from '../../../src/host/agent-adapter.js';
+import {configuredGoalRoot,goalPlusBusy,goalPlusCapability,goalPlusDispatch,startGoalPlus} from './goal.js';
+import {DeliveryCancelledError,type NativeGoal,type NativeRun} from '../../../src/host/agent-adapter.js';
 import {isDesktopTool,privateSummary,projectDesktopEvent} from '../../../src/host/history-redaction.js';
 import {bounded,preparationExecution,preparationBudget} from '../../../src/host/preparation-execution.js';
 import {spawn,type ChildProcess} from 'node:child_process';
@@ -321,7 +321,8 @@ export class RpcPiSessionFactory implements PiSessionFactory {
       },
       args,
     });
-    const session = new RpcPiSession(client, extensionPathsFromArgs(args), this.options.allowedModels, dispatchToken,this.options.providerOnly);
+    const work=environment.PI_COFFEE_INITIAL_MODE==='work'&&!coffee?.assistanceOnly&&!preparationExecution.getStore();
+    const session = new RpcPiSession(client, extensionPathsFromArgs(args), this.options.allowedModels, dispatchToken,this.options.providerOnly,work);
     if(matches)session.matchesExecutor=async release=>{
       if(!release.extensions||!await matches(release))return false;
       await verifyPiExtensions(session,release.extensions);
@@ -571,10 +572,12 @@ class RpcPiSession implements PiSession {
   private healthTimer?: ReturnType<typeof setTimeout>;
   private runGeneration = 0;
   private running = false;
+  private preparingTest?:symbol;
+  private testClearPending=false;
   private handoffActive = false;
   private readonly jobProbes = new Set<string>();
 
-  constructor(client: RpcClient, configuredExtensions: readonly string[] = [], private readonly allowedModels?: readonly string[], private readonly dispatchToken?:string,private readonly providerOnly?:string) {
+  constructor(client: RpcClient, configuredExtensions: readonly string[] = [], private readonly allowedModels?: readonly string[], private readonly dispatchToken?:string,private readonly providerOnly?:string,private readonly work=false) {
     this.client = client;
     this.configuredExtensions = configuredExtensions;
     this.unsubscribe = client.onEvent((event) => {
@@ -657,6 +660,7 @@ class RpcPiSession implements PiSession {
   }
 
   private stopWatching(): void {
+    this.preparingTest=undefined;
     this.running = false;
     this.runGeneration++;
     if (this.healthTimer) clearTimeout(this.healthTimer);
@@ -710,20 +714,56 @@ class RpcPiSession implements PiSession {
     return startGoalPlus(this.client,goal,(provider,id)=>this.modelAllowed(provider,id));
   }
 
-  async promptWithContext(text:string,images:ImageInput[]|undefined,context:InputContext){
-    if(!this.dispatchToken||text.trimStart().startsWith('/'))throw Error('Invalid scoped input');
-    const encoded=Buffer.from(JSON.stringify(context)).toString('base64url');
-    const disposition=await this.client.prompt(`/coffee-dispatch-control ${this.dispatchToken} input ${sourceHash(text)} ${encoded}`);
-    if(disposition!=='handled')throw Error('Input metadata unavailable');
-    try{return await this.prompt(text,images);}
-    catch(error){
-      await this.client.prompt(`/coffee-dispatch-control ${this.dispatchToken} clear`).catch(()=>undefined);
-      throw error;
-    }
+  administratorTestPid(){
+    const child=this.child;
+    if(this.goalRun||this.goal&&(this.goal.active||this.goal.phase!=='settled'))return;
+    if(this.work&&!this.childExited&&child?.exitCode===null&&child.signalCode===null)return child.pid;
   }
 
-  async prompt(text: string, images?: ImageInput[],correlation?:{runId:string}): Promise<void> {
+  private async clearInput(){
+    const receipt=await this.client.prompt(`/coffee-dispatch-control ${this.dispatchToken} clear`).catch(()=>undefined);
+    if(receipt!=='handled')throw new DeliveryCancelledError('Native input cleanup unconfirmed');
+    this.testClearPending=false;
+  }
+
+  async promptWithContext(text:string,images:ImageInput[]|undefined,context:InputContext){
+    if(!this.dispatchToken||text.trimStart().startsWith('/'))throw new DeliveryCancelledError('Invalid scoped input');
+    const test=context.kind==='administrator-test'?context:undefined;
+    if(test&&(this.running||this.preparingTest||!this.administratorTestPid()||!currentTestInput(test)))
+      throw new DeliveryCancelledError('Host test input unavailable');
+    const encoded=Buffer.from(JSON.stringify(context)).toString('base64url');
+    const token=test?Symbol():undefined;
+    if(token)this.preparingTest=token;
+    let attempted=false;
+    const check=test?()=>{
+      if(this.preparingTest!==token||!currentTestInput(test))
+        throw new DeliveryCancelledError('Host test input cancelled or expired during preparation');
+    }:undefined;
+    try{
+      if(test&&configuredGoalRoot(this.configuredExtensions)){
+        const revision=this.goalRevision;
+        const busy=goalPlusBusy(this.configuredExtensions,await this.client.getEntries());
+        check?.();
+        if(busy!==false||revision!==this.goalRevision)throw new DeliveryCancelledError('Cannot verify an idle Pi goal for Host testing');
+      }
+      if(this.testClearPending){await this.clearInput();check?.();}
+      attempted=true;
+      const disposition=await this.client.prompt(`/coffee-dispatch-control ${this.dispatchToken} input ${sourceHash(text)} ${encoded}`);
+      if(disposition!=='handled')throw Error('Input metadata unavailable');
+      return await this.prompt(text,images,undefined,check);
+    }catch(error){
+      // An uncertain clear must not let an identical later prompt consume
+      // the previous metadata. Only the idempotent clear may be retried.
+      if(!attempted)throw error;
+      if(test)this.testClearPending=true;
+      await this.clearInput().catch(()=>undefined);
+      throw error;
+    }finally{if(token&&this.preparingTest===token)this.preparingTest=undefined;}
+  }
+
+  async prompt(text: string, images?: ImageInput[],correlation?:{runId:string},check?:()=>void): Promise<void> {
     if(/^\/coffee-(?:dispatch|speech)-control(?:\s|$)/.test(text.trim()))throw Error('Host dispatch control is not a user command');
+    if(this.testClearPending)await this.clearInput();
     if(correlation){
       if(!this.dispatchToken||!/^mishu-dispatch-[A-Za-z0-9-]+$/.test(correlation.runId))throw Error("Unsupported native dispatch correlation");
       const disposition=await this.client.prompt(`/coffee-dispatch-control ${this.dispatchToken} ${correlation.runId} ${sourceHash(text)}`);
@@ -742,7 +782,8 @@ class RpcPiSession implements PiSession {
     this.running = true;
     this.watchActiveProcess();
     try {
-      const disposition = await this.sendChecked({ type: "prompt", message: text, images });
+      const disposition = await this.sendChecked({ type: "prompt", message: text, images },check);
+      if(check&&disposition!=='started')throw Error('Host test input start unconfirmed');
       // A handled command owns no run. Never settle a run started by an input hook.
       if (disposition === "handled" && !(await this.client.getState()).isStreaming) {
         this.stopWatching();
@@ -775,18 +816,21 @@ class RpcPiSession implements PiSession {
   }
 
   /** Consume public RPC disposition; failed responses reject in Pi itself. */
-  private async sendChecked(command: { type: "prompt" | "steer" | "follow_up"; message: string; images?: ImageInput[] }): Promise<"started" | "queued" | "handled"> {
+  private async sendChecked(command: { type: "prompt" | "steer" | "follow_up"; message: string; images?: ImageInput[] },check?:()=>void): Promise<"started" | "queued" | "handled"> {
+    if(this.testClearPending)throw new DeliveryCancelledError('Native input cleanup unconfirmed');
     if(this.allowedModels||this.providerOnly){
       if(/^\/model(?:\s|$)/.test(command.message.trim()))throw new Error('Change models when the current turn has finished');
       const state=await this.client.getState();
       if(!this.modelAllowed(state.model?.provider,state.model?.id))throw new Error('Current Pi model is not allowed; select an approved model before sending');
     }
+    check?.();
     if (command.type === "steer") return this.client.steer(command.message, command.images);
     if (command.type === "follow_up") return this.client.followUp(command.message, command.images);
     return this.client.prompt(command.message, command.images);
   }
 
   async abort(): Promise<void> {
+    this.preparingTest=undefined;
     await this.client.abort();
   }
 

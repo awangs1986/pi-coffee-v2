@@ -8,6 +8,7 @@ export interface DesktopAuthority {
  /** Older grants are for testing only. SSHME must supply its own turn grant. */
  purpose?:DesktopBinding['target']['purpose'];
  nativeDesktop?:true;
+ platform?:'windows'|'linux'|'macos';
  runnerRoot:string;
  grantId:string;
  mode:Mode;
@@ -20,11 +21,12 @@ export interface DesktopAuthority {
 export type DesktopWithdrawal={confirmed:boolean;display?:'not_requested'|'unconfirmed'|'returned'|'failed';displayReturned?:boolean;revision?:number;operationId?:string;outcome:'none'|'verified'|'delivered'|'refused'|'effect_unknown'};
 export type WithdrawalListener=(binding:DesktopBinding,notice:DesktopWithdrawal)=>void;
 export type ManagedProvider=DesktopProvider & {
- /** Present only after Host startup has verified the external Windows package. */
- delivery?:{release:string;windowsPackageVersion:string};
+ /** Present only after Host startup has verified the selected external delivery. */
+ delivery?:{release:string;windowsPackageVersion?:string};
  /** A configured candidate is selected once at channel registration, before discovery. */
  forTask?:(scope:string,task:string)=>ManagedProvider|undefined;
  viewOnly?:boolean;
+ targetPlatforms?:ReadonlySet<string>;
  /** An independent domain. Old Providers accept only testing and personal. */
  savedWindows?:boolean;
  retire?:()=>Promise<{ready:boolean;reason?:string}>;

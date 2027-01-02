@@ -1,0 +1,60 @@
+#!/usr/bin/env node
+import {constants} from 'node:fs';
+import {open} from 'node:fs/promises';
+import {isAbsolute} from 'node:path';
+
+// A trusted scheduler can point this local client at the existing private
+// inventory credential. No token in the Rust environment, policy or argv.
+async function inventoryToken(){
+  const path=process.env.PI_COFFEE_BACKUP_INVENTORY_TOKEN_FILE;
+  if(!path||!isAbsolute(path))return;
+  const file=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  try{
+    const info=await file.stat();
+    if(!info.isFile()||info.uid!==process.getuid()||info.nlink!==1||info.mode&0o077||info.size>8192)throw Error();
+    const token=(await file.readFile('utf8')).trim();
+    if(!token||/[\r\n]/.test(token))throw Error();
+    return token;
+  }finally{await file.close();}
+}
+
+// Installed for the authorized local service. Never accept credentials,
+// hostnames, account identities or source paths from the request.
+async function main([command,action,flag,value,...rest]) {
+  const administrator=process.env.PI_COFFEE_BACKUP_ADMIN?.trim();
+  if(!administrator||!/^[a-z0-9][a-z0-9._-]{0,39}$/.test(administrator)||administrator.includes('..'))throw Error();
+  const token=process.env.PI_COFFEE_HOST_TOKEN||(command==='backup-source'&&['describe','export','status','release'].includes(action)?await inventoryToken():undefined);
+  const port=process.env.PI_COFFEE_HOST_PORT??'8788';
+  const manual=command==='backup';
+  if(!manual&&command!=='backup-source'||rest.length||!token||!/^\d{1,5}$/.test(port))throw Error();
+  if(manual&&!['run','status'].includes(action))throw Error();
+  const input={action};
+  if((manual?action==='run':['export','restore-preview','restore-confirm'].includes(action))&&flag==='--request'&&value){
+    const file=await open(value,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+    try{
+      const info=await file.stat();
+      if(!info.isFile()||info.size>1024*1024||info.uid!==process.getuid()||info.mode&0o022)throw Error();
+      const request=JSON.parse(await file.readFile('utf8'));
+      if(manual){
+        if(request.schemaVersion!==1||Object.keys(request).length!==3||!request.selection||!request.operationId)throw Error();
+        input.operationId=request.operationId;
+        input.selection=request.selection;
+      }else input.request=request;
+    }finally{await file.close();}
+  }else if(['status','release','restore-status'].includes(action)&&flag==='--operation-id'&&value){
+    input.operationId=value;
+  }else if(action!=='describe'||flag!==undefined)throw Error();
+  if(manual)input.action='plugin-'+action;
+  const response=await fetch('http://127.0.0.1:'+port+'/api/'+command,{
+    method:'POST',redirect:'error',body:JSON.stringify(input),
+    headers:{'content-type':'application/json',authorization:'Bearer '+token,
+      'x-pi-coffee-user':administrator,'x-pi-coffee-actor':administrator},
+  });
+  const result=await response.json();
+  if(!response.ok)process.exitCode=1;
+  console.log(JSON.stringify(result));
+}
+main(process.argv.slice(2)).catch(()=>{
+  console.error('Source unavailable. Query the original operation ID.');
+  process.exitCode=1;
+});

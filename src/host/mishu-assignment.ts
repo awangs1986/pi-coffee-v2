@@ -86,6 +86,29 @@ export class MishuAssignments {
         CREATE TABLE IF NOT EXISTS assignment_goals (
           id TEXT PRIMARY KEY REFERENCES assignments(id), title TEXT NOT NULL, mode TEXT
         );
+        -- Host is the only writer. Triggers run in the originating SQLite statement's
+        -- transaction, including restart recovery and scope revocation; rollback removes both.
+        -- No new scheduler, copied prompt/report, or backfilled historical timestamps.
+        CREATE TABLE IF NOT EXISTS assignment_steps (
+          seq INTEGER PRIMARY KEY, assignmentId TEXT NOT NULL REFERENCES assignments(id) ON DELETE CASCADE,
+          at TEXT NOT NULL, state TEXT NOT NULL, verifiedRun INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS assignment_steps_recent ON assignment_steps(assignmentId,seq DESC);
+        CREATE TRIGGER IF NOT EXISTS mishu_assignment_began AFTER INSERT ON assignments BEGIN
+          INSERT INTO assignment_steps(assignmentId,at,state,verifiedRun)
+          VALUES(NEW.id,NEW.createdAt,NEW.state,NEW.nativeRunId IS NOT NULL);
+        END;
+        CREATE TRIGGER IF NOT EXISTS mishu_assignment_moved AFTER UPDATE OF state,nativeRunId ON assignments
+        WHEN OLD.state IS NOT NEW.state OR OLD.nativeRunId IS NOT NEW.nativeRunId BEGIN
+          INSERT INTO assignment_steps(assignmentId,at,state,verifiedRun)
+          VALUES(NEW.id,strftime('%Y-%m-%dT%H:%M:%fZ','now'),NEW.state,NEW.nativeRunId IS NOT NULL);
+          DELETE FROM assignment_steps WHERE assignmentId=NEW.id AND seq<=(
+            SELECT seq FROM assignment_steps WHERE assignmentId=NEW.id ORDER BY seq DESC LIMIT 1 OFFSET 128);
+        END;
+        CREATE TABLE IF NOT EXISTS project_outcomes (
+          id TEXT PRIMARY KEY REFERENCES assignments(id) ON DELETE CASCADE,
+          message TEXT, outcome TEXT
+        );
         -- Host queue recovery never auto-sends. No in-memory execution lease
         -- survives restart. Inspect accepted activity separately below.
         UPDATE assignments SET state=CASE WHEN state IN ('reserved','queued') THEN 'held' ELSE 'uncertain' END
@@ -133,6 +156,7 @@ export class MishuAssignments {
       // Another target may proceed while this one waits for the user.
       const pending = db.prepare(`SELECT 1 FROM assignments WHERE targetId=? AND liveRevision=?
         AND state IN ('reserved','queued') LIMIT 1`).get(target.id, auth.revision);
+      if (db.prepare('SELECT 1 FROM assignments WHERE sourceId=? AND requestId=?').get(source.id,auth.requestId)) return false;
       if (pending || this.concurrent(target.id) || this.inquiryActive(target.id) || !this.enabled()) return false;
       db.prepare(`INSERT INTO assignments
         (id,sourceId,sourceBinding,requestId,original,targetId,targetBinding,revision,liveRevision,membershipEpoch,work,state,createdAt,engine)
@@ -193,6 +217,67 @@ export class MishuAssignments {
       sourceId=? AND sourceBinding=? AND targetId=? AND targetBinding=? AND membershipEpoch=? AND liveRevision=?
       ORDER BY rowid DESC LIMIT 1`).get(source.id,source.binding,target.id,target.binding,target.epoch ?? 0,revision);
     if (row) return {id:String(row.id),state:String(row.state),pending:['reserved','queued','held'].includes(String(row.state))};
+  }
+
+  observeProject(targetId:string,event:any) {
+    const id=this.registry?.get(targetId)?.soleCommand;
+    if(!id || !isRosterDispatch(id) || !event || !this.database)return;
+    const row=this.get(id);
+    if(!row || !row.requestId.startsWith('project-') || row.targetId!==targetId || !row.liveRevision ||
+      !['delivering','accepted','running'].includes(row.state))return;
+    const answer=event.type==='message_completed' && event.text?.trim() ? event.id :
+      event.type==='message_end' && event.message?.role==='assistant' &&
+      !['error','aborted','toolUse'].includes(event.message.stopReason)
+        ? event.id??event.message.timestamp : undefined;
+    // Codex emits a progress message, then stopReason=error, then a
+    // status-less agent_settled. Never promote that progress to a result.
+    const stop=event.type==='message_end' && event.message?.role==='assistant' ? event.message.stopReason : undefined;
+    const outcome=stop==='error' ? 'failed' :
+      stop==='aborted'||event.type==='run_interrupted' || event.aborted ? 'uncertain' :
+      ['run_completed','agent_settled'].includes(event.type) ?
+        event.status==='failed'?'failed':event.status==='completed'||event.type==='agent_settled'&&!event.status?'finished':'uncertain'
+        : event.type==='native_request'?'waiting':undefined;
+    if(!outcome && !validRun(String(answer??'')))return;
+    this.write(db=>{
+      db.prepare(`INSERT INTO project_outcomes(id,message,outcome) VALUES(?,?,?)
+        ON CONFLICT(id) DO UPDATE SET message=coalesce(excluded.message,message),outcome=coalesce(excluded.outcome,outcome)
+        WHERE outcome IS NULL OR outcome='waiting'`).run(id,outcome?null:String(answer),outcome??null);
+    });
+  }
+
+  // Never infer a project receipt from a later command to the same target.
+  async handoffEvidence(task:Conversation,runId:string){
+    const native=task.nativeBinding?.id??task.id;
+    const result=await this.registry?.readRunEvidence(task.id,runId).catch(()=>undefined);
+    if(!result?.supported||result.freshness!=='current'||result.runId!==runId||
+       !result.binding?.startsWith((task.engine??'pi')+':'+native+':'))return [];
+    return result.entries?.slice(-32)??[];
+  }
+
+  async projectReceipt(auth:Authorization & {work:string}){
+    const db=this.store.assignmentStorage();
+    if(!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='assignments' AND type='table'").get())return;
+    const raw=db.prepare('SELECT * FROM assignments WHERE sourceId=? AND requestId=?')
+      .get(auth.source.id,auth.requestId) as unknown as Receipt|undefined;
+    if(!raw)return;
+    if(raw.sourceBinding!==auth.source.binding || raw.targetId!==auth.target.id || raw.targetBinding!==auth.target.binding ||
+        raw.membershipEpoch!==(auth.target.epoch??0) || raw.liveRevision!==auth.revision ||
+        raw.work!==auth.work || raw.original!==auth.original)throw Error('Assignment changed');
+    const row=this.write(()=>this.get(raw.id)!);
+    if(!row.nativeRunId && ['accepted','running','settled','uncertain','delivering'].includes(row.state))
+      await this.reconcile(row,auth.target).catch(()=>undefined);
+    const current=this.get(raw.id)!;
+    if(current.liveRevision!==auth.revision)throw Error('Assignment retired');
+    const state=this.summary(raw.id).state;
+    const evidence=db.prepare('SELECT * FROM project_outcomes WHERE id=?').get(current.id);
+    const steps=db.prepare('SELECT * FROM assignment_steps WHERE assignmentId=? ORDER BY seq DESC LIMIT 24')
+      .all(current.id).reverse().map(s=>({key:String(s.seq),at:Date.parse(String(s.at)),
+        kind:!s.verifiedRun&&['accepted','running','settled'].includes(String(s.state))?'uncertain':String(s.state)}));
+    const result=evidence?.message && current.nativeRunId && state==='settled'
+      ? '/api/conversations/'+encodeURIComponent(auth.target.id)+'/commands?requestId='+encodeURIComponent(current.id) : undefined;
+    return {assignment:current.id,nativeRunId:current.nativeRunId,steps,result,
+      outcome:evidence?.outcome, message:evidence?.message,
+      state:!current.nativeRunId && ['accepted','running','settled'].includes(state)?'uncertain':state};
   }
 
   async inspect(auth: Authorization, action: 'revoke'|'receipt', withdrawal?:string|null) {

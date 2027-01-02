@@ -455,6 +455,7 @@
           <span aria-live="polite"></span>
           <button type="button" class="btn" id="mishu-next" data-i18n="ui.next-page">下一页</button>
         </nav>
+        <div class="mishu-projects" hidden></div>
         <div class="mishu-wechat"></div>
         <div class="mishu-setup-footer">
           <button type="button" class="btn" id="mishu-roster-cancel" data-i18n="ui.cancel">取消</button>
@@ -609,7 +610,7 @@
         <div class="runner-fields">
           <label class="runner-wide" data-i18n-text="ui.assistance-request">协助要求<textarea id="sshme-request" rows="2" required maxlength="65536" placeholder="想让我在这台电脑上做什么？" data-i18n-placeholder="ui.what-should-i-do-on-this-computer"></textarea></label>
           <label class="runner-wide" id="sshme-duration-field" hidden data-i18n-text="ui.assistance-scope">协助范围<select id="sshme-duration">
-            <option value="session" data-i18n="ui.ongoing-assistance-the-current-conversation-in-this-page-unt">连续协助 · 本页当前对话，直到结束协助</option>
+            <option value="session" data-i18n="ui.ongoing-assistance-the-current-conversation-in-this-page-unt">连续协助 · 仅当前对话，直到结束协助</option>
             <option value="once" data-i18n="ui.this-request-only">仅本次请求</option>
           </select></label>
           <label class="runner-wide" id="sshme-borrow-field" hidden data-i18n-text="ui.borrow-my-computer-for-this-project-test-only-do-not-change"><input type="checkbox" id="sshme-borrow" />仅本次项目测试借用我的电脑，不更改默认测试机</label>
@@ -637,8 +638,7 @@
     </dialog>
     <dialog id="runners-dialog" class="runners-dialog" aria-labelledby="runners-title">
       <div class="runner-heading"><h2 id="runners-title" data-i18n="ui.configure-test-server">配置测试服务器</h2><button id="runners-close" type="button" class="icon-btn" aria-label="关闭测试服务器配置" data-i18n-aria-label="ui.close-test-server-configuration">✕</button></div>
-      <p class="runner-help" data-i18n="ui.work-tasks-under-this-account-share-this-windows-computer-us">当前账号的 Work 任务共用这台 Windows 电脑，需要 Linux 时可使用其 WSL。Agent 按需调用远程工具，普通问答不会连接，Chat 不使用此配置。</p>
-      <p class="runner-help">在 Work 中可直接说明要在哪台电脑上测试。</p>
+      <p class="runner-help" data-i18n="ui.work-tasks-under-this-account-share-this-windows-computer-us">这是本账号的专用测试机。Windows 电脑也可使用 WSL。在 Work 中可直接说明要在哪台电脑上测试。普通问答不会连接，Chat 不使用此配置。</p>
       <div id="runners-list" class="runners-list"></div>
       <form id="runner-form" autocomplete="off">
         <h3 id="runner-form-title" data-i18n="ui.windows-computer">Windows 电脑</h3>
@@ -648,7 +648,7 @@
           <label data-i18n-text="ui.port">端口<input id="runner-port" type="number" min="1" max="65535" value="22" required /></label>
           <label data-i18n-text="ui.username">用户名<input id="runner-username" required maxlength="64" autocomplete="off" /></label>
           <label data-i18n-text="ui.password">密码<input id="runner-password" type="password" maxlength="4096" autocomplete="new-password" placeholder="留空使用 VM 的 SSH 密钥"  data-i18n-placeholder="ui.leave-blank-to-use-the-vms-ssh-key"/></label>
-          <label class="runner-wide" data-i18n-text="ui.windows-working-directory-optional">Windows 工作目录（可选）<input id="runner-workdir" maxlength="1024" placeholder="例如 C:/coffee；WSL 可通过 /mnt/c/coffee 访问"  data-i18n-placeholder="ui.for-example-c-coffee-access-via-mnt-c-coffee-in-wsl"/></label>
+          <label class="runner-wide" data-i18n-text="ui.windows-working-directory-optional">工作目录（可选）<input id="runner-workdir" maxlength="1024" placeholder="例如 C:/coffee；WSL 可通过 /mnt/c/coffee 访问"  data-i18n-placeholder="ui.for-example-c-coffee-access-via-mnt-c-coffee-in-wsl"/></label>
         </div>
         <p class="runner-help" data-i18n="ui.enter-a-dedicated-test-machine-once-saved-work-can-run-tests">请填写专用测试机。保存后，Work 可在该机运行测试、操作桌面及清理测试数据。清除配置即可停止使用。</p>
         <div class="runner-form-foot"><label class="runner-check" data-i18n-text="ui.clear-saved-password-and-use-ssh-keys"><input id="runner-clear-password" type="checkbox" />清除已存密码，使用 SSH 密钥</label><div class="runner-actions"><button id="runner-save" class="btn small primary" type="submit" data-i18n="ui.save">保存</button></div></div>

@@ -10,6 +10,7 @@ printf '{"releaseRoot":"%s/packages","activePublic":"%s/unused","stateDir":"%s/s
 marker(){ printf '%s %s\n' "$post_key" "$(sha256sum "$log/$1.log" | cut -d' ' -f1)"; }
 step(){
   local label="$1" code
+  [[ " ${post_checks:?missing verified post plan} " == *" $label "* ]] || return 0
   shift
   if [[ -f "$log/$label.ok" ]];then
     [[ -s "$log/$label.log" && $(cat "$log/$label.ok") == "$(marker "$label")" ]] || { echo "stale evidence $label";exit 1; }

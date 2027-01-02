@@ -421,7 +421,7 @@
   <message id="ui.next-page">次のページ</message>
   <message id="ui.no">いいえ</message>
   <message id="ui.ok">OK</message>
-  <message id="ui.ongoing-assistance-the-current-conversation-in-this-page-unt">継続アシスト・終了するまでこのページの現在の会話に適用</message>
+  <message id="ui.ongoing-assistance-the-current-conversation-in-this-page-unt">継続サポート · 終了するまでこの会話のみ</message>
   <message id="ui.ongoing-goal">進行中の目標・</message>
   <message id="ui.ongoing-goal-2">進行中の目標</message>
   <message id="ui.ongoing-remote-assistance">リモートアシスト中</message>
@@ -543,9 +543,9 @@
   <message id="ui.view-repository-changes">リポジトリの変更を表示</message>
   <message id="ui.what-should-i-do-on-this-computer">この PC で何をしますか？</message>
   <message id="ui.windows-computer">Windows PC</message>
-  <message id="ui.windows-working-directory-optional">Windows の作業ディレクトリ（任意）</message>
+  <message id="ui.windows-working-directory-optional">作業ディレクトリ（任意）</message>
   <message id="ui.work-gitea-project">Work・Gitea プロジェクト</message>
-  <message id="ui.work-tasks-under-this-account-share-this-windows-computer-us">このアカウントの Work タスクはこの Windows PC を共有します。Linux が必要な場合は WSL を使用できます。Agent は必要に応じてリモートツールを呼び出します。通常の質疑応答では接続せず、Chat はこの設定を使用しません。</message>
+  <message id="ui.work-tasks-under-this-account-share-this-windows-computer-us">このアカウント専用のテスト機です。Windows では WSL も利用できます。Work で別のテスト機を指定できます。通常の質問では接続しません。Chat はこの設定を使用しません。</message>
   <message id="ui.workbench">ワークベンチ</message>
   <message id="ui.workbench-settings">ワークベンチ設定</message>
   <message id="ui.workbench-settings-and-shortcuts">ワークベンチ設定とショートカット</message>

@@ -187,7 +187,7 @@ export async function reclaimPersonalDevice(roots:string[],writers:HostWriterRoo
   });
 }
 
-export async function reconcilePersonalVolume(roots:string[],writers:HostWriterRoots,automatic?:(proof:string)=>Promise<void>){
+export async function reconcilePersonalVolume(roots:string[],writers:HostWriterRoots,automatic?:Pick<HostHandoff,'confirm'|'assertConnected'>){
   if(process.platform!=='linux'||!writers.personal||writers.device||writers.managed||writers.ordinary||
       !roots.includes(writers.backup)||roots.some(path=>canonicalRoot(path)!==path))throw refuseReclaim();
   const canonical=[...new Set(roots)].sort();
@@ -213,6 +213,9 @@ export async function acquireHostData(roots: string[], registry: string, writers
     const canonical = roots.map(canonicalRoot);
     const mapped=Boolean(writers?.personal&&(stat(deviceRecord(writers.backup))||stat(volumeRecord(writers.backup,1))));
     const wanted = claims(canonical,!mapped);
+    const project = canonical[roots.indexOf(registry)];
+    const registryLease = project && sha(project) + '.lock';
+    let priorRegistry = false;
     const owners = new Map<string, Receipt>();
     const previous: (Receipt | null)[] = [];
     const epoch = randomUUID();
@@ -235,6 +238,7 @@ export async function acquireHostData(roots: string[], registry: string, writers
         if (prior?.state === 'active') throw Error('Parent Host requires separate handoff');
         continue;
       }
+      if (prior && basename(file) === registryLease) priorRegistry = true;
       previous.push(prior);
       owners.set(record, {schema: 1, dev, ino, epoch, state: 'active'});
     }
@@ -258,6 +262,12 @@ export async function acquireHostData(roots: string[], registry: string, writers
       writers?.personal&&await exists(deviceRecord(writers.backup)))throw refuseReclaim();
     const assertHeld = () => {
       acquired.forEach(lease => lease.assertHeld());
+      // On a personal Host, the lease can survive detaching the projects
+      // directory. Do not let Workspaces.loadState create an empty replacement.
+      // Fresh allocations and ordinary-profile restore enrollment are distinct.
+      if (writers?.personal && priorRegistry && !stat(project)?.isDirectory()) {
+        throw Error('Host project registry unavailable');
+      }
       if (roots.some((root, index) => canonicalRoot(root) !== canonical[index])) {
         throw Error('Host data roots changed during ownership');
       }

@@ -1,15 +1,18 @@
 import {renderGiteaBackup} from './gitea-backup.js';
+import {randomId} from './ids.js';
 import {renderPersonalCollections} from './personal-recovery.js';
 import {renderBackupRetention} from './backup-retention.js';
 import {renderAccountRecoveryControls} from './account-recovery.js';
 import {renderRestoreControls} from './restore.js';
 /** Scoped protection status. Checkpoints and repository backups are distinct. */
 import {renderBackupSchedule} from './backup-schedule.js';
-export function initBackupControls({context,onOpen=()=>{},request=async(body,signal)=>{
- const response=await fetch('/api/backup',{method:body?'POST':'GET',headers:{'content-type':'application/json'},...(body?{body:JSON.stringify(body)}:{}),signal});
+export function initBackupControls({context,onOpen=()=>{},request:send=async(body,signal,owner)=>{
+ const response=await fetch('/api/backup',{method:body?'POST':'GET',headers:{'content-type':'application/json',
+  'x-coffee-expected-scope':encodeURIComponent(owner??'')},...(body?{body:JSON.stringify(body)}:{}),signal});
  const data=await response.json();if(!response.ok)throw Error(data.error||'备份状态读取失败');return data;
 }}){
  let dialog=null,controller=null,scope=null,generation=0;
+ let lastManual;
  function close(){generation++;controller?.abort();controller=null;dialog?.remove();dialog=null;}
  async function open(){
   close();onOpen();const owner=context()?.user,epoch=++generation;controller=new AbortController();const active=controller;
@@ -23,10 +26,121 @@ export function initBackupControls({context,onOpen=()=>{},request=async(body,sig
   modal.append(title,help,account,refresh,done,output);document.body.append(modal);modal.addEventListener('cancel',event=>{event.preventDefault();close();});
   if(typeof modal.showModal==='function')modal.showModal();else modal.setAttribute('open','');
   const current=()=>dialog===modal&&generation===epoch&&context()?.user===owner;
+  // The selected backup scope may differ from the administrator's login.
+  const request=(body,signal)=>send(body,signal,owner);
   async function read(body){
    refresh.disabled=true;
    try{const data=await request(body,active.signal);if(!current()){if(dialog===modal)close();return;}
     scope=data.scope;output.replaceChildren();
+    if(data.plugin){
+     account.hidden=true;
+     const description=document.createElement('p');
+     description.textContent=data.plugin.available?'独立备份插件 · '+data.plugin.version:'独立备份插件不可用，请检查安装、配置和协议版本。';
+     output.append(description);
+     if(!data.plugin.available||!data.canManage)return;
+     const id=document.createElement('input');
+     id.setAttribute('aria-label','备份操作号');id.placeholder='备份操作号';
+     const remembered=()=>lastManual&&lastManual.owner===owner&&lastManual.scope===data.scope?lastManual:undefined;
+     id.value=remembered()?.operationId??'';
+     const lookup=document.createElement('button');lookup.textContent='按原号查询';lookup.dataset.backupLookup='';
+     const state=document.createElement('p');state.setAttribute('role','status');
+     let resumeId,finishedId=remembered()?.pending?undefined:id.value,refreshStart=()=>{};
+     const busy=value=>{id.readOnly=lookup.disabled=value;refreshStart();};
+     id.oninput=()=>{
+      resumeId=undefined;
+      state.textContent=id.value.trim()?'请先按原号查询。':'';
+      refreshStart();
+     };
+     const show=(receipt,operationId)=>{
+      if(!current()||!state.isConnected||id.value.trim()!==operationId)return;
+      resumeId=receipt.operationId===operationId&&receipt.state==='pending'&&
+       receipt.dispatch==='not_sent'&&receipt.canResume===true?operationId:undefined;
+      finishedId=receipt.operationId===operationId&&['succeeded','failed','cancelled'].includes(receipt.state)?operationId:undefined;
+      if(finishedId&&remembered()?.operationId===finishedId)lastManual.pending=false;
+      state.textContent=receipt.operationId===operationId
+        ?[operationId,receipt.state,receipt.verification,receipt.error?.code,
+          resumeId?'确认尚未派发，请选择原备份范围后按原号继续。':null,
+          Number.isSafeInteger(receipt.bytesAdded)?'实际新增 '+receipt.bytesAdded+' 字节':null,
+          receipt.gitea?'Gitea '+receipt.gitea.state:null,
+          receipt.releasePending?'封存待释放':null].filter(Boolean).join(' · ')
+        :'回执与原操作号不匹配，结果未知。';
+     };
+     lookup.onclick=async()=>{
+      const operationId=id.value.trim();
+      if(!current()||!operationId||lookup.disabled)return;
+      resumeId=finishedId=undefined;
+      busy(true);state.textContent='正在查询…';
+      try{
+       const receipt=await request({action:'plugin-status',operationId},active.signal);
+       show(receipt,operationId);
+      }catch(error){if(current())state.textContent=error.message||'结果未知，请按原号查询。';}
+      finally{busy(false);}
+     };
+     if(data.managedScopes?.length){
+      const choice=document.createElement('select');choice.setAttribute('aria-label','手动备份范围');
+      const choices=[];
+      const add=(value,label)=>{
+       const option=document.createElement('option');option.value=String(choices.length);
+       choices.push(value);option.textContent=label;choice.append(option);
+      };
+      for(const name of data.managedScopes)add({kind:'account',scope:name},'账号 · '+name);
+      if(data.managedScopes.includes(scope)){
+       choice.selectedIndex=data.managedScopes.indexOf(scope);
+       for(const task of data.tasks||[])if(['pi','codex'].includes(task.engine)){
+        add({kind:'tasks',tasks:[{scope,taskId:task.taskId}]},'任务 · '+task.taskId);
+       }
+      }
+      if(data.plugin.manualAll)add({kind:'all'},'所有受管账号及 Gitea');
+      const start=document.createElement('button');start.type='button';start.textContent='开始手动备份';start.dataset.backupRun='';
+      refreshStart=()=>{
+       const known=remembered(),entered=id.value.trim();
+       const matches=known?.selection===JSON.stringify(choices[choice.selectedIndex]);
+       start.textContent=resumeId?'按原号继续备份':'开始手动备份';
+       if(resumeId){
+        const wrongRange=known?.operationId===resumeId&&known.selection!==undefined&&!matches;
+        start.disabled=lookup.disabled||entered!==resumeId||wrongRange;
+       }else start.disabled=lookup.disabled||Boolean(entered&&entered!==finishedId||matches&&known?.pending);
+      };
+      choice.onchange=refreshStart;refreshStart();
+      start.onclick=async()=>{
+       const selection=choices[choice.selectedIndex];
+       refreshStart();
+       if(!current()||!selection||start.disabled)return;
+       if(selection.kind==='all'&&!window.confirm('全体备份会按已配置的维护策略暂停 Gitea 写入。确认当前允许执行吗？'))return;
+       const operationId=resumeId??randomId(),known=remembered();
+       // A pasted id has no local selection. Only the server can verify it.
+       if(!resumeId)lastManual={owner,scope,operationId,pending:true,selection:JSON.stringify(selection)};
+       else if(known?.operationId!==operationId)lastManual={owner,scope,operationId,pending:true};
+       else known.pending=true;
+       resumeId=finishedId=undefined;
+       id.value=operationId;
+       busy(true);state.textContent='正在提交，后续请按原号查询。';
+       try{show(await request({action:'plugin-run',operationId,selection},active.signal),operationId);}
+       catch(error){if(current()&&id.value===operationId)state.textContent=error.message==='operation_conflict'?
+        '操作号与所选范围不符，请核对原备份范围并按原号查询。':'结果未知，请保留操作号并按原号查询。';}
+       finally{busy(false);}
+      };
+      const daily=document.createElement('button');daily.type='button';daily.textContent='查看每日计划';
+      const schedule=document.createElement('div');
+      daily.onclick=async()=>{
+       const selected=choices[choice.selectedIndex];
+       const target=selected.scope??selected.tasks?.[0].scope;
+       if(!target){schedule.textContent='请选择一个受管账号查看日程。';return;}
+       daily.disabled=true;schedule.textContent='正在读取…';
+       try{
+        const result=await request({action:'plugin-schedule-status',scope:target},active.signal);
+        if(current()&&schedule.isConnected&&selected===choices[choice.selectedIndex]){
+         schedule.replaceChildren(renderBackupSchedule({schedule:result,canManage:false},{}));
+        }
+       }catch{if(current())schedule.textContent='独立备份日程暂不可用。';}
+       finally{daily.disabled=false;}
+      };
+      choice.addEventListener('change',()=>schedule.replaceChildren());
+      output.append(choice,start,daily,schedule);
+     }
+     output.append(id,lookup,state);
+     return;
+    }
     const retention=renderBackupRetention(data,{request:body=>request(body,active.signal),refresh:()=>read({action:'status',scope}),isCurrent:()=>current()&&scope===data.scope});if(retention)output.append(retention);
     const scheduled=renderBackupSchedule(data,{request:body=>request(body,active.signal),refresh:()=>read({action:'status',scope}),isCurrent:current});if(scheduled)output.append(scheduled);
     if(data.canManage&&data.managedScopes?.length){account.hidden=false;const value=scope;account.replaceChildren();for(const name of data.managedScopes){const option=document.createElement('option');option.value=name;option.textContent=name==='__legacy_default__'?'原有账号范围':name;account.append(option);}account.value=value;}

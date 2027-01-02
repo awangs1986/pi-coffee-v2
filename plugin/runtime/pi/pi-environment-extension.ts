@@ -116,15 +116,26 @@ export default async function hostEnvironment(pi: ExtensionAPI): Promise<void> {
     if(version!=='off'&&instructions===undefined)throw Error('Unsupported speech instruction profile');
     speechInstructions=instructions;
   }});
-  let pendingFacts:{hash:string;value:string}|undefined;
-  let activeFacts:string|undefined;
+  type Facts={hash:string;value:string;expiresAt?:number};
+  let pendingFacts:Facts|undefined;
+  let activeFacts:Facts|undefined;
+  function clearTestFacts(){
+    if(pendingFacts?.expiresAt!==undefined)pendingFacts=undefined;
+    if(activeFacts?.expiresAt!==undefined)activeFacts=undefined;
+  }
   let runId:string|undefined,nextDispatch:{id:string;hash:string}|undefined;
   pi.registerCommand("coffee-dispatch-control",{description:"Host private dispatch correlation",handler:async(args,ctx)=>{
     const [token,id,hash,...extra]=args.trim().split(/\s+/);
     if(!process.env.PI_COFFEE_DISPATCH_CONTROL||token!==process.env.PI_COFFEE_DISPATCH_CONTROL)throw Error('Invalid Host dispatch control');
-    if(id==='clear'&&!hash&&!extra.length){nextDispatch=undefined;pendingFacts=undefined;return;}
+    if(id==='clear'&&!hash&&!extra.length){nextDispatch=undefined;pendingFacts=undefined;clearTestFacts();return;}
     if(id==='input'&&extra.length===1&&/^[a-f0-9]{64}$/.test(hash??'')&&ctx.isIdle()){
+      pendingFacts=undefined;
       const context=JSON.parse(Buffer.from(extra[0],'base64url').toString('utf8')) as InputContext;
+      if(context.kind==='administrator-test'){
+        if(!work)throw Error('Host test input unavailable');
+        pendingFacts={hash,expiresAt:context.expiresAt,value:'<pi_coffee_input>'+inputFacts(context,'work')+'</pi_coffee_input>'};
+        return;
+      }
       const entry=registry?'work':reader?'status':!work&&process.env.PI_COFFEE_ASSIST_TOKEN?'chat':undefined;
       pendingFacts={hash,value:inputFacts(context,entry)};
       return;
@@ -178,16 +189,17 @@ export default async function hostEnvironment(pi: ExtensionAPI): Promise<void> {
   pi.on("before_agent_start",(event,ctx)=>{
     // Pi >=1.2 also invokes this hook for custom-message runs. Preserve their
     // report-only guard and dispatch identity; only real user turns reset them.
-    if(event.messageType === "custom")return;
+    if(event.messageType === "custom"){clearTestFacts();return;}
     // The private command is set only by Host after the final receipt check.
     // Remain tool-free even if an input extension transformed the prompt.
-    activeFacts=pendingFacts?.hash===createHash('sha256').update(event.prompt).digest('hex')?pendingFacts.value:undefined;
+    activeFacts=pendingFacts&&pendingFacts.hash===createHash('sha256').update(event.prompt).digest('hex')?pendingFacts:undefined;
     pendingFacts=undefined;
     reportOnly=nextDispatch?.id.startsWith("mishu-dispatch-inquiry-") === true;
     runId=nextDispatch?.hash===createHash('sha256').update(event.prompt).digest('hex')?nextDispatch.id:randomUUID();nextDispatch=undefined;
     try{pi.appendEntry('coffee-native-run',{version:1,runId,baselineId:ctx.sessionManager.getLeafId()});}catch{runId=undefined;}
   });
   pi.on("agent_settled",event=>{
+    clearTestFacts();
     activeFacts=undefined;
     if(runId){try{pi.appendEntry('coffee-native-settled',{version:1,runId,...(typeof event.aborted==='boolean'?{aborted:event.aborted}:{})});}catch{/* Missing audit remains uncertain; observation never interrupts native work. */}runId=undefined;}reportOnly=false;
   });
@@ -199,7 +211,8 @@ export default async function hostEnvironment(pi: ExtensionAPI): Promise<void> {
   });
   pi.on("before_provider_request", (event, ctx) => {
     // Provider-only metadata. Never append the entry to the Pi session.
-    const scopedPrompt=[speechInstructions,activeFacts].filter(Boolean).join('\n');
+    if(activeFacts?.expiresAt!==undefined&&Date.now()>=activeFacts.expiresAt)activeFacts=undefined;
+    const scopedPrompt=[speechInstructions,activeFacts?.value].filter(Boolean).join('\n');
     const safe=restrictProviderTools(event.payload,registry&&ready()?[]:coffeeNames);
     if(reportOnly && record(safe)) {
       const payload={...safe};
@@ -211,7 +224,7 @@ export default async function hostEnvironment(pi: ExtensionAPI): Promise<void> {
     const base=withHostEnvironment(safe,ctx.model?.api);
     const payload=workPolicy?withHostEnvironment(base,ctx.model?.api,workPolicy):base;
     const scoped=accountGuidance?withHostEnvironment(payload,ctx.model?.api,accountGuidance):payload;const voice=speechInstructions?withHostEnvironment(scoped,ctx.model?.api,speechInstructions):scoped;
-    return activeFacts?withHostEnvironment(voice,ctx.model?.api,activeFacts):voice;
+    return activeFacts?withHostEnvironment(voice,ctx.model?.api,activeFacts.value):voice;
   });
   if(names.length){
     // Register with the optional Harness before it selects the Chat tool table.

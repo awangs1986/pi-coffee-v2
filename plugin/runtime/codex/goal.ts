@@ -20,9 +20,10 @@ async function readGoal(server:CodexAppServer,threadId:string) {
   return codexGoal(read?.goal);
 }
 
-export async function goalCapability(server:CodexAppServer,threadId:string):Promise<GoalCapability> {
+export async function goalCapability(server:CodexAppServer,threadId:string,check:'new-goal'|'idle'='new-goal'):Promise<GoalCapability> {
   try {
-    return await readGoal(server,threadId) ? 'conflict' : 'goal';
+    const goal=await readGoal(server,threadId);
+    return goal&&(check==='new-goal'||goal.status==='active') ? 'conflict' : 'goal';
   } catch (error) {
     // Only a method-not-found response to the read-only probe proves absence.
     return error instanceof UnsupportedRpcMethod ? 'single' : 'unavailable';

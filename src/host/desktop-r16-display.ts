@@ -50,6 +50,14 @@ $s | Add-Member -NotePropertyName Client -NotePropertyValue $client
 [Console]::WriteLine(($s | ConvertTo-Json -Compress))`,true);
 }
 
+const rdpSettings=`$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+$t=@(Get-CimInstance -Namespace 'root/CIMv2/TerminalServices' -ClassName Win32_TerminalServiceSetting)
+if($t.Count -ne 1 -or $null -eq $t[0].AllowTSConnections){exit 4}
+`;
+const rdpProbe=windowsLauncher(rdpSettings+`if($t[0].AllowTSConnections -eq 1){'enabled'}elseif($t[0].AllowTSConnections -eq 0){'disabled'}else{exit 4}`,true);
+export function isR16RdpCommand(command:string){return command===rdpProbe;}
+
 type Sample=Awaited<ReturnType<DisplayPolicy['probe']>>;
 const unavailable=()=>Error('display_unavailable');
 const digest=(s:unknown)=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s);
@@ -75,10 +83,22 @@ function sample({code,stdout}:{code:number;stdout:string}):Sample{
 // Only a confirmed return frees a managed display for another task. An
 // already active Windows desktop needs neither a reservation nor a client.
 const reservations=new Set<string>();
+function nativeSample({code,stdout}:{code:number;stdout:string}):Sample{
+ if(code!==0||stdout.length>2048)throw unavailable();
+ const row=JSON.parse(stdout);
+ if(row?.state==='vacant')return {state:'vacant'};
+ if(row?.state==='unavailable'||!digest(row?.instance)||typeof row.locked!=='boolean')
+  return {state:'unavailable'};
+ if(row.state==='disconnected'&&row.client===null)
+  return {state:row.state,instance:row.instance,locked:row.locked};
+ if(typeof row.client!=='string'||!row.client.trim()||row.client.length>64||
+    row.state!==(row.locked?'locked':'active'))return {state:'unavailable'};
+ return {state:row.state,instance:row.instance,locked:row.locked,client:row.client};
+}
 type Transport=ReturnType<typeof r16Transport>;
 type Probe=Awaited<ReturnType<Transport['reserveDisplayProbe']>>;
 export async function registeredR16Display(file:string,runtimeRoot:string|undefined,binding:DesktopBinding,
- grant:DesktopAuthority,transport:Transport,api:Pick<typeof import('@pi-coffee/desktop-provider'),'freeRdpConnector'>
+ grant:DesktopAuthority,transport:Transport,api:Pick<typeof import('@pi-coffee/desktop-provider'),'freeRdpConnector'>,native=false
 ):Promise<DisplayPolicy|undefined>{
  if(!file||binding.target.purpose!=='testing'||(grant.purpose??'testing')!=='testing')return;
  const target=await registeredDisplayTarget(file,binding,grant);
@@ -88,6 +108,8 @@ export async function registeredR16Display(file:string,runtimeRoot:string|undefi
  const {grantId,mode}=grant;
  let owned:string|undefined,instance:string|undefined,last:Sample|undefined,leaseMode:ChannelRequest['context']['mode'];
  let returning:{read:Probe['read'];deadline:AbortSignal;signal?:AbortSignal}|undefined;
+ let nativeCommand:string|undefined,original:Sample|undefined;
+ const decode=native?nativeSample:sample;
  const live=async(signal:AbortSignal)=>{
   if(signal.aborted||!await authorized()||await resolveAuthorizedWindowsTurn(binding)!==grant||
      grant.grantId!==grantId||grant.mode!==mode||signal.aborted||reservations.has(key)&&!owned)throw unavailable();
@@ -96,10 +118,29 @@ export async function registeredR16Display(file:string,runtimeRoot:string|undefi
   if(signal.aborted||c.scope!==scope||c.task!==task||c.generation!==generation||
      c.target.domain!=='testing'||c.target.revision!==revision)throw unavailable();
  };
+ const settings=async(request:ChannelRequest,command:string)=>{
+  check(request);
+  await live(request.signal);
+  if(!last||!['locked','disconnected','vacant'].includes(last.state)||owned)throw unavailable();
+  const result=await transport.execute(command,undefined,request);
+  await live(request.signal);
+  return result;
+ };
+ const rdp=native?{
+  async probe(request:ChannelRequest){
+   const result=await settings(request,rdpProbe);
+   const state=result.stdout.trim();
+   return result.code===0&&(state==='enabled'||state==='disabled')?state:'unknown';
+  },
+ }:undefined;
  return {
-  allowLogin:d.allowLogin,allowReconnect:d.allowReconnect,
-  async probe(request){
+  allowLogin:d.allowLogin,allowReconnect:d.allowReconnect,...(rdp?{rdp}:{}),
+  async probe(request:ChannelRequest&{command?:string}){
    check(request);
+   if(native){
+    if(!request.command||nativeCommand&&nativeCommand!==request.command)throw unavailable();
+    nativeCommand=request.command;
+   }
    const {signal}=request;
    if(returning){
     // R16 calls close() first, then probes with a separate 12s deadline.
@@ -107,17 +148,19 @@ export async function registeredR16Display(file:string,runtimeRoot:string|undefi
     const saved=returning;
     saved.signal??=signal;
     if(saved.signal!==signal||saved.deadline.aborted||request.context.mode!==leaseMode)throw unavailable();
-    const result=sample(await saved.read(AbortSignal.any([signal,saved.deadline])));
+    const result=decode(await saved.read(AbortSignal.any([signal,saved.deadline])));
     if(result.client&&result.client!==owned&&result.client!=='console')return {state:'taken-over'};
-    if(result.instance&&instance===result.instance&&result.locked===true&&
-       ['disconnected','locked'].includes(result.state)){
+    if(result.instance&&instance===result.instance&&(
+       result.locked===true&&['disconnected','locked'].includes(result.state)||
+       native&&original?.state==='disconnected'&&original.locked===false&&
+       result.state==='disconnected'&&result.locked===false)){
      returning=undefined;owned=undefined;reservations.delete(key);
     }
     return result;
    }
    last=undefined;
    await live(signal);
-   const result=sample(await transport.execute(r16DisplayCommand(),undefined,request));
+   const result=decode(await transport.execute(nativeCommand??r16DisplayCommand(),undefined,request));
    await live(signal);
    if(owned&&result.state==='active'){
     if(result.client!==owned)return {state:'taken-over'};
@@ -134,10 +177,11 @@ export async function registeredR16Display(file:string,runtimeRoot:string|undefi
       (newLogin?!d.allowLogin||last.state!=='vacant':!d.allowReconnect||!['locked','disconnected'].includes(last.state)))
     throw unavailable();
    const previous=last;
-   const fixed=await transport.reserveDisplayProbe(request);
+   const fixed=await transport.reserveDisplayProbe(request,nativeCommand);
    await live(signal);
    if(last!==previous||fixed.host!==target.host||fixed.port!==target.port||fixed.username!==target.user||reservations.has(key))
     throw unavailable();
+   original=previous;
    instance=previous.instance;
    leaseMode=request.context.mode;
    const start=api.freeRdpConnector({host:fixed.address,user:target.user,domain:d.domain,

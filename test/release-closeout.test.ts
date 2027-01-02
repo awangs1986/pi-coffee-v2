@@ -53,3 +53,21 @@ it('does not seal, reinstall or re-verify when remote CI is no longer eligible',
   status:'BLOCKED',invalidated:['remote'],deployment:'unchecked',reused:false});
  expect(modes).toEqual(['status','status']);
 });
+
+it('reports completed and reused checks and the next boundary without a write during status or resume',async()=>{
+ const modes:string[]=[];
+ const read=async({mode}:any)=>{
+  modes.push(mode);
+  return {status:'VERIFIED',commit:target.commit,version:target.version,
+   recordSha256:'1'.repeat(64),combinationSha256:'2'.repeat(64),checks:[
+    {name:'build',status:'passed',mode:'executed'},
+    {name:'goalplus-workspace',status:'passed',mode:'reused'},
+    {name:'stage-host',status:'passed'}
+   ]};
+ };
+ const prior=await closeout(plan,'status',read);
+ const same=await closeout({...plan,prior},'resume',read);
+ expect(same).toMatchObject({status:'VERIFIED',reused:true,deployment:'unchecked',progress:{
+  completed:['build','goalplus-workspace','stage-host'],reused:['goalplus-workspace'],next:'promotion_and_seal'}});
+ expect(modes).toEqual(['status','status']);
+});

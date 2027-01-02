@@ -3,7 +3,8 @@ import {once} from 'node:events';
 import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {expect,it} from 'vitest';
+import {expect,it,vi} from 'vitest';
+import {WriterAdmissionFence} from '../src/host/backup.js';
 import {sha256} from '../scripts/lib/artifacts.mjs';
 import {RollingController} from '../scripts/lib/rolling-controller.mjs';
 
@@ -73,6 +74,74 @@ it.runIf(process.platform==='linux')('rolls back routing, never the data written
   expect(await f.operation('down',1,'active')).toMatchObject({generation:2,status:'active'});
   expect(f.current).toEqual(f.active.parts);
   expect(await readFile(join(f.root,'conversation'),'utf8')).toBe('created after switch');
+ }finally{await f.cleanup();}
+});
+it.runIf(process.platform==='linux')('pins current backup evidence through preview, activation and authorized program rollback',async()=>{
+ const f=await fixture();
+ try{
+  let expired=false;
+  const evidence={kind:'scheduled',job:'e12088b9-8196-4ca5-a9f3-840812cbf23b',digest:'f'.repeat(64)};
+  const data={...f.policy.data,scheduledProtection:async()=>({
+   evidence,assertHeld(){if(expired)throw Error('Scheduled backup protection expired');},
+  })};
+  const ctrl=new RollingController({...f.policy,data});
+  const input={receipt:f.receipt,options:{},expectedGeneration:0,operationId:'one'};
+  expect(await ctrl.preview(input)).toMatchObject({status:'eligible',protection:evidence});
+  await ctrl.apply(input);
+  expect(await ctrl.result('one')).toMatchObject({status:'active',protection:evidence});
+  const down={...input,expectedGeneration:1,side:'active',operationId:'two'};
+  const task=join(f.root,'task.json'),fresh=JSON.stringify({id:'new-task',nativeId:'native',queued:['second']});
+  await writeFile(task,fresh);
+  expired=true;
+  expect(await ctrl.preview(down)).toMatchObject({status:'blocked',reasons:['backup_protection']});
+  await expect(ctrl.applyRollback(down,async()=>true)).rejects.toThrow('protection');
+  expect(f.current).toEqual(f.target.parts);
+  expired=false;
+  expect(await ctrl.applyRollback(down,async()=>true)).toMatchObject({status:'active',protection:evidence});
+  expect(f.current).toEqual(f.active.parts);
+  expect(await readFile(task,'utf8')).toBe(fresh);
+ }finally{await f.cleanup();}
+});
+it.runIf(process.platform==='linux')('rejects a qualified rollback with an incompatible reader before taking a writer publication lease',async()=>{
+ const f=await fixture();
+ try{
+  // Start with the newer members and data already in use. The only
+  // difference between the two sealed fixture scopes is the old reader.
+  Object.assign(f.current,structuredClone(f.target.parts));
+  const fence=new WriterAdmissionFence({writerClasses:['native'],uncoveredWriters:[],probe:async()=>({known:true,active:false})});
+  const opened=vi.spyOn(fence,'publicationLease');
+  const data={...f.policy.data,observe:()=>({...f.policy.data.observe(),format:2}),schedule:f.root,fences:[fence]};
+  const control=new RollingController({...f.policy,data});
+  const reverse=(max:number)=>{
+   const scope={
+    active:{...f.active,data:{write:1,read:[1,max],repositoryGuard:true}},
+    target:{...f.target,data:{write:2,read:[1,2],repositoryGuard:true}},
+   };
+   const receipt={...f.receipt,scope,combinationSha256:sha256(JSON.stringify(scope))};
+   return {receipt,options:{},expectedGeneration:0,side:'active',operationId:'reverse-'+max};
+  };
+  const incompatible=reverse(1);
+  expect(await control.preview(incompatible)).toMatchObject({status:'blocked',reasons:['incompatible_data_format']});
+  await expect(control.applyRollback(incompatible,async()=>true)).rejects.toThrow('Incompatible data format or rollback');
+  expect(opened).not.toHaveBeenCalled();
+  expect(f.launches).toEqual([]);
+  expect(f.current).toEqual(f.target.parts);
+  expect(await control.status()).toMatchObject({status:'baseline',generation:0});
+  expect(await control.preview(reverse(2))).toMatchObject({status:'eligible'});
+  expect(opened).toHaveBeenCalledTimes(1);
+ }finally{await f.cleanup();}
+});
+
+it.runIf(process.platform==='linux')('cannot hide a changed business writer behind a default data contract',async()=>{
+ const f=await fixture();
+ try{
+  Object.assign(f.active.parts.business,{dataReadRange:[1,2],dataWriteFormat:1});
+  Object.assign(f.target.parts.business,{dataReadRange:[1,2],dataWriteFormat:2});
+  f.receipt.combinationSha256=sha256(JSON.stringify(f.scope));
+  expect(await f.control.preview({receipt:f.receipt,options:{},expectedGeneration:0}))
+   .toMatchObject({status:'blocked',reasons:['incompatible_data_format']});
+  await expect(f.operation('silent-format')).rejects.toThrow('format');
+  expect(f.launches).toHaveLength(0);
  }finally{await f.cleanup();}
 });
 it.runIf(process.platform==='linux')('does not start a second deployment, trust VERIFIED or ignore a failed service check',async()=>{

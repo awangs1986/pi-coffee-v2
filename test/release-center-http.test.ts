@@ -213,11 +213,14 @@ it.skipIf(process.platform!=='linux')('accepts a same-origin deploy for the auth
   await writeFile(join(directory,file),JSON.stringify({version:old.version,sourceCommit:old.commit}));
  const gate=new MaintenanceGate(jobs);
  gate.publish({operationId:'initial',generation:1,scope:'host',phase:'ready',observedAt:Date.now(),deadline:Date.now()+60000});
- const operationId=randomUUID(),reverseId=randomUUID(),actions:string[]=[];
+ const operationId=randomUUID(),reverseId=randomUUID(),maintenanceId=randomUUID(),actions:string[]=[];
+ const expiresAt=Date.now()+90000,fingerprint='d'.repeat(64);
+ let canForce=false;
+ const forceId=randomUUID(),waitingId=randomUUID();
  const bridge=await listen(socketPath,async(_uid:number,envelope:any)=>{
   expect(envelope.actor).toBe('id:1');
   const {action}=envelope.request;
-  if(action==='releases')return {ok:true,webPermissions:['deploy','rollback'],observation:{
+  if(action==='releases')return {ok:true,webPermissions:['deploy','rollback','maintenance-preview','maintenance'],observation:{maintenanceKeys:['core'],lastMaintenance:maintenanceId,
    schemaVersion:1,owner:'id:1',observedAt:Date.now(),generation:0,attempts:[],roles:{host:old,web:old,browser:old,scheduler:old},
    rollbacks:[{key:'prior',receipt:{...next,status:'READY',recordSha256:'d'.repeat(64),combinationSha256:planSha256},
     preview:{...old,generation:0,combination:planSha256,status:'eligible',paths:['assets']},
@@ -226,10 +229,27 @@ it.skipIf(process.platform!=='linux')('accepts a same-origin deploy for the auth
     preview:{...next,generation:0,combination:planSha256,status:'eligible',paths:['assets']},
     checks:[{name:'http',status:'passed'}]}]}};
   actions.push(action);
+  if(action==='maintenance-preview')return {ok:true,preview:{role:'host',level:'L4',mode:'ordinary',key:'core',
+   before:old.commit,target:next.commit,scopeCount:2,busy:1,managed:3,held:1,pending:0,tasks:4,waitingLimitMs:5000,
+   rollback:false,protection:'compatible',changed:1,forceAvailable:canForce,fingerprint,expiresAt,planSha256,private:'do-not-serialize'}};
+  if(action==='maintenance'&&envelope.request.mode==='force'){
+   if(!canForce)return {ok:false,error:'forbidden'};
+   return {ok:true,operation:{operationId:forceId,action:'maintenance',mode:'force',phase:'accepted',forceAuthorized:true}};
+  }
+  if(envelope.request.operationId===waitingId){
+   const confirm=action==='force';
+   if(confirm)expect(envelope.request).toEqual({action:'force',confirmed:true,operationId:waitingId,fingerprint});
+   return {ok:true,operation:{operationId:waitingId,action:'maintenance',phase:'running',step:'task-wait',channel:'cli',
+    mode:confirm?'force':'ordinary',forceAvailable:true,forceAuthorized:confirm,fingerprint,
+    cancelMs:confirm?12:null,exitMs:confirm?19:null,rawScopes:['secret'],work:{scopes:1,busy:2}}};
+  }
+  if(envelope.request.operationId===maintenanceId)return {ok:true,operation:{operationId:maintenanceId,action:'maintenance',
+   phase:action==='maintenance'?'accepted':'succeeded',actualRoles:{host:{commit:next.commit,pid:100}},channel:'cli',
+   work:{tasks:4,busy:0,held:1,scopes:2,secret:'do-not-serialize'},waitMs:21,downtimeMs:11}};
   if(envelope.request.operationId===reverseId)return {ok:true,operation:{operationId:reverseId,action:'rollback',
-   phase:action==='rollback'?'accepted':'succeeded',version:old.version,commit:old.commit,generation:1,secret:'hidden'}};
+   phase:action==='rollback'?'accepted':'succeeded',version:old.version,commit:old.commit,generation:1,originalOperationId:operationId,secret:'hidden'}};
   return {ok:true,operation:{operationId,action:'deploy',phase:action==='deploy'?'accepted':'succeeded',
-    commit:next.commit,generation:1,secret:'do-not-serialize'}};
+    commit:next.commit,generation:1,channel:'cli',member:{id:'browser',digest:planSha256,version:next.version},rolePid:302,secret:'do-not-serialize'}};
  });
  const host=new HostServer({port:0,requireUser:true,releaseDir:directory,token:'fixture',
    factory:{create:async()=>{throw Error('unexpected');},list:async()=>[],delete:async()=>false}});
@@ -264,7 +284,7 @@ it.skipIf(process.platform!=='linux')('accepts a same-origin deploy for the auth
   expect(reply.status).toBe(202);
   expect(await reply.json()).toEqual({userScope:'gitea-1',operationId,state:'submitted'});
   const read=await fetch(endpoint+'?operationId='+operationId,{headers:{cookie,'x-coffee-expected-scope':'gitea-1'}});
-  expect(await read.json()).toEqual({userScope:'gitea-1',operationId,state:'published',generation:1,commit:next.commit});
+  expect(await read.json()).toEqual({userScope:'gitea-1',operationId,state:'published',generation:1,commit:next.commit,channel:'cli',memberDigest:planSha256});
   expect(actions).toEqual(['deploy','result']);
   const rollback=base+'/api/release-center/rollback';
   const headers={cookie,origin:'http://example.test','x-coffee-expected-scope':'gitea-1','content-type':'application/json'};
@@ -275,7 +295,46 @@ it.skipIf(process.platform!=='linux')('accepts a same-origin deploy for the auth
   expect((await submit({})).status).toBe(202);
   const receipt=await fetch(rollback+'?operationId='+reverseId,{headers});
   expect(await receipt.json()).toEqual({userScope:'gitea-1',operationId:reverseId,state:'rolled_back',
-    generation:1,version:old.version,commit:old.commit});
+    generation:1,version:old.version,commit:old.commit,originalOperationId:operationId});
   expect(actions).toEqual(['deploy','result','rollback','result']);
+  const maintenance=base+'/api/release-center/maintenance';
+  const center=await fetch(base+'/api/release-center',{headers});
+  expect(await center.json()).toMatchObject({maintenanceKeys:['core'],lastMaintenance:maintenanceId});
+  const review=await (await fetch(maintenance+'?key=core',{headers})).json();
+  expect(review).toMatchObject({preview:{mode:'ordinary',busy:1,held:1,managed:3,scopeCount:2,fingerprint,expiresAt}});
+  expect(JSON.stringify(review)).not.toContain('do-not-serialize');
+  const confirm=(change:object={},origin='http://example.test')=>fetch(maintenance,{method:'POST',headers:{...headers,origin},
+   body:JSON.stringify({operationId:maintenanceId,key:'core',planSha256,fingerprint,expiresAt,confirmed:true,...change})});
+  expect((await confirm({mode:'cancel-all'})).status).toBe(400);
+  expect((await confirm({mode:'force',scope:'all'})).status).toBe(400);
+  expect((await confirm({fingerprint:undefined})).status).toBe(400);
+  expect((await confirm({},'http://other.test')).status).toBe(403);
+  expect((await confirm()).status).toBe(202);
+  const detail=await (await fetch(maintenance+'?operationId='+maintenanceId,{headers})).json();
+  expect(detail).toMatchObject({state:'published',commit:next.commit,channel:'cli',waitMs:21,downtimeMs:11});
+  expect(JSON.stringify(detail)).not.toMatch(/pid|do-not-serialize/);
+  expect(actions.slice(4)).toEqual(['maintenance-preview','maintenance','result']);
+  expect(review.preview.forceAvailable).toBe(false);
+  expect((await confirm({mode:'force',operationId:forceId})).status).toBe(403);
+  canForce=true;
+  expect((await (await fetch(maintenance+'?key=core',{headers})).json()).preview.forceAvailable).toBe(true);
+  expect(await (await confirm({mode:'force',operationId:forceId})).json()).toMatchObject({operationId:forceId,mode:'force',forceAuthorized:true});
+  gate.publish({operationId:waitingId,generation:2,scope:'host',phase:'draining',observedAt:Date.now(),deadline:Date.now()+60000});
+  const waiting=await (await fetch(maintenance+'?operationId='+waitingId,{headers})).json();
+  expect(waiting).toMatchObject({operationId:waitingId,mode:'ordinary',forceAvailable:true,fingerprint});
+  expect(JSON.stringify(waiting)).not.toContain('secret');
+  const escalate=(change:object={},overrides:object={})=>fetch(maintenance,{method:'POST',headers:{...headers,...overrides},
+   body:JSON.stringify({action:'force',operationId:waitingId,fingerprint,confirmed:true,...change})});
+  expect((await confirm({mode:'force'})).status).toBe(403);
+  expect((await escalate({confirmed:false})).status).toBe(400);
+  expect((await escalate({fingerprint:'invalid'})).status).toBe(400);
+  expect((await escalate({command:'stop'})).status).toBe(400);
+  expect((await escalate({}, {origin:'http://other.test'})).status).toBe(403);
+  expect((await escalate({}, {'x-coffee-expected-scope':'gitea-2'})).status).toBe(409);
+  const forced=await (await escalate()).json();
+  expect(forced).toMatchObject({operationId:waitingId,forceAuthorized:true,mode:'force',cancelMs:12,exitMs:19});
+  expect(forced).not.toHaveProperty('fingerprint');
+  expect(forced.forceAvailable).not.toBe(true);
+  expect(actions.filter(name=>name==='force')).toHaveLength(1);
  }finally{await web.close();await host.close();await new Promise<void>(done=>bridge.close(done));await rm(directory,{recursive:true,force:true});}
 });

@@ -8,7 +8,14 @@ export const restoreFail=(code:string)=>new BackupError(code,'Recovery refused: 
 export const sha=(text:string|Uint8Array)=>createHash('sha256').update(text).digest('hex');
 export async function syncDir(path:string){const h=await open(path,'r');try{await h.sync();}finally{await h.close();}}
 export async function durableJson(path:string,value:unknown){await durableFile(path,JSON.stringify(value));}
-export async function durableFile(path:string,bytes:string|Uint8Array){const temporary=join(dirname(path),'.restore-'+randomUUID());const h=await open(temporary,'wx',0o600);try{await h.writeFile(bytes);await h.sync();}finally{await h.close();}await rename(temporary,path);await syncDir(dirname(path));}
+export async function durableFile(path:string,bytes:string|Uint8Array,beforePublish?:()=>void){
+ const temporary=join(dirname(path),'.restore-'+randomUUID());
+ const h=await open(temporary,'wx',0o600);
+ try{await h.writeFile(bytes);await h.sync();}finally{await h.close();}
+ try{beforePublish?.();}catch(error){await unlink(temporary);throw error;}
+ await rename(temporary,path);
+ await syncDir(dirname(path));
+}
 export async function privateDir(path:string,create=false){if(create)await mkdir(path,{recursive:true,mode:0o700});const s=await lstat(path);if(!s.isDirectory()||s.isSymbolicLink()||s.uid!==process.getuid?.()||(s.mode&0o077)||await realpath(path)!==resolve(path))throw restoreFail('unsafe_directory');return {dev:s.dev,ino:s.ino,uid:s.uid};}
 /** Native runtimes create 0755 descendants beneath their private 0700 home.
  * The private root remains mandatory; every descendant is owned, canonical and

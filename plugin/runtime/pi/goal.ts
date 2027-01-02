@@ -9,7 +9,7 @@ function record(value:unknown):value is Record<string,unknown> {
 
 type Entries = Awaited<ReturnType<RpcClient['getEntries']>>['entries'];
 
-function configuredGoalRoot(configured:readonly string[]) {
+export function configuredGoalRoot(configured:readonly string[]) {
   try {
     const root=dirname(createRequire(import.meta.url).resolve('pi-goalplus/package.json'));
     return configured.some(path=>resolve(path)===root)?root:undefined;

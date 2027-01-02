@@ -23,6 +23,8 @@ function render(candidate,status,remote,notes,at=new Date().toISOString()){
   '','提交 '+identity.commit,'源码树 '+identity.tree,'源码指纹 '+identity.sourceFingerprint,
   '运行时 '+node,'依赖锁 '+lock,'验证计划 '+plan,'评审收据 '+review,
   '','## 验收','',steps.join('、')+' 于 '+finished+' 通过。',
+  ...(candidate.verification??[]).map(row=>row.name+' · '+(row.mode==='reused'
+   ?'复用 '+row.from+' 的原始步骤 '+row.original:'执行')+' · '+row.reason),
   ...counts,'',probes.length+' 项制品检查通过。',probes.join('、'),'',
   ...(candidate.remoteP0?['## 独立远程访问验收','',
     'RA-01 至 RA-27 · '+candidate.remoteP0.revision+' · '+candidate.remoteP0.status,

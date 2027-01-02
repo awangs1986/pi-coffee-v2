@@ -1,11 +1,14 @@
-import {spawn} from 'node:child_process';
+import {execFile, spawn} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import {promisify} from 'node:util';
 import {once} from 'node:events';
-import {mkdir, mkdtemp, readFile, rm, symlink, writeFile} from 'node:fs/promises';
+import {lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {NativeWriterCustody} from '../src/host/native-custody.js';
 import {afterEach, expect, it} from 'vitest';
-import {confirmHostHandoff,confirmPersonalSource} from '../scripts/lib/host-handoff.mjs';
+import {confirmBackupRollback,confirmHostHandoff,confirmPersonalSource} from '../scripts/lib/host-handoff.mjs';
+import {approvedPlan} from './helpers/approved-restore-plan.js';
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -25,14 +28,15 @@ async function launch(home: string, environment: NodeJS.ProcessEnv = {}, role = 
       PATH: process.env.PATH, HOME: home, PI_OFFLINE: '1',
       PI_COFFEE_WORKDIR: join(home, 'work'), PI_COFFEE_SESSION_DIR: join(home, 'sessions'),
       PI_COFFEE_AGENT_DIR: join(home, 'pi'), PI_COFFEE_TMP_ROOT: join(home, 'tmp'),
-      PI_COFFEE_HOST_BIND: '127.0.0.1', PI_COFFEE_HOST_PORT: '0',
+      PI_COFFEE_HOST_BIND: '127.0.0.1', PI_COFFEE_BACKUP_ADMIN:'fixtureadmin',PI_COFFEE_HOST_PORT: '0',
       PI_COFFEE_HOST_TOKEN: 'fixture', PI_COFFEE_TRANSFER_BIND: 'off', PI_COFFEE_EXTENSIONS: 'off',
       PI_COFFEE_WEB_PORT: '0', PI_COFFEE_ALLOW_UNAUTHENTICATED: '1',
       ...environment,
     },
     stdio: ['ignore', 'pipe', 'pipe', confirm ? 'pipe' : 'ignore'],
   });
-  const verifier = args.includes('--requalify-personal-fd=3') ? confirmPersonalSource : confirmHostHandoff;
+  const verifier = args.includes('--rollback-backup-fd=3') ? confirmBackupRollback :
+    args.includes('--requalify-personal-fd=3') ? confirmPersonalSource : confirmHostHandoff;
   const handoff = confirm && verifier(child, confirm).catch(() => ({status:'refused'}));
   let output = '';
   child.stdout.on('data', chunk => output += chunk);
@@ -52,6 +56,213 @@ function timings(instance: {output: string}) {
   return instance.output.split('\n').filter(line => line.includes('"event":"service_timing"') && line.endsWith('}'))
     .map(line => JSON.parse(line));
 }
+
+it('keeps personal ownership and the same tasks with external backup unavailable', async () => {
+  const home = await fixture();
+  const controls = join(home, 'controls');
+  const env = {PI_COFFEE_PERSONAL_BACKUP:'1', PI_COFFEE_BACKUP_ROOT:controls};
+  const first = await launch(home, env);
+  expect(first.port, first.output).toBeDefined();
+  await first.stop();
+  const task = {id:'retained', engine:'codex', runState:'idle', nativeBinding:{nativeId:'original'}};
+  const registry = join(home, 'work/projects/.coffee/state.json');
+  await writeFile(registry, JSON.stringify({version:2, projects:[], conversations:[task]}));
+
+  // The old inventory endpoint has already been retired. Neither this endpoint
+  // nor a reachable plugin root can be a prerequisite for serving live data.
+  const offline = join(home,'disconnected');
+  await symlink(join(home,'missing-media'),offline);
+  const external = {...env, PI_COFFEE_BACKUP_CLI:join(home,'uninstalled-backup'),
+    PI_COFFEE_BACKUP_PLUGIN_ROOT:offline, PI_COFFEE_BACKUP_INVENTORY_URL:'http://127.0.0.1'};
+  const host = await launch(home, external);
+  expect(host.port, host.output).toBeDefined();
+  const response = await fetch(`http://127.0.0.1:${host.port}/api/workspace`, {headers:{authorization:'Bearer fixture'}});
+  expect(response.status).toBe(200);
+  expect((await response.json()).conversations).toMatchObject([task]);
+  const contender = await launch(home, {...external, PI_COFFEE_BACKUP_PLUGIN_ROOT:join(home,'elsewhere')});
+  expect(contender.port).toBeUndefined();
+  expect(contender.output).toContain('Host data already owned');
+}, 55000);
+
+it('does not resume legacy writers when the external plugin and both settings disappear',async()=>{
+  const home=await fixture(),root=join(home,'controls');
+  const env={PI_COFFEE_PERSONAL_BACKUP:'1',PI_COFFEE_BACKUP_ROOT:root};
+  const info=async(instance:Awaited<ReturnType<typeof launch>>)=>{
+    expect(instance.port,instance.output).toBeDefined();
+    const response=await fetch('http://127.0.0.1:'+instance.port+'/api/backup',{headers:{authorization:'Bearer fixture'}});
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  const original=await launch(home,env);
+  expect((await info(original)).personal).toBe(true);
+  await original.stop();
+  const installed=await launch(home,{...env,PI_COFFEE_BACKUP_CLI:join(home,'rust'),PI_COFFEE_BACKUP_PLUGIN_ROOT:join(home,'plugin')});
+  expect((await info(installed)).plugin).toEqual({available:false});
+  await installed.stop();
+  const removed=await launch(home,env);
+  const state=await info(removed);
+  expect(state.plugin).toEqual({available:false});
+  expect(state.schedule).toBeUndefined();
+  expect(state.repository).toBeUndefined();
+  const workspace=await fetch('http://127.0.0.1:'+removed.port+'/api/workspace',{headers:{authorization:'Bearer fixture'}});
+  expect(workspace.status).toBe(200);
+  const legacy=(command:string)=>promisify(execFile)(process.execPath,['dist/src/backup-cli.js',command,'--root',root],
+    {env:{PATH:process.env.PATH,HOME:home},timeout:5000});
+  await expect(legacy('schedule-tick')).rejects.toMatchObject({stderr:expect.stringContaining('external_scheduler_selected')});
+  await expect(legacy('run')).rejects.toMatchObject({stderr:expect.stringContaining('external_scheduler_selected')});
+},65000);
+
+it('requires a distinct maintenance confirmation to return an external installation to the legacy scheduler',async()=>{
+  const home=await fixture(),root=join(home,'controls');
+  const env={PI_COFFEE_PERSONAL_BACKUP:'1',PI_COFFEE_BACKUP_ROOT:root};
+  const switched=await launch(home,{...env,PI_COFFEE_BACKUP_CLI:join(home,'rust')});
+  expect(switched.port,switched.output).toBeDefined();
+  await switched.stop();
+  const args=['--rollback-backup-fd=3'];
+  const attempt=await launch(home,env,'host',args);
+  expect(attempt.port,attempt.output).toBeUndefined();
+  const tick=()=>promisify(execFile)(process.execPath,['dist/src/backup-cli.js','schedule-tick','--root',root],
+    {env:{PATH:process.env.PATH,HOME:home}});
+  await expect(tick()).rejects.toMatchObject({stderr:expect.stringContaining('external_scheduler_selected')});
+  const refused=await launch(home,env,'host',args,async()=>false);
+  expect(refused.handoff).toMatchObject({status:'refused'});
+  expect(refused.code).not.toBe(0);
+  await expect(tick()).rejects.toMatchObject({stderr:expect.stringContaining('external_scheduler_selected')});
+  const approved=await launch(home,env,'host',args,async()=>true);
+  expect(approved.handoff,approved.output).toMatchObject({status:'confirmed'});
+  expect(approved.code,approved.output).toBe(0);
+  expect(JSON.parse((await tick()).stdout)).toMatchObject({dispatched:false});
+  const legacy=await launch(home,env);
+  expect(legacy.port,legacy.output).toBeDefined();
+  const state=await fetch('http://127.0.0.1:'+legacy.port+'/api/backup',{headers:{authorization:'Bearer fixture'}});
+  expect(await state.json()).toMatchObject({personal:true});
+},90000);
+
+it('keeps a damaged migration receipt offline even when the Rust settings are still present',async()=>{
+  const home=await fixture(),root=join(home,'controls');
+  const dir=join(root,'backup-owner');
+  await mkdir(dir,{recursive:true,mode:0o700});
+  await writeFile(join(dir,'decision.json'),'{',{mode:0o600});
+  const host=await launch(home,{PI_COFFEE_PERSONAL_BACKUP:'1',PI_COFFEE_BACKUP_ROOT:root,
+    PI_COFFEE_BACKUP_CLI:join(home,'uninstalled'),PI_COFFEE_BACKUP_PLUGIN_ROOT:join(home,'plugin')});
+  expect(host.port,host.output).toBeDefined();
+  const response=await fetch('http://127.0.0.1:'+host.port+'/api/backup',{headers:{authorization:'Bearer fixture'}});
+  expect(await response.json()).toMatchObject({plugin:{available:false}});
+  await expect(promisify(execFile)(process.execPath,['dist/src/backup-cli.js','schedule-tick','--root',root],
+    {env:{PATH:process.env.PATH,HOME:home}})).rejects.toMatchObject({stderr:expect.stringContaining('external_scheduler_selected')});
+  expect(await readFile(join(dir,'decision.json'),'utf8')).toBe('{');
+},30000);
+
+it('does not initialize over a lost personal workspace when external backup is selected', async () => {
+  const home = await fixture();
+  const env = {PI_COFFEE_PERSONAL_BACKUP:'1', PI_COFFEE_BACKUP_ROOT:join(home,'controls')};
+  const host = await launch(home,env);
+  expect(host.port,host.output).toBeDefined();
+  await host.stop();
+  const projects = join(home,'work/projects');
+  await rename(projects,join(home,'detached-projects'));
+  const candidate = await launch(home,{...env,PI_COFFEE_BACKUP_PLUGIN_ROOT:join(home,'plugin')});
+  expect(candidate.port).toBeUndefined();
+  expect(candidate.output).toContain('Host project registry unavailable');
+  await expect(lstat(projects)).rejects.toMatchObject({code:'ENOENT'});
+  await rename(join(home,'detached-projects'),projects);
+  const recovered = await launch(home,env);
+  expect(recovered.port,recovered.output).toBeDefined();
+}, 55000);
+
+it('keeps unfinished restore publications fenced after selecting external backup', async () => {
+  const home = await fixture();
+  const controls = join(home,'controls');
+  const env = {PI_COFFEE_PERSONAL_BACKUP:'1', PI_COFFEE_BACKUP_ROOT:controls};
+  const before = await launch(home,env);
+  expect(before.port,before.output).toBeDefined();
+  await before.stop();
+  const plan = approvedPlan();
+  plan.state = 'publishing';
+  const path = join(controls,'restore-runtime',plan.id+'.json');
+  await writeFile(path,JSON.stringify(plan),{mode:0o600});
+  const after = await launch(home,{...env, PI_COFFEE_BACKUP_CLI:join(home,'uninstalled')});
+  expect(after.port,after.output).toBeDefined();
+  const response = await fetch(`http://127.0.0.1:${after.port}/api/workspace`, {
+    method:'POST', headers:{authorization:'Bearer fixture','content-type':'application/json'},
+    body:JSON.stringify({action:'sidebar_group_create',name:'blocked'}),
+  });
+  expect(response.status).toBe(409);
+  expect(await response.json()).toEqual({error:'Task storage is fenced by an unfinished recovery or source operation'});
+  expect(await readFile(path,'utf8')).toBe(JSON.stringify(plan));
+}, 55000);
+
+it('serves backup-source only to the local trusted CLI and exports the real Pi binding plus an empty account',async()=>{
+  const home=await fixture();
+  const accounts=join(home,'accounts.json');
+  const binding=(login:string,userId:number)=>({login,userId,gitEmail:login+'@example.test',token:'fixture-'+login});
+  await mkdir(join(home,'pi'),{mode:0o700});
+  await mkdir(join(home,'sessions','alice'),{recursive:true,mode:0o700});
+  await writeFile(accounts,JSON.stringify({version:1,accounts:{alice:binding('alice',1),empty:binding('empty',2)}}));
+  await writeFile(join(home,'release.json'),JSON.stringify({version:'2.1.2',sourceCommit:'a'.repeat(40)}));
+  const binary=process.env.PI_COFFEE_TEST_RUST_BACKUP;
+  const pluginRoot=join(home,'plugin');
+  const host=await launch(home,{PI_COFFEE_PERSONAL_BACKUP:'1',PI_COFFEE_BACKUP_USERS:'alice,empty',
+    PI_COFFEE_BACKUP_ROOT:join(home,'controls'),PI_COFFEE_BACKUP_CLI:binary??join(home,'unavailable'),
+    PI_COFFEE_BACKUP_PLUGIN_ROOT:pluginRoot,
+    PI_COFFEE_RELEASE_DIR:home, PI_COFFEE_GITEA_ACCOUNTS_FILE:accounts});
+  expect(host.port,host.output).toBeDefined();
+  const headers={authorization:'Bearer fixture','x-pi-coffee-user':'alice','x-pi-coffee-actor':'alice','content-type':'application/json'};
+  const post=(action:string,body:object)=>fetch(`http://127.0.0.1:${host.port}/api/${action}`,{method:'POST',headers,body:JSON.stringify(body)});
+  const body={schemaVersion:1,format:'coffee-source-bundle-v1',operationId:randomUUID(),selection:{kind:'all'}};
+  expect((await post('backup-source',{action:'export',actor:'fixtureadmin',request:body})).status).toBe(403);
+  const task=await post('workspace',{action:'conversation',workspaceKind:'chat',engine:'pi',id:'personal-cycle'});
+  expect(task.status).toBe(200);
+  const data=await task.json(), conversation=data.conversation??data;
+  await writeFile(join(conversation.cwd,'attachment.txt'),'private attachment');
+  const {SessionManager}=await import('@earendil-works/pi-coding-agent');
+  const native=SessionManager.create(conversation.cwd,join(home,'sessions','alice'),{id:conversation.id});
+  native.appendMessage({role:'user',content:'personal persisted history',timestamp:1});
+  const file=join(home,'request.json');
+  await writeFile(file,JSON.stringify(body),{mode:0o600});
+  const cli=async(...args:string[])=>JSON.parse((await promisify(execFile)(process.execPath,['scripts/pi-coffee','backup-source',...args],
+    {env:{PATH:process.env.PATH,HOME:home,PI_COFFEE_BACKUP_ADMIN:'fixtureadmin',PI_COFFEE_HOST_PORT:host.port,PI_COFFEE_HOST_TOKEN:'fixture'}})).stdout);
+  expect(await cli('describe')).toMatchObject({apiVersion:1,formats:[body.format],engines:['pi','codex']});
+  const reply=await cli('export','--request',file);
+  expect(reply).toMatchObject({operationId:body.operationId,state:'succeeded'});
+  expect(await cli('status','--operation-id',body.operationId)).toEqual(reply);
+  const {bundleDirectory}=reply.result;
+  const manifest=JSON.parse(await readFile(join(bundleDirectory,'manifest.json'),'utf8'));
+  expect(manifest.members).toMatchObject([{scope:'alice',taskId:conversation.id,nativeBindings:[conversation.id]}]);
+  expect(manifest.objects.some((o:any)=>o.scope==='empty'&&o.category==='account')).toBe(true);
+  expect(manifest.objects.some((o:any)=>o.path.endsWith('/attachment.txt'))).toBe(true);
+  expect(JSON.stringify([reply,manifest])).not.toContain('fixture-alice');
+  const objectId=manifest.members[0].sources.find((s:any)=>s.recoveryKey==='native-session/'+conversation.id).objectId;
+  const nativePath=manifest.objects.find((o:any)=>o.id===objectId).path;
+  expect(SessionManager.open(join(bundleDirectory,nativePath)).buildSessionContext().messages)
+    .toMatchObject([{role:'user',content:'personal persisted history'}]);
+  if(binary){
+    const disk=join(home,'disk'),key=join(home,'recovery');
+    await mkdir(disk,{mode:0o700});
+    const plugin=(op:string,...args:string[])=>promisify(execFile)(binary,[op,'--root',pluginRoot,...args],{
+      env:{PATH:process.env.PATH,HOME:home},
+    });
+    await plugin('configure','--binary',process.env.PI_COFFEE_TEST_RESTIC!,'--destination',disk);
+    await plugin('export','--output',key);
+    await plugin('verify','--recovery',key);
+    const job=JSON.parse((await plugin('run','--bundle',bundleDirectory,'--operation-id',body.operationId)).stdout);
+    expect(job).toMatchObject({state:'succeeded',verification:'snapshot-read',operationId:body.operationId,
+      manifestSha256:reply.result.manifestSha256,bundleId:reply.result.bundleId});
+    expect(await cli('release','--operation-id',body.operationId)).toMatchObject({state:'succeeded',released:true});
+    await expect(lstat(bundleDirectory)).rejects.toMatchObject({code:'ENOENT'});
+    console.info('backup-source verified',body.operationId,job.manifestSha256);
+  }
+},55000);
+
+it('reports the missing volume enrollment stage without exposing any data path or starting a Host', async () => {
+  const home = await fixture();
+  const host = await launch(home, {PI_COFFEE_PERSONAL_BACKUP:'1',PI_COFFEE_BACKUP_ROOT:join(home,'backup')},
+    'host', ['--reconcile-personal-volume']);
+  expect(host.code).toBe(1);
+  expect(host.port).toBeUndefined();
+  expect(host.output).toContain('"reason":"volume_registration"');
+  expect(host.output).not.toContain(home);
+}, 25000);
 
 it('times the first authorized workspace read separately from Host listen and health', async () => {
   const home = await fixture();
@@ -330,3 +541,100 @@ it('accepts one private handoff under the live writer lock and rejects a changed
   expect(await source(renewed.port)).toMatchObject({known:true,requalifiedAt:expect.any(Number)});
   expect(await readFile(marker,'utf8')).toBe(warning);
 },95000);
+
+it.skipIf(!process.env.PI_COFFEE_TEST_CODEX_ROOT)('limits native login material to the authorized personal site through the actual external Host',async()=>{
+  const {codexFixture}=await import('./codex-recovery-fixture.js');
+  const {SessionManager}=await import('@earendil-works/pi-coding-agent');
+  const {Workspaces}=await import('../src/host/workspaces.js');
+  const {sha}=await import('../src/host/restore-files.js');
+  const f=await codexFixture({personalConfiguration:true}),home=f.root;
+  cleanup.push(()=>rm(home,{recursive:true,force:true}));
+  const agent=join(home,'pi'),native=join(home,'sessions','bob');
+  for(const dir of [agent,native])await mkdir(dir,{recursive:true,mode:0o700});
+  const bob=new Workspaces(join(home,'bob','projects'));
+  const task=await bob.createChatConversation('pi-task');
+  SessionManager.create(task.cwd,native,{id:task.id}).appendMessage({role:'user',content:'original',timestamp:1});
+  const piLogin='{"fixture":"private-pi-only"}',codexLogin='{"fixture":"private-codex-only"}';
+  await writeFile(join(agent,'AGENTS.md'),'original',{mode:0o600});
+  await writeFile(join(agent,'auth.json'),piLogin,{mode:0o600});
+  await writeFile(join(f.home,'auth.json'),codexLogin,{mode:0o600});
+  const binding=(login:string,userId:number)=>({login,userId,gitEmail:login+'@example.test',token:'fixture-'+login});
+  const accounts=join(home,'accounts.json');
+  await writeFile(accounts,JSON.stringify({version:1,accounts:{alice:binding('alice',1),bob:binding('bob',2)}}));
+  await writeFile(join(home,'release.json'),JSON.stringify({version:'2.1.2',sourceCommit:'a'.repeat(40)}));
+  const env={PI_COFFEE_WORKDIR:home,PI_COFFEE_PERSONAL_BACKUP:'1',PI_COFFEE_BACKUP_USERS:'alice,bob',
+    PI_COFFEE_BACKUP_ROOT:join(home,'controls'),PI_COFFEE_BACKUP_CLI:join(home,'fixture-rust'),
+    PI_COFFEE_BACKUP_PLUGIN_ROOT:join(home,'plugin'),PI_COFFEE_RELEASE_DIR:home,PI_COFFEE_GITEA_ACCOUNTS_FILE:accounts,
+    PI_COFFEE_CODEX_HOME:f.home,CODEX_SQLITE_HOME:f.sql,PI_COFFEE_GITEA_BACKUP_PROFILE:join(home,'profile'),
+    PI_COFFEE_CODEX_BIN:join(process.env.PI_COFFEE_TEST_CODEX_ROOT!,'node_modules/.bin/codex')};
+  const first=await launch(home,env);
+  expect(first.port,first.output).toBeDefined();
+  const call=async(port:string|undefined,action:string,request:any)=>{
+    const response=await fetch('http://127.0.0.1:'+port+'/api/backup-source',{method:'POST',
+      headers:{authorization:'Bearer fixture','x-pi-coffee-user':'fixtureadmin','x-pi-coffee-actor':'fixtureadmin','content-type':'application/json'},
+      body:JSON.stringify({action,request})});
+    const value=await response.json();
+    expect(response.status,value.error).toBe(200);
+    return value;
+  };
+  const capture=async(selection:object)=>{
+    const jobId=randomUUID();
+    const reply=await call(first.port,'export',{schemaVersion:1,operationId:jobId,format:'coffee-source-bundle-v1',selection});
+    expect(reply.state,reply.error?.code).toBe('succeeded');
+    const {bundleDirectory,manifestSha256}=reply.result;
+    const manifest=JSON.parse(await readFile(join(bundleDirectory,'manifest.json'),'utf8'));
+    expect(JSON.stringify([reply,manifest])).not.toContain('private-');
+    return {jobId,manifestSha256,materialDirectory:bundleDirectory,manifest};
+  };
+  for(const selection of [{kind:'account',scope:'alice'},{kind:'tasks',tasks:[{scope:'bob',taskId:task.id}]}]){
+    const {manifest}=await capture(selection);
+    expect(manifest.objects.some((o:any)=>[sha(piLogin),sha(codexLogin)].includes(o.sha256))).toBe(false);
+  }
+  const {manifest,...material}=await capture({kind:'all'});
+  for(const [scope,content] of [['alice',codexLogin],['bob',piLogin]]){
+    const login=manifest.objects.filter((o:any)=>o.sha256===sha(content));
+    expect(login).toMatchObject([{scope,category:'coffee-config'}]);
+  }
+  await first.stop();
+  const operationId=randomUUID(),extractionId=randomUUID(),repositoryId='a'.repeat(64);
+  const locks=join(env.PI_COFFEE_BACKUP_PLUGIN_ROOT,'repository-runtime','recovery-pin-locks');
+  await mkdir(locks,{recursive:true,mode:0o700});
+  await writeFile(join(locks,extractionId+'.lock'),'',{mode:0o600});
+  const replies={
+    describe:{name:'@pi-coffee/backup',version:'test',apiVersion:1,
+      capabilities:{hostBundleFormats:['coffee-source-bundle-v1'],operationLookup:true,durableRestorePins:true}},
+    'gitea-status':{operationId,id:operationId,jobId:randomUUID(),scopes:['alice','bob'],mode:'missing-only',state:'completed',
+      digest:'d'.repeat(64),snapshotId:'b'.repeat(64),repositoryId,manifestSha256:'c'.repeat(64),serviceVersion:'1.27.3',
+      publicationComplete:true,serviceState:'healthy',serviceCovered:true,actions:[{conflict:false}]},
+    'retention-status':{pins:[{operationId:extractionId,extractionId,jobId:material.jobId,manifestSha256:material.manifestSha256,
+      snapshotId:'e'.repeat(64),repositoryId,outputSha256:sha(material.materialDirectory),state:'succeeded',
+      extracted:true,released:false,scopes:['alice','bob'],createdAt:new Date().toISOString()}]},
+  };
+  await writeFile(env.PI_COFFEE_BACKUP_CLI,`#!/usr/bin/env node
+const answer=${JSON.stringify(replies)}[process.argv[2]];
+if(!answer)process.exit(1);
+console.log(JSON.stringify(answer));`,{mode:0o700});
+  // Preserve the old fixture trees and leave a healthy file in each native
+  // configuration. Only the two missing logins may be populated by recovery.
+  const config=join(f.home,'config.toml');
+  const fresh=(await readFile(config,'utf8'))+'\n# current\n';
+  await writeFile(config,fresh);
+  await writeFile(join(agent,'AGENTS.md'),'current');
+  for(const [i,path] of [join(home,'alice'),join(home,'bob'),native,f.sql,join(f.home,'sessions'),
+    join(agent,'auth.json'),join(f.home,'auth.json')].entries())await rename(path,join(home,'detached-'+i));
+  await mkdir(native,{recursive:true,mode:0o700});
+  const second=await launch(home,env);
+  expect(second.port,second.output).toBeDefined();
+  const plan=await call(second.port,'restore-preview',{schemaVersion:1,operationId,...material,selection:{kind:'all'}});
+  expect(plan.state,JSON.stringify(plan)).toBe('staged');
+  const active=join(locks,extractionId+'.'+operationId+'.active');
+  expect(JSON.parse(await readFile(active,'utf8'))).toEqual({operationId,extractionId});
+  const done=await call(second.port,'restore-confirm',{schemaVersion:1,operationId,revision:plan.revision,digest:plan.digest});
+  expect(done.state,JSON.stringify(done)).toBe('completed');
+  await expect(lstat(active)).rejects.toMatchObject({code:'ENOENT'});
+  expect(JSON.stringify([plan,done])).not.toContain('private-');
+  expect(await readFile(join(agent,'auth.json'),'utf8')).toBe(piLogin);
+  expect(await readFile(join(f.home,'auth.json'),'utf8')).toBe(codexLogin);
+  expect(await readFile(config,'utf8')).toBe(fresh);
+  expect(await readFile(join(agent,'AGENTS.md'),'utf8')).toBe('current');
+},180000);

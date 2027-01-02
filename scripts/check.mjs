@@ -1,3 +1,4 @@
+import {backupCases,runTestUnit} from './lib/verification-attempts.mjs';
 import {existsSync} from 'node:fs';
 import {remoteResult,remoteSuites,integrationResult,integrationSuites} from './lib/remote-p0.mjs';
 import {mkdtemp,mkdir,rm,readFile} from 'node:fs/promises';
@@ -22,13 +23,19 @@ const shortRoot=!configured && process.platform==='linux' && Buffer.byteLength(h
 const base=configured || homeBase;
 if(!shortRoot)await mkdir(base,{recursive:true,mode:0o700});
 const root=await mkdtemp(shortRoot?'/tmp/coffee-check-':join(base,'run-'));
-let child;
+let child,interrupted=false;
 const stop=signal=>{if(child?.pid){try{process.kill(process.platform==='win32'?child.pid:-child.pid,signal);}catch{}}};
-const interrupt=signal=>{stop(signal);};
+const interrupt=signal=>{interrupted=true;stop(signal);};
 process.on('SIGINT',interrupt);process.on('SIGTERM',interrupt);
 const run=(args,program=process.execPath,overrides={})=>new Promise((resolve,reject)=>{
  child=spawn(program,args,{stdio:'inherit',detached:process.platform!=='win32',env:{...process.env,...overrides,TMPDIR:root,TMP:root,TEMP:root}});
- child.on('error',reject);child.on('exit',(code)=>{stop('SIGKILL');child=undefined;resolve(code??1);});
+ let spawned=false;
+ child.once('spawn',()=>{spawned=true;});
+ child.once('error',error=>{
+  error.unstarted=process.platform==='linux'&&!spawned&&child.pid===undefined&&error.syscall==='spawn '+program;
+  reject(error);
+ });
+ child.on('exit',(code)=>{stop('SIGKILL');child=undefined;resolve(code??1);});
 });
 try {
  let code=await run(['node_modules/eslint/bin/eslint.js','public','scripts','eslint.config.mjs']);
@@ -59,19 +66,22 @@ try {
    console.log('Release scope: omit dedicated MISHU tests');
    excludedTests.push('--exclude','test/**/*mishu*.test.ts');
   }
-  const retryTests=process.argv.includes('--retry-transient-tests')?['--retry','2']:[];
+  const attempts={retry:process.argv.includes('--retry-unstarted-tests')||process.argv.includes('--retry-transient-tests'),interrupted:()=>interrupted};
   const receipt=join(root,'suite.json');
   const cases=focused?[...remoteSuites,...integrationSuites].map(name=>'test/'+name+'.test.ts'):[];
   const report=remote?
     ['--reporter=default','--reporter=json','--outputFile.json='+receipt]:[];
-  if(!code)code=await run(['node_modules/vitest/vitest.mjs','run',...excludedTests,...retryTests,...report,...cases]);
-  if(!code&&remote){
+  if(!code)code=await runTestUnit('application',()=>run(['node_modules/vitest/vitest.mjs','run',...excludedTests,...report,...cases]),attempts);
+  if(remote&&(!code||existsSync(receipt))){
    const data=JSON.parse(await readFile(receipt,'utf8'));
-   const base=remoteResult(data),integration=integrationResult(data);
-   console.log('COFFEE_REMOTE_P0 '+JSON.stringify(base));
-   console.log('COFFEE_REMOTE_INTEGRATION '+JSON.stringify(integration));
+   if(!focused)console.log('COFFEE_BACKUP_CASES '+JSON.stringify(backupCases(data,isolatedTemp)));
+   if(!code){
+    const base=remoteResult(data),integration=integrationResult(data);
+    console.log('COFFEE_REMOTE_P0 '+JSON.stringify(base));
+    console.log('COFFEE_REMOTE_INTEGRATION '+JSON.stringify(integration));
+   }
   }
-  if(!code&&!focused&&isolatedTemp)code=await run([...isolation,process.execPath,'node_modules/vitest/vitest.mjs','run','test/runtime-temp.test.ts','--maxWorkers','1'],'/usr/bin/unshare');
+  if(!code&&!focused&&isolatedTemp)code=await runTestUnit('runtime-temp',()=>run([...isolation,process.execPath,'node_modules/vitest/vitest.mjs','run','test/runtime-temp.test.ts','--maxWorkers','1'],'/usr/bin/unshare'),attempts);
   if(!code&&remote)code=await run(['scripts/acceptance/decisions.mjs','--scripted'],process.execPath,{PI_COFFEE_DESKTOP_SSH:'off'});
   if(!code)code=await run(['scripts/check-browser.mjs',...(focused?['--remote']:[])]);
  }

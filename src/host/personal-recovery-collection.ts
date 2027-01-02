@@ -26,10 +26,11 @@ export class PersonalRecoveryCollection {
   for(const name of await readdir(this.root)){if(!/^[a-f0-9-]{36}\.json$/.test(name))continue;const value:Collection=await readJson(join(this.root,name));try{await this.allowed(actor,value);result.push(value);}catch(error){if(!(error instanceof BackupError)||error.code!=='forbidden')throw error;}}
   return result;
  }
- async preview(actor:string,input:{selections:{scope:string;jobIds:string[]}[];mode?:'missing-only'|'replace'}){
+ async preview(actor:string,input:{selections:{scope:string;jobIds:string[]}[];mode?:'missing-only'|'replace'},operationId?:string){
   if(!Array.isArray(input.selections)||!input.selections.length||input.selections.length>256||input.selections.some(s=>!s||typeof s.scope!=='string'||!Array.isArray(s.jobIds))||new Set(input.selections.map(s=>s.scope)).size!==input.selections.length||input.mode!==undefined&&!['missing-only','replace'].includes(input.mode))throw restoreFail('invalid_collection');
-  const value:Collection={schema:1,id:randomUUID(),state:'preparing',selections:structuredClone(input.selections),mode:input.mode??'missing-only',accounts:[]};await this.allowed(actor,value);
+  const value:Collection={schema:1,id:operationId??randomUUID(),state:'preparing',selections:structuredClone(input.selections),mode:input.mode??'missing-only',accounts:[]};await this.allowed(actor,value);
   return restoreLock(this.root,async()=>{
+   if(await exists(this.path(value.id)))throw restoreFail('operation_conflict');
    await this.save(value);
    try{
     for(const selection of value.selections){

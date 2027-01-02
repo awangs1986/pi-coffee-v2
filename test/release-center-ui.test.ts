@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import {expect,it,vi} from 'vitest';
+import {expect,it,onTestFinished,vi} from 'vitest';
 import {releaseCenterDialog} from '../public/release-center.js';
 
 it('separates signed and switchable releases and discards late reports after identity changes',async()=>{
@@ -149,6 +149,83 @@ it('publishes only after confirmation and reopens an uncertain deployment by acc
  }finally{second.close();}
 });
 
+const stagedId='7ff1bc70-3019-44dc-bc0b-8410afcf419e',otherId='2476b425-4f84-4804-8da6-0beb46463035';
+async function browserAction(action:'deploy'|'rollback',supervised=true){
+ const {deploymentControls,rollbackControls}=await import('../public/release-rollback.js');
+ const owner=()=>user,userScope='handoff-'+action;
+ let user=userScope;
+ const key='coffee-'+action+':'+userScope;
+ const target={eligible:true,key:'web1',commit:'b'.repeat(40),version:'2.1.4',planSha256:'c'.repeat(64),impact:['assets']};
+ const controller=new AbortController(),container=document.createElement('div');
+ const context={userScope,signal:controller.signal,container,supervised};
+ const controls=action==='deploy'?deploymentControls({owner}):rollbackControls({owner});
+ const endpoint='/api/release-center/'+action;
+ const request=vi.fn(async(_url:string,_init:RequestInit)=>({ok:false,status:404,json:async()=>({error:action+'_unavailable'})}));
+ vi.stubGlobal('fetch',request);
+ onTestFinished(()=>{
+  controller.abort();vi.unstubAllGlobals();
+  localStorage.removeItem(key);sessionStorage.removeItem(key);
+ });
+ (controls.onDeploymentReceipt??controls.onReceipt)(context);
+ const open=()=> (controls.onDeploy??controls.onRollback)({...context,target,generation:9});
+ const query=container.querySelector('input')!;
+ const field=()=>container.querySelector<HTMLInputElement>('[data-'+action+'-planned-id]');
+ const click=(name='confirm')=>container.querySelector<HTMLButtonElement>('[data-'+action+'-'+name+']')!.click();
+ return {container,endpoint,key,query,userScope,request,open,field,click,changeOwner(){user='other';}};
+}
+
+it.each(['deploy','rollback'] as const)('queries a staged Browser %s id and requires explicit first submission when no receipt is visible',async action=>{
+ const f=await browserAction(action);
+ f.query.value=otherId;
+ f.open();
+ expect(f.field()?.value).toBe('');
+ f.field()!.value='not-a-uuid';
+ f.click();
+ expect(f.request).not.toHaveBeenCalled();
+ f.field()!.value=stagedId;
+ f.click();
+ await expect.poll(()=>f.container.textContent).toContain('首次提交');
+ expect(f.request).toHaveBeenCalledTimes(1);
+ expect(f.request.mock.calls[0][0]).toBe(f.endpoint+'?operationId='+stagedId);
+ expect(f.request.mock.calls[0][1].method).toBeUndefined();
+ f.request.mockRejectedValueOnce(Error('reply lost'));
+ f.click('first');
+ await expect.poll(()=>f.container.textContent).toContain('结果待核实');
+ const [url,init]=f.request.mock.calls[1];
+ expect(url).toBe(f.endpoint);
+ expect(init).toMatchObject({method:'POST',headers:{'x-coffee-expected-scope':f.userScope}});
+ expect(JSON.parse(String(init.body))).toEqual({operationId:stagedId,confirmed:true,key:'web1',generation:9,
+  version:'2.1.4',commit:'b'.repeat(40),plugin:null,planSha256:'c'.repeat(64)});
+ f.open();
+ f.field()!.value=otherId;
+ f.click();
+ await expect.poll(()=>f.request.mock.calls.length).toBe(3);
+ expect(f.request.mock.calls[2][0]).toBe(f.endpoint+'?operationId='+stagedId);
+ expect(f.request.mock.calls[2][1].method).toBeUndefined();
+ expect(localStorage.getItem(f.key)).toBe(stagedId);
+});
+
+it.each(['known','foreign','denied','upstream','lost','changed'])('does not post to a %s Browser receipt after a lookup',async fault=>{
+ const f=await browserAction('deploy');
+ if(['known','foreign'].includes(fault))f.request.mockResolvedValueOnce({ok:true,status:200,
+  json:async()=>({operationId:stagedId,state:'published',userScope:f.userScope,commit:(fault==='known'?'b':'e').repeat(40),generation:10,memberDigest:'c'.repeat(64)})} as any);
+ if(fault==='denied')f.request.mockResolvedValueOnce({ok:false,status:403,json:async()=>({error:'deploy_unavailable'})});
+ if(fault==='upstream')f.request.mockResolvedValueOnce({ok:false,status:404,json:async()=>({error:'wrong_route'})});
+ if(fault==='lost')f.request.mockRejectedValueOnce(Error('offline'));
+ f.open();f.field()!.value=stagedId;f.click();
+ await expect.poll(()=>f.container.textContent).toContain(fault==='known'?'发布已核验':fault==='changed'?'首次提交':'结果待核实');
+ if(fault==='changed'){f.changeOwner();f.click('first');}
+ else expect(f.container.querySelector('[data-deploy-first]')).toBeNull();
+ expect(f.request).toHaveBeenCalledTimes(1);
+ expect(f.request.mock.calls[0][1].method).toBeUndefined();
+});
+
+it('does not offer staged Browser ids on a legacy rollback',async()=>{
+ const f=await browserAction('rollback',false);
+ f.open();
+ expect(f.field()).toBeNull();
+});
+
 it('confirms a plugin on the actual Host generation and shows no browser publication control to the plugin operator',async()=>{
  const {deploymentControls}=await import('../public/release-rollback.js');
  const owner=()=> 'gitea-33';
@@ -214,4 +291,112 @@ it('confirms both observed generations of a compatible Host and Web pair',async(
   await expect.poll(()=>posts.length).toBe(1);
   expect(posts[0]).toMatchObject({generation:3,webGeneration:4,key:'joint',confirmed:true});
  }finally{panel.close();}
+});
+
+it('lists managed Host plans, confirms ordinary drain once and reads the same job after reconnect',async()=>{
+ const owner=()=> 'gitea-21',role={version:'2.1.2',commit:'2'.repeat(40),generation:1};
+ const report={supervised:true,userScope:owner(),maintenanceKeys:['core'],maintenanceEnabled:true,aligned:true,
+  observedAt:Date.now(),roles:{browser:role,web:role,host:role,scheduler:role},draining:{},attempts:[],candidates:[],rollbacks:[]};
+ const preview={key:'core',target:'4'.repeat(40),planSha256:'5'.repeat(64),fingerprint:'6'.repeat(64),expiresAt:Date.now()+60000,
+  managed:3,busy:1,scopeCount:2,held:1,waitingLimitMs:30000,mode:'ordinary',rollback:true};
+ const sent:any[]=[],lookups:string[]=[];
+ const send=vi.fn(async(url:string,init:RequestInit)=>{
+  if(url.endsWith('?key=core'))return {ok:true,json:async()=>({preview,userScope:owner()})};
+  if(init.method==='POST'){sent.push(JSON.parse(String(init.body)));throw Error('response lost');}
+  lookups.push(url);
+  return {ok:true,json:async()=>({userScope:owner(),state:'published',operationId:sent[0].operationId,waitMs:200,downtimeMs:50})};
+ });
+ vi.stubGlobal('fetch',send);
+ const panel=releaseCenterDialog({owner,onOpen:()=>{},request:async()=>report});
+ try{
+  await panel.open();
+  document.querySelector<HTMLButtonElement>('[data-maintenance]')!.click();
+  await expect.poll(()=>document.body.textContent).toContain('等待排空');
+  const confirm=document.querySelector<HTMLButtonElement>('[data-maintenance-confirm]')!;
+  confirm.click();confirm.click();
+  await expect.poll(()=>sent.length).toBe(1);
+  expect(sent[0]).toEqual({operationId:expect.any(String),confirmed:true,key:'core',planSha256:preview.planSha256,
+    fingerprint:preview.fingerprint,expiresAt:preview.expiresAt});
+  panel.close();await panel.open();
+  await expect.poll(()=>document.body.textContent).toContain('停机 50 ms');
+  expect(lookups).toEqual(['/api/release-center/maintenance?operationId='+sent[0].operationId]);
+ }finally{panel.close();vi.unstubAllGlobals();}
+});
+
+it('withholds both maintenance modes until pending deliveries can drain outside the gate',async()=>{
+ const {maintenanceControls}=await import('../public/release-rollback.js');
+ const userScope='operator-21',controller=new AbortController(),{signal}=controller;
+ const controls=maintenanceControls({owner:()=>userScope});
+ const container=document.createElement('div');
+ controls.onReceipt({container:document.createElement('div'),userScope,signal,supervised:true});
+ const preview={target:'3'.repeat(40),key:'core',mode:'ordinary',busy:1,scopeCount:1,managed:1,
+  pending:1,held:0,reason:'pending_queue',waitingLimitMs:5000,expiresAt:Date.now()+60000};
+ vi.stubGlobal('fetch',async()=>({ok:true,json:async()=>({userScope,preview})}));
+ try{
+  await controls.onMaintenance({userScope,signal,container,key:'core',enabled:true});
+  expect(container.querySelector('[data-maintenance-confirm]')).toBeNull();
+  expect(container.querySelector('[data-maintenance-mode]')).toBeNull();
+  expect(container.textContent).toContain('待投递');
+ }finally{controller.abort();vi.unstubAllGlobals();}
+});
+
+it('offers a scoped interruption only when available, defaulting to ordinary drain until explicitly selected',async()=>{
+ const {maintenanceControls}=await import('../public/release-rollback.js');
+ const userScope='operator-22',owner=()=>userScope,container=document.createElement('div');
+ const review=document.createElement('div'),controller=new AbortController(),{signal}=controller;
+ const posts:any[]=[];
+ const controls=maintenanceControls({owner,request:async(id:string,input:object)=>{
+  posts.push(input);
+  return {operationId:id,state:'published',userScope,mode:'force',forceAuthorized:true,cancelMs:14,exitMs:91};
+ }});
+ controls.onReceipt({container,userScope,signal,supervised:true});
+ const preview={target:'3'.repeat(40),mode:'ordinary',key:'core',planSha256:'1'.repeat(64),fingerprint:'2'.repeat(64),
+  scopeCount:1,held:2,busy:1,managed:2,waitingLimitMs:5000,expiresAt:Date.now()+60000,forceAvailable:false};
+ vi.stubGlobal('fetch',async()=>({ok:true,json:async()=>({userScope,preview})}));
+ const open=()=>controls.onMaintenance({userScope,signal,container:review,key:'core',enabled:true});
+ try{
+  await open();
+  expect(review.querySelector('[data-maintenance-mode]')).toBeNull();
+  preview.forceAvailable=true;
+  await open();
+  const choice=review.querySelector<HTMLSelectElement>('[data-maintenance-mode]')!;
+  expect(choice.value).toBe('ordinary');
+  choice.value='force';choice.dispatchEvent(new Event('change'));
+  expect(posts).toEqual([]);
+  const submit=review.querySelector<HTMLButtonElement>('[data-maintenance-confirm]')!;
+  expect(submit.textContent).toContain('主动中断');
+  submit.click();submit.click();
+  await expect.poll(()=>container.textContent).toContain('退出 91 ms');
+  expect(container.textContent).toContain('取消 14 ms');
+  expect(posts).toEqual([{operationId:expect.any(String),mode:'force',confirmed:true,key:'core',planSha256:preview.planSha256,
+    fingerprint:preview.fingerprint,expiresAt:preview.expiresAt}]);
+ }finally{controller.abort();vi.unstubAllGlobals();}
+});
+
+it('offers same-id escalation from a waiting CLI receipt, never from a reconnect or stale account alone',async()=>{
+ const {maintenanceControls}=await import('../public/release-rollback.js');
+ const id='818208b3-91ef-47ea-bdf1-001422333444',fingerprint='3'.repeat(64),userScope='operator-22b';
+ const container=document.createElement('div'),controller=new AbortController(),{signal}=controller;
+ let user=userScope;
+ const posts:any[]=[];
+ const controls=maintenanceControls({owner:()=>user,request:async(operationId:string,input:object)=>{
+  if(input){posts.push(input);throw Error('reply lost');}
+  return {operationId,userScope,channel:'cli',state:'submitted',mode:'ordinary',fingerprint,
+    forceAvailable:!posts.length,forceAuthorized:!!posts.length,work:{busy:2,held:1,scopes:2}};
+ }});
+ try{
+  const show=()=>controls.onReceipt({container,userScope,signal,latest:id,supervised:true});
+  show();
+  await expect.poll(()=>container.querySelector('[data-maintenance-force]')).not.toBeNull();
+  expect(posts).toEqual([]);
+  const confirm=container.querySelector<HTMLButtonElement>('[data-maintenance-force]')!;
+  user='other';confirm.click();
+  expect(posts).toEqual([]);
+  user=userScope;confirm.click();confirm.click();
+  await expect.poll(()=>container.textContent).toContain('结果待核实');
+  container.replaceChildren();show();
+  await expect.poll(()=>container.textContent).toContain('已授权主动中断');
+  expect(container.querySelector('[data-maintenance-force]')).toBeNull();
+  expect(posts).toEqual([{action:'force',operationId:id,fingerprint,confirmed:true}]);
+ }finally{controller.abort();localStorage.removeItem('coffee-maintenance:'+userScope);}
 });

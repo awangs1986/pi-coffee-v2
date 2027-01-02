@@ -74,7 +74,7 @@ export function restoredSelection(receipt,current){
  return {side,rolledBackPlugins};
 }
 
-export async function primeGroup(controllers,receipt,options,side,rolledBackPlugins=[],hostOnly=false){
+export async function primeGroup(controllers,receipt,options,side,rolledBackPlugins=[],hostOnly=false,restoring=false){
  const {view,selection,sourceSide}=materializeGroup(receipt,side,rolledBackPlugins);
  for(const kind of hostOnly?['business']:['browser','web-handler','business']){
   if(!Object.values(view.parts).some(part=>part.kind===kind))throw Error('Missing resident release member');
@@ -82,7 +82,7 @@ export async function primeGroup(controllers,receipt,options,side,rolledBackPlug
  const prepared=[];
  try{
   for(const key of Object.keys(view.parts))
-   prepared.push(await members.prepareMember(controllers,receipt,options,key,sourceSide(key),true));
+   prepared.push(await members.prepareMember(controllers,receipt,options,key,sourceSide(key),restoring?'restore':true));
   for(const member of prepared)member.assertReady();
   for(const member of prepared)member.activate();
   if(!matches(controllers,members,view,selection)||!await observeGroup(controllers))throw Error('Initial readback failed');
@@ -157,16 +157,15 @@ async function openOwner({root,minimumBytes,initial,plans,desktop,role='all',mis
  }
  const {side,rolledBackPlugins}=restoredSelection(receipt,current);
  const controllers={web:hostOnly?undefined:new WebBusinessController(['pi','codex']),host:new HostBusinessController(),tools:new ToolReleases()};
- if(receipt.scope[side].parts['desktop-runner']){
-  if(!desktop?.root||process.env.PI_COFFEE_DESKTOP_SSH==='off'||process.env.PI_COFFEE_MANAGED_PROFILE_FILE)
-   throw Error('Desktop upgrade is not enabled');
-  controllers.desktop=new DesktopReleases();
- }
+ if(receipt.scope[side].parts['desktop-runner'])controllers.desktop=new DesktopReleases();
  let closing;
  const close=async()=>closing??=Promise.all([controllers.web?.close(),controllers.host.close(),controllers.tools.close(),controllers.desktop?.shutdown()]).finally(()=>lease.release());
  const {retainBrowser,restoreBrowsers}=await import('./browser-retention.mjs');
  try{
-  await primeGroup(controllers,receipt,options,side,rolledBackPlugins,hostOnly);
+  // Only an accepted local startup proof (including generation zero) or
+  // the exact active ledger can restore a selection. A cold switch cannot.
+  const restoring=!cold&&!!(bootstrap||current);
+  await primeGroup(controllers,receipt,options,side,rolledBackPlugins,hostOnly,restoring);
   if(cold&&!await exists(file))await durableJson(file,current);
   if(hostOnly&&(!bootstrap||cold))await stageStartup(root,role,receipt,options,current);
   const live=materializeGroup(receipt,side,rolledBackPlugins).view;

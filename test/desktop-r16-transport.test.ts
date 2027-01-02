@@ -189,3 +189,21 @@ it('pins both transfer methods to the same authorized SSH route and cancels stal
  await expect(f.transport.file(upload,context,signal)).rejects.toThrow();
  expect(await f.calls()).toHaveLength(2);
 });
+
+it('reports a missing SCP process as not sent and leaves a post-spawn failure unresolved on the same operation',async()=>{
+ const f=await fixture();
+ const {rustTransfer}=await import('../src/host/desktop-rust.js');
+ const {context,signal}=f.request;
+ const target={scope:'fixture',task:'work',target:'fixture',revision:'revision',current:async()=>true,
+  execute:async()=>{throw Error('LocalSend must not start');}};
+ const bridge=rustTransfer(undefined,target,context,f.transport);
+ const upload={source:'/tmp/fixture.zip',destination:'C:/temp/fixture.zip',operationId:'transfer-1',signal};
+ const bin=join(f.grant.runnerRoot,'sshpass');
+ await rm(bin);
+ expect(await bridge.transfer.scp(upload)).toEqual({operationId:'transfer-1',state:'not_sent'});
+ expect(await f.calls()).toHaveLength(0);
+ await writeFile(bin,'#!'+process.execPath+'\nprocess.exit(255);',{mode:0o700});
+ await expect(bridge.transfer.scp({...upload,operationId:'transfer-2'})).rejects.toThrow('desktop_scp_failed');
+ f.parent.abort();
+ await expect(bridge.transfer.scp({...upload,operationId:'transfer-3'})).rejects.toThrow('binding_changed');
+});

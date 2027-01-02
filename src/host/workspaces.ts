@@ -727,11 +727,14 @@ export class Workspaces {
     const c=await this.lookup(id);const root=await this.dataRoot(id);
     return join(root,c?.taskRoot?'attachments':'inbox');
   }
-  async exportHistory(id:string,history:AgentHistory):Promise<void> {return this.backupWriterFence?this.backupWriterFence.runWriter('platform',()=>this.exportHistoryAdmitted(id,history)):this.exportHistoryAdmitted(id,history);}
-  private async exportHistoryAdmitted(id:string,history:AgentHistory) {
+  async exportHistory(id:string,history:AgentHistory,durable=false):Promise<void> {return this.backupWriterFence?this.backupWriterFence.runWriter('platform',()=>this.exportHistoryAdmitted(id,history,durable)):this.exportHistoryAdmitted(id,history,durable);}
+  private async exportHistoryAdmitted(id:string,history:AgentHistory,durable:boolean) {
     const c=await this.lookup(id);if(!c?.taskRoot || c.workspaceRemoved || c.cleanupStarted)return;
     await checkedTaskRoot(c.taskRoot);
-    await writeTaskJson(join(c.taskRoot,'history'),'conversation.json',{schemaVersion:1,role:'display-export-only',conversationId:id,engine:c.engine ?? 'pi',exportedAt:new Date().toISOString(),...history});
+    const folder=join(c.taskRoot,'history');
+    const snapshot={schemaVersion:1,role:'display-export-only',conversationId:id,engine:c.engine ?? 'pi',exportedAt:new Date().toISOString(),...history};
+    if(durable)await durableJson(join(await checkedTaskRoot(folder),'conversation.json'),snapshot);
+    else await writeTaskJson(folder,'conversation.json',snapshot);
   }
   /** Preserve typed native provenance before lifecycle records are replaced.
    * These records identify required sources; adapters still require actual

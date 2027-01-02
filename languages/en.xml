@@ -421,7 +421,7 @@
   <message id="ui.next-page">Next page</message>
   <message id="ui.no">No</message>
   <message id="ui.ok">OK</message>
-  <message id="ui.ongoing-assistance-the-current-conversation-in-this-page-unt">Ongoing assistance · The current conversation in this page, until assistance ends</message>
+  <message id="ui.ongoing-assistance-the-current-conversation-in-this-page-unt">Ongoing assistance · This conversation only, until assistance ends</message>
   <message id="ui.ongoing-goal">Ongoing goal ·</message>
   <message id="ui.ongoing-goal-2">Ongoing goal</message>
   <message id="ui.ongoing-remote-assistance">Ongoing remote assistance</message>
@@ -543,9 +543,9 @@
   <message id="ui.view-repository-changes">View repository changes</message>
   <message id="ui.what-should-i-do-on-this-computer">What should I do on this computer?</message>
   <message id="ui.windows-computer">Windows computer</message>
-  <message id="ui.windows-working-directory-optional">Windows working directory (optional)</message>
+  <message id="ui.windows-working-directory-optional">Working directory (optional)</message>
   <message id="ui.work-gitea-project">Work · Gitea project</message>
-  <message id="ui.work-tasks-under-this-account-share-this-windows-computer-us">Work tasks under this account share this Windows computer; use its WSL when Linux is needed. The Agent invokes remote tools as needed. Ordinary Q&amp;A will not connect, and Chat does not use this configuration.</message>
+  <message id="ui.work-tasks-under-this-account-share-this-windows-computer-us">This is the dedicated test machine for this account. On Windows you can also use WSL. In Work, you can specify a different test machine. Ordinary questions do not initiate a connection. Chat does not use this setting.</message>
   <message id="ui.workbench">Workbench</message>
   <message id="ui.workbench-settings">Workbench settings</message>
   <message id="ui.workbench-settings-and-shortcuts">Workbench settings and shortcuts</message>

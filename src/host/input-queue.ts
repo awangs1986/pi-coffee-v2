@@ -222,7 +222,7 @@ export class InputQueue {
  // rows. A send already in flight has an unknown outcome, never a safe retry.
  holdAfterStop(){
   this.generation++;
-  if(!this.rows.length)return;
+  if(!this.checkpointUnknown&&this.rows.every(row=>!row.internal&&row.held&&parked(row)))return;
   this.rows=this.rows.filter(row=>!row.internal);
   for(const row of this.rows){
    if(row.status==='failed')continue;

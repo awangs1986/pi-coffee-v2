@@ -1,3 +1,4 @@
+import {lstatSync,readlinkSync,symlinkSync,readdirSync,mkdirSync,linkSync,copyFileSync} from 'node:fs';
 import {workspaceLink} from './pi-release-workspaces.mjs';
 import {readdir,lstat,readFile,readlink,realpath} from 'node:fs/promises';
 import {join,resolve,relative,isAbsolute} from 'node:path';
@@ -36,4 +37,30 @@ export async function dependencyArtifacts(root){
  }
  try{await walk();}catch(error){if(error.code==='ENOENT'&&await lstat(base).catch(()=>null)===null)return {};throw error;}
  return result;
+}
+
+// Never share executable-owner evidence, pinned provider files or manifests.
+export const privateEntry=path=>/(^|\/)node_modules\/(@computer-use|@pi-coffee|pi-web-access|pi-subagents)\//.test(path)||
+ path.endsWith('/@earendil-works/pi-coding-agent/dist/bundle/cli.js')||
+ /^(packages\/[^/]+\/)?(plugin\/|release\.json$|package(-lock)?\.json$|VERSION$)/.test(path);
+
+// The verification receipt has already checked these trees. Only share regular
+// read-only files. Fresh destination directories are never activation paths.
+export function stageTree(from,to,name){
+ let reusedBytes=0;
+ function visit(path){
+  const source=join(from,path),target=join(to,path),stat=lstatSync(source);
+  if(stat.isDirectory()){
+   mkdirSync(target,{mode:stat.mode&0o755});
+   for(const child of readdirSync(source))visit(path+'/'+child);
+  }else if(stat.isSymbolicLink())symlinkSync(readlinkSync(source),target);
+  else if(stat.isFile()){
+   if(!(stat.mode&0o222)&&!privateEntry(path)){
+    linkSync(source,target);
+    reusedBytes+=stat.size;
+   }else copyFileSync(source,target);
+  }else throw Error('Unexpected artifact');
+ }
+ visit(name);
+ return reusedBytes;
 }

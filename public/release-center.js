@@ -1,3 +1,4 @@
+import {maintenanceControls} from './release-rollback.js';
 import {renderPluginInventory} from './plugin-inventory.js';
 
 const roles={browser:'页面',web:'Web 网关',host:'Host',scheduler:'调度器'};
@@ -7,7 +8,10 @@ const outcomes={signed_off:'已签收',rolled_back:'已回退并核验',partial_
   aborted:'已取消',review:'待核实',unknown:'待核实'};
 const paths={assets:'页面资源',web:'网关',business:'Host 业务',plugin:'插件',executor:'执行者',
   maintenance:'维护',snapshot:'配置快照','new-session':'新会话'};
-const reasons={stable_identity:'身份或共享入口变化需要维护',maintenance_required:'需要维护窗口',invalid_ready:'发布证据不匹配',baseline_mismatch:'当前组合已变更',generation_unavailable:'当前代次待核实',
+const reasons={backup_schedule:'定时备份调度待核实',backup_scope:'备份范围不匹配',backup_coverage:'备份保护不完整',
+  backup_expired:'备份保护已过期',backup_repository:'备份仓库待核实',backup_changed:'备份证据有变化',
+  backup_protection:'备份保护待核实',incompatible_data_format:'数据读写不兼容，需要独立迁移',
+  stable_identity:'身份或共享入口变化需要维护',maintenance_required:'需要维护窗口',invalid_ready:'发布证据不匹配',baseline_mismatch:'当前组合已变更',generation_unavailable:'当前代次待核实',
   insufficient_space:'可用空间不足',candidate_unavailable:'候选制品或资格待核实',role_unavailable:'角色控制连接不可用',
   patch_required:'该组件缺少指定的紧急补丁。请登记已验修复包或选择符合要求的退路。',preview_pending:'正在核对已登记的组合'};
 const short=value=>value&&value!=='unknown'?value.slice(0,12):'未知';
@@ -102,6 +106,7 @@ async function read(signal,userScope){
 }
 
 export function releaseCenterDialog({owner,onOpen,request=read,onRollback,onReceipt,onDeploy,onDeploymentReceipt}){
+  const maintenance=maintenanceControls({owner});
   let dialog,controller;
   function close(){
     controller?.abort();controller=undefined;
@@ -134,6 +139,18 @@ export function releaseCenterDialog({owner,onOpen,request=read,onRollback,onRece
           action({target,container,generation:target.generation??report.generation,userScope,signal,refresh:load});
         });
         render(output,report,select(report.rollbackEnabled&&onRollback),select(onDeploy));
+        if(report.supervised&&(report.maintenanceEnabled||report.maintenanceKeys?.length)){
+          const section=node('article'),container=node('div');
+          section.append(node('h3','Host 核心维护'));
+          if(report.maintenanceEnabled)maintenance.onReceipt({container:section,userScope,signal,latest:report.lastMaintenance,supervised:true});
+          for(const key of report.maintenanceKeys??[]){
+            const preview=node('button','查看维护影响 · '+key);
+            preview.type='button';preview.dataset.maintenance=key;
+            preview.onclick=()=>maintenance.onMaintenance({key,container,userScope,signal,enabled:report.maintenanceEnabled});
+            section.append(preview);
+          }
+          section.append(container);output.prepend(section);
+        }
         if(report.supervised&&onDeploymentReceipt){
           const container=node('div');output.prepend(container);
           onDeploymentReceipt({container,userScope,signal,latest:report.lastDeployment});

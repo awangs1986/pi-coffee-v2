@@ -2,7 +2,6 @@ import {expect,it} from 'vitest';
 import {mkdtemp,mkdir,writeFile,readFile,rm,unlink} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
-import {randomUUID} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {ManagedPublicationGate} from '../src/host/managed-publication-gate.js';
@@ -10,9 +9,8 @@ import {ManagedNativeCustody} from '../src/host/managed-native.js';
 import {ManagedWriterFence} from '../src/host/managed-writer-fence.js';
 import {acquireFileLease} from '../src/host/linux-file-lease.js';
 import {durableJson} from '../src/host/restore-files.js';
-import {restorePlanDigest,type RestorePlan} from '../src/host/restore.js';
+import {approvedPlan} from './helpers/approved-restore-plan.js';
 
-function approvedPlan():RestorePlan{const plan:RestorePlan={schemaVersion:1,id:randomUUID(),scope:'synthetic-alice',taskId:'task',jobId:randomUUID(),requestedBy:'synthetic-alice',revision:1,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),state:'approved',phase:'prepared',approvedBy:'synthetic-alice',approvedRevision:1,plan:{conversation:{id:'task',cwd:'/synthetic/task',workspaceKind:'chat',branch:'main',createdAt:new Date().toISOString()},actions:[],expectedRegistry:null,registryDigest:'registry',registryIdentity:{dev:1,ino:2,uid:process.getuid!()},checkpointDirectory:'/synthetic/sealed',warnings:[]}};plan.digest=restorePlanDigest(plan);plan.approvalDigest=plan.digest;return plan;}
 
 it('actual process death releases the kernel lock but a fresh source Host still blocks every writer and native adoption until the same approved job completes',async()=>{
  const root=await mkdtemp(join(tmpdir(),'publication-restart-')),data=join(root,'data'),authority=join(root,'authority'),restoreRoot=join(authority,'restore');await mkdir(data,{mode:0o700});await mkdir(restoreRoot,{recursive:true,mode:0o700});const lock=join(authority,'group.lock'),options={path:join(authority,'publication.json'),groupId:'real-shared-source',restoreRoot};

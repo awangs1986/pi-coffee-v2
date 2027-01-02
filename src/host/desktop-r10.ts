@@ -1,6 +1,7 @@
 import {pathToFileURL} from 'node:url';
 import {desktopRelease,verifyDesktopPackage,type DesktopPackage,DesktopArtifactError,verifyDesktopAssets,verifyDesktopContract,verifyDesktopInstall} from './desktop-artifacts.js';
 import {registeredDisplays} from './desktop-display.js';
+import {configuredRustPairPins,installedRustPins,rustIndex,type RustPlatform,type RustPairPin} from './desktop-rust.js';
 import {DesktopJournal} from './desktop-journal.js';
 import type {DesktopBinding} from './desktop-provider.js';
 import {isTestingBinding,retireTurn,resolveAuthorizedWindowsTurn,type ManagedProvider,type WithdrawalListener,type DesktopWithdrawal,type DesktopAuthority} from './desktop-authority.js';
@@ -112,9 +113,33 @@ async function configuredLegacy(root:string,transfer?:TransferServer,initializeT
  }
 }
 
+async function rustProvider(rust:ReadonlyMap<RustPlatform,RustPairPin>,options:Options){
+ const ceiling=options.tasks??process.env.PI_COFFEE_DESKTOP_TASKS?.split(',').map(t=>t.trim());
+ const selected=process.env.PI_COFFEE_R16_TASKS?.split(',').map(t=>t.trim());
+ const tasks=selected?.filter(t=>!ceiling||ceiling.includes(t))??ceiling;
+ const mode=process.env.PI_COFFEE_R16_MODE??'business';
+ if(mode!=='view'&&mode!=='business')throw Error('desktop_not_configured');
+ const {createR16Provider}=await import('./desktop-r16.js');
+ return createR16Provider({...options,mode,tasks,assets:'',rust});
+}
+
 // Trusted release controller only. The staged role is immutable. A distinct
 // package path gives each version its own ESM graph. Never probe a device.
-export async function loadDesktopPackage(approved:DesktopPackage,options:Options){
+export async function loadDesktopPackage(approved:DesktopPackage&{assets?:string},options:Options){
+ if(approved.files.includes(rustIndex)){
+  if(process.env.PI_COFFEE_DESKTOP_SSH==='off'||process.env.PI_COFFEE_MANAGED_PROFILE_FILE)
+   throw Error('Desktop provider disabled');
+  const pins=await installedRustPins(approved);
+  if(!pins)throw Error('desktop_rust_release_mismatch');
+  const provider=await rustProvider(pins,options);
+  // One unavailable platform may be hidden at ordinary startup. A READY
+  // replacement, however, must be exactly the approved set or not switch.
+  if(provider.targetPlatforms?.size!==pins.size){
+   await provider.shutdown?.();
+   throw Error('desktop_rust_release_mismatch');
+  }
+  return provider;
+ }
  const assets=process.env.COFFEE_DESKTOP_ASSETS;
  if(!assets||process.env.PI_COFFEE_DESKTOP_SSH==='off')throw Error('Desktop provider disabled');
  const entry=await verifyDesktopPackage(approved);
@@ -132,6 +157,18 @@ export async function loadDesktopPackage(approved:DesktopPackage,options:Options
 // provider before listing tools. A failed admission never selects a fallback.
 export async function configuredDesktopProvider(root:string,transfer?:TransferServer,initializeTurn?:InitializeTurn,onReminder?:DesktopOptions['onReminder']):Promise<ManagedProvider|undefined>{
  if(process.env.PI_COFFEE_DESKTOP_SSH==='off')return;
+ // An explicitly pinned Rust delivery supersedes the old Windows-only
+ // installation. A rejected pair must not silently select another provider.
+ try {
+  const rust=await installedRustPins()??configuredRustPairPins();
+  if(rust){
+   if(process.env.PI_COFFEE_R16_MODE==='off'||process.env.PI_COFFEE_MANAGED_PROFILE_FILE)return;
+   return await rustProvider(rust,{root,transfer,initializeTurn,onReminder});
+  }
+ }catch{
+  console.warn('[pi-coffee] Rust Desktop Provider unavailable; remote command and file tools remain available');
+  return;
+ }
  const legacy=await configuredLegacy(root,transfer,initializeTurn,onReminder);
  const mode=process.env.PI_COFFEE_R16_MODE;
  if(!mode||mode==='off')return legacy;

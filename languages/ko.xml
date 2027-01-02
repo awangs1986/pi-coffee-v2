@@ -421,7 +421,7 @@
   <message id="ui.next-page">다음 페이지</message>
   <message id="ui.no">아니요</message>
   <message id="ui.ok">확인</message>
-  <message id="ui.ongoing-assistance-the-current-conversation-in-this-page-unt">지속 지원 · 지원 종료 시까지 이 페이지의 현재 대화에 적용</message>
+  <message id="ui.ongoing-assistance-the-current-conversation-in-this-page-unt">계속 지원 · 지원을 종료할 때까지 현재 대화에서만</message>
   <message id="ui.ongoing-goal">진행 중인 목표 ·</message>
   <message id="ui.ongoing-goal-2">진행 중인 목표</message>
   <message id="ui.ongoing-remote-assistance">지속 원격 지원</message>
@@ -543,9 +543,9 @@
   <message id="ui.view-repository-changes">저장소 변경사항 보기</message>
   <message id="ui.what-should-i-do-on-this-computer">이 컴퓨터에서 무엇을 할까요?</message>
   <message id="ui.windows-computer">Windows 컴퓨터</message>
-  <message id="ui.windows-working-directory-optional">Windows 작업 디렉터리 (선택 사항)</message>
+  <message id="ui.windows-working-directory-optional">작업 디렉터리 (선택 사항)</message>
   <message id="ui.work-gitea-project">Work · Gitea 프로젝트</message>
-  <message id="ui.work-tasks-under-this-account-share-this-windows-computer-us">이 계정의 Work 작업은 이 Windows 컴퓨터를 공유하며 Linux가 필요한 경우 WSL을 사용합니다. Agent는 필요할 때 원격 도구를 호출합니다. 일반적인 질의응답 시 연결하지 않으며 Chat에는 이 설정을 사용하지 않습니다.</message>
+  <message id="ui.work-tasks-under-this-account-share-this-windows-computer-us">이 계정의 전용 테스트 컴퓨터입니다. Windows에서는 WSL도 사용할 수 있습니다. Work에서 다른 테스트 컴퓨터를 지정할 수 있습니다. 일반적인 질문에는 연결하지 않으며 Chat에서는 이 설정을 사용하지 않습니다.</message>
   <message id="ui.workbench">워크벤치</message>
   <message id="ui.workbench-settings">워크벤치 설정</message>
   <message id="ui.workbench-settings-and-shortcuts">워크벤치 설정 및 단축키</message>

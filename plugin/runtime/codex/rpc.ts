@@ -57,6 +57,10 @@ export class CodexAppServer {
     return this.child !== undefined && !this.exited;
   }
 
+  get pid(): number|undefined {
+    return this.alive ? this.child?.pid : undefined;
+  }
+
   async start(clientName: string, clientVersion: string): Promise<void> {
     try { await mkdir(this.options.cwd, { recursive: true }); }
     catch { throw new NativeLaunchError('codex','native_workspace_unavailable'); }

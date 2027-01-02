@@ -106,6 +106,8 @@ export async function coldTransition({root,file,op,adapter,shared}){
    });
    await step('firstCheck',async()=>{
     await authorize(request);
+    await checkRecovery();
+    checkTime();
     return adapter.start(id,timing);
    },'owner');
    await step('listen',()=>adapter.listen(id),'health');
@@ -124,9 +126,13 @@ export async function coldTransition({root,file,op,adapter,shared}){
   }
   await durableJson(path,{binding,operationId});
   try{
-   publish('preflight');
+   // A confirmed cold deployment freezes admission before waiting. The
+   // legacy preflight gate only observes and would still allow new work.
+   publish('draining');
    pin=await timing.measure('taskWait',()=>drainWork({
-    publish,deadline,inspect:()=>adapter.inspect(),wait:()=>delay(250),
+    admissionFrozen:true,
+    publish:(phase,reason)=>publish(phase==='preflight'?'draining':phase,reason),
+    deadline,inspect:()=>adapter.inspect(),wait:()=>delay(250),
     force:async()=>adapter.escalated?await adapter.escalated(op)===true&&
       await adapter.authorize({...op,mode:'force'})===true:false,
     interrupt:async()=>{
@@ -165,6 +171,7 @@ export async function coldTransition({root,file,op,adapter,shared}){
    await authorize(op);
    must(await adapter.resume(),'health');paused=false;
    await confirm(target);
+   await checkRecovery();
    await authorize(op);
    // Publication is a durable decision. Losing its acknowledgement must
    // never dispatch a rollback against a possibly committed generation.
@@ -181,6 +188,9 @@ export async function coldTransition({root,file,op,adapter,shared}){
    const reason=failureCode(error);
    try{
     lease.assertHeld();
+    // An interrupt can already have reached the Host before a service stop.
+    // Never reopen admission or call that an unstarted cancellation.
+    if(!changed&&adapter.interruptPending?.())return await finish('unknown',before,reason);
     if(!changed){
      if(paused)must(await adapter.resume(),'health');
      must(await adapter.current()===before,'owner');
@@ -224,6 +234,7 @@ export async function coldTransition({root,file,op,adapter,shared}){
     await authorize(recovery);
     must(await adapter.resume(),'health');
     await confirm(before);
+    await checkRecovery();
     await authorize(recovery);
     if(adapter.accept){
      signedOff=true;

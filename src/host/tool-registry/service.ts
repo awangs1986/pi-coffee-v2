@@ -240,7 +240,32 @@ export class CoffeeTools {
  }
  private readonly pendingDesktop=new Map<string,Set<()=>void>>();
  private stopping=new Map<string,Promise<void>>();
+ private desktopStopUnknown=false;
+ desktopReturned(){
+  if(this.provider instanceof DesktopReleases&&this.provider.unavailable&&!this.provider.journal)return false;
+  try{return !this.stopping.size&&!this.desktopStopUnknown&&this.provider?.journal?.controlReturned()!==false;}
+  catch{return false;}
+ }
+ // Mask the capability before waiting. Closing a desktop must not end a
+ // command lease, change an SSH login or re-authorize this turn on re-enable.
+ async disableDesktop(){
+  if(this.policy.snapshot().desktop)throw Error('desktop_still_enabled');
+  for(const ch of this.channels.values()){
+   if(ch.continuation)ch.continuation.policy.desktop=false;
+   const round=ch.turn;
+   if(!round)continue;
+   const policy=this.turnPolicy.get(round);
+   if(policy)policy.desktop=false;
+   round.desktopStopped=true;
+   for(const item of round.resources.values())void this.detachDesktop(ch,item);
+  }
+  await Promise.all(this.stopping.values());
+  return this.desktopReturned();
+ }
  maintenanceBlocked(){
+  if(this.provider?.delivery?.release==='Rust'||this.provider instanceof DesktopReleases&&this.provider.unavailable){
+   try{if(!this.provider.journal?.retirement().ready)return true;}catch{return true;}
+  }
   return this.pendingDesktop.size>0||this.stopping.size>0||this.handoffs.size>0||
    [...this.activity.values()].some(row=>row.unknown||row.inFlight||row.revoking||row.unresolved);
  }
@@ -274,6 +299,12 @@ export class CoffeeTools {
   const {row,unknown}=await this.readSafety(scope,task,...roots);
   return {revision:row.revision,revoked:row.revoked,unknown:unknown||row.unknown,
    inFlight:row.inFlight,unresolved:row.unresolved,revoking:!!row.revoking||this.stopping.has(key(scope,task))};
+ }
+ /** Last synchronous check after all scopes have been read. A turn may own
+  * the channel, but cannot cross a revocation or an intervening operation. */
+ maintenanceToolReady(scope:string,task:string,revision:number){
+  const row=this.state(scope,task);
+  return row.revision===revision&&!row.unknown&&!row.inFlight&&!row.unresolved&&!row.revoking&&!row.revoked;
  }
  private readonly handoffs = new Set<string>();
  /** Compare the observed activity revision and stop admission synchronously.
@@ -649,6 +680,7 @@ export class CoffeeTools {
    if(!desktop.stopConfirmed()||replacing&&desktop.replacementBarrier())throw Error('desktop_stop_unconfirmed');
   }).catch(()=>{
    lease?.refs.pin('unconfirmed');
+   this.desktopStopUnknown=true;
    row.unknown=true;console.warn('[pi-coffee] desktop_stop_unconfirmed');
   }).finally(()=>{
    desktop.retire();
@@ -995,7 +1027,9 @@ export class CoffeeTools {
     const active=()=>ch.turn===round&&!round.preparationFailure&&!round.settling&&round.resources.get(origin)===turn&&
      (personal?!round.personalStopped:!round.desktopStopped&&!round.desktopRestricted&&(!dedicated||round.permissionVersion===b.manager?.permissionVersion));
     const policy=this.permissions(round);
-    if(!active()||!policy.desktop||!ch.provider||!selected?.windows||!purpose||
+    const platforms=ch.provider?.targetPlatforms;
+    if(!active()||!policy.desktop||!ch.provider||!selected||!purpose||
+       (platforms&&dedicated?!platforms.has(selected.platform):!selected.windows||platforms&&!platforms.has('windows'))||
        !dedicated&&!personal&&(!saved||!ch.provider.savedWindows||!selected.validLogin))return;
     const mode=ch.provider.viewOnly?'view':personal?(selected.assistanceMode??(text?desktopLimit(text):'view')):
      b.manager?await b.manager.desktopLimit(key(scope,task),'control',false).catch(unavailableDesktopLimit):'view';
@@ -1029,7 +1063,8 @@ export class CoffeeTools {
       runtimeId:ch.runtimeId,turn:leaseId,images:ch.client?.images===true,
       target:{purpose,alias:selected.alias,revision:selected.revision},
       signal,current};
-     authorize(binding,{purpose,runnerRoot,grantId:grant.id,mode,nativeDesktop:selected.nativeDesktop?true:undefined,current,stopped:()=>{stopped=true;},
+     authorize(binding,{purpose,runnerRoot,grantId:grant.id,platform:selected.platform==='wsl'?undefined:selected.platform,
+      mode,nativeDesktop:selected.nativeDesktop?true:undefined,current,stopped:()=>{stopped=true;},
       withConnection:async(open,attempt)=>{
        const connectionSignal=attempt?AbortSignal.any([signal,attempt]):signal;
        const check={signal:connectionSignal,current:async()=>!connectionSignal.aborted&&await current()&&!connectionSignal.aborted};

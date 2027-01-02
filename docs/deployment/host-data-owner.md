@@ -160,6 +160,23 @@ node dist/src/main.js host --reconcile-personal-volume
 
 所有根共用同一份耐久决定，任一根仍未签收时 Host 拒绝接管。中断后仅在同一 boot、全套证据与原决定逐字一致时可继续该决定。跨 boot 中断、设备冲突、旧告警变化、活跃所有者、未结发布或锁无法独占时停止，保留全部现场，交由维护人员核实。禁止重置锁、删除映射、恢复旧收据或重放一次性确认。独立启动 Host 后仍须验证入口、任务及写者，调度与个人来源冻结另行核实。多代格式不能回退至只认识首次映射的 Host 或原生监督器。
 
+### 已登记卷的自动启动核对
+
+在已经按[个人备份说明](personal-backup.md)启用多代卷和受管交接的站点，沿用 Supervisor 的 `recover-local` 作业和已验安装包。每次只比较本次挂载表、根文件系统和实际块设备的主次设备号。跨启动使用原资产记录、分区、根目录、组锁、正常关闭代及监督历史确认同卷。检查重复 WWN 时同时计入带和不带 `0x` 前缀的表示，获准设备继续按登记记录匹配。
+
+自动换号由原控制方核实外部写者。发布每份代次及所有权记录前，在原锁下复核交接期限，包含临时文件同步之后。若中途超时，保留已发布的记录，按上一节的中断规则核对。不得重新建立基线、覆盖旧任务或因重新启动自动解除备份冻结。
+
+从 Host 服务日志按实例查 `event=personal_volume` 的拒绝阶段。先查原作业，核对失败阶段对应的证据。
+
+| reason | 核对项 |
+|---|---|
+| `volume_registration`、`volume_root_ownership`、`volume_history` | 原登记、根锁与各根收据、设备映射和历史代次 |
+| `volume_mount_or_asset`、`volume_closed_epoch` | 挂载、受信资产、重复设备、同一关闭代、告警 |
+| `volume_scheduler_lock`、`volume_writer_lock`、`volume_writer_history`、`volume_publication` | 调度与物理锁、未决监督、发布和恢复操作 |
+| `volume_roots_or_handoff`、`volume_window`、`volume_evidence_changed`、`volume_journal` | 根配置、控制方交接与期限、失效证据或中途未完成的持久记录 |
+
+隔离演练必须使用已登记的合成测试卷。记录换号前后的启动与设备号、已有代次、新一代收据、原锁和任务读回。使用相同包核实 `/healthz`、授权的 `/api/release` 与 `/api/workspace`，复核调度器和备份任务数。对照错盘、重复资产和外部写者时，应在监听和发布新所有权之前拒绝。替身测试只能证明判断分支，不能代替同卷换号。
+
 ### 受管站点边界
 
 参照[首次接管与退出](supervisor-handover.md)及[随版本交付的运维技能](../../deploy/supervisor/skills/coffee-supervisor/SKILL.md)。已接管的角色由唯一 Supervisor 接收作业，旧触发目录停止接单。尚未接管时沿用原流程。首次迁移、停服、隔离演练均单独授权，不能把候选或演练摘要视为已在本站生效。

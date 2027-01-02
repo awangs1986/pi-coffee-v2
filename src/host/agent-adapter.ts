@@ -113,6 +113,8 @@ export interface AgentSession {
   backgroundState?(): Promise<{known:boolean;active:number}>;
   /** Stable opt-in instruction slot; never appends another historical message. */
   setTurnInstructions?(instructions:string|undefined):Promise<void>;
+  /** Host-only ancestry check. Never expose the process ID to the browser. */
+  administratorTestPid?():number|undefined;
   /** Input facts are out of band and are not a grant or a speech profile. */
   promptWithContext?(text:string,images:ImageInput[]|undefined,context:import('./input-context.js').InputContext):Promise<void|NativePromptAcceptance>;
   prompt(text: string, images?: ImageInput[], correlation?:{runId:string}): Promise<void | NativePromptAcceptance>;
@@ -155,6 +157,7 @@ export interface AgentRunEvidence {
 }
 
 export interface AgentSessionFactory {
+  administratorTestCodex?():ReturnType<typeof import('./administrator-test.js').testCodexRuntime>;
   /** An isolated Chat store, never a project runtime. Only Host-owned paths and capabilities. */
   isolatedChat?(root:string, runtime?:{extensions:string[];env:Record<string,string>}): {
     open(id:string, options:{requireExisting:boolean}):Promise<AgentSession>;

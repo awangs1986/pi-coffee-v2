@@ -123,7 +123,7 @@ export class DesktopTurn {
   if(signal.aborted||!await b.current())return refused('desktop_permission_changed');
   if(this.busy)return refused('desktop_busy');
   if(this.mode==='view'&&(name==='desktop.run'||args.requestControl===true))return refused('view_only');
-  if(name==='desktop.status'&&!this.session&&this.provider.delivery?.release!=='R16'){
+  if(name==='desktop.status'&&!this.session&&!['R16','Rust'].includes(this.provider.delivery?.release??'')){
    const previousStop=await this.provider.lastStop?.(b);
    if(!journal||previousStop?.operation?.status!=='effect_unknown')
     return {previousStop,status:'observed',state:'unverified',access:this.mode,purpose:b.target.purpose,alias:b.target.alias};
@@ -193,7 +193,7 @@ export class DesktopTurn {
       signal.aborted||old.signal.aborted)return refused('desktop_stop_unconfirmed');
     const next=await this.renew();
     if(!next||signal.aborted||!await next.current())return refused('desktop_permission_changed');
-    this.binding=next;this.session=undefined;this.saved=undefined;
+    this.binding=next;this.session=undefined;this.closing=undefined;this.saved=undefined;
     args={window:args.window,requestControl:false,image:false};
    }
    const b=this.binding;
@@ -256,7 +256,7 @@ export class DesktopTurn {
    // The device cannot attest a disk write. Only the provider's positive,
    // same-operation verification can settle a pending save-dialog receipt.
    const proof=r.fileEvidence;
-   if(name==='desktop.run'&&this.provider.delivery?.release!=='R16'&&reply.status==='ok'&&r.status==='effect_unknown'&&
+   if(name==='desktop.run'&&!['R16','Rust'].includes(this.provider.delivery?.release??'')&&reply.status==='ok'&&r.status==='effect_unknown'&&
       r.reason==='pending_receipt'&&r.dispatch==='sent'&&typeof r.id==='string'&&r.id&&
       r.progress==='waiting_reopen'&&proof&&typeof proof==='object'&&
       'state' in proof&&proof.state==='disk_verified'){
@@ -354,15 +354,18 @@ export class DesktopTurn {
  }
  stopConfirmed(){
   if(!this.session||!this.provider.journal)return true;
-  const receipt=this.provider.journal.latest(this.binding);
+  const receipt=this.provider.journal.withdrawal(this.binding);
   return receipt?.confirmed===true&&receipt.displayReturned!==false&&
    (receipt.display==='not_requested'||receipt.display==='returned');
  }
+ private closing?:Promise<void>;
  async close(){
-  if(!this.session)return;
+  if(this.session)await (this.closing??=this.closeSession(this.session));
+ }
+ private async closeSession(session:NonNullable<DesktopTurn['session']>){
   let timer:ReturnType<typeof setTimeout>|undefined;
   try{
-   await Promise.race([this.session.then(s=>s.close()),new Promise<never>((_,reject)=>{
+   await Promise.race([session.then(s=>s.close()),new Promise<never>((_,reject)=>{
     timer=setTimeout(()=>reject(Error('desktop_stop_timeout')),15000);
    })]);
    if(this.stopConfirmed()){this.device?.();this.device=undefined;}

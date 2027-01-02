@@ -1,4 +1,4 @@
-import {inputFacts,type InputContext} from '../../../src/host/input-context.js';
+import {currentTestInput,inputFacts,type InputContext} from '../../../src/host/input-context.js';
 import {launchWitness} from '../../../src/host/executor-rollback.js';
 import {scanForkTurns} from './fork-history.js';
 import {preparationFailure} from '../../../src/host/native-launch.js';
@@ -523,6 +523,7 @@ export class CodexSessionFactory implements PiSessionFactory {
       preparation:this.options.preparation,
       foregroundContext:this.options.foregroundContext,
       preparationConfig,
+      workMode:this.workMode,
       workTools:!!this.coffee&&!this.coffee.assistanceOnly,
       workStatus:!!this.reader,
       assistOnly:!!this.coffee?.assistanceOnly,
@@ -816,6 +817,7 @@ interface CodexSessionSettings {
   preparation?:boolean;
   preparationConfig:Obj;
   foregroundContext?:(text:string)=>Promise<string>;
+  workMode:boolean;
   workTools?:boolean;
   workStatus?:boolean;
   assistOnly?:boolean;
@@ -841,6 +843,7 @@ interface TurnLaunch {
   stop?:Promise<void>;
   observedId?:string;
   facts?:string;
+  expiresAt?:number;
   stopWhenKnown?:(turnId?:string)=>void;
 }
 
@@ -1055,16 +1058,26 @@ class CodexSession implements PiSession {
     return this.startTurn(text,images);
   }
 
+  administratorTestPid(){
+    if(this.goal?.status==='active'||this.settings.preparation||this.asyncQuestion)return;
+    if(this.settings.workMode&&!this.settings.assistOnly&&!this.settings.foregroundContext&&!this.stopped)
+      return this.server.pid;
+  }
+
   async promptWithContext(text:string,images:ImageInput[]|undefined,context:InputContext){
     if(text.trimStart().startsWith('/'))throw new DeliveryCancelledError('Remote input cannot run a native command');
+    if(context.kind==='administrator-test'){
+      if(!this.administratorTestPid()||!currentTestInput(context))throw new DeliveryCancelledError('Host test input unavailable');
+      return this.startTurn(text,images,undefined,inputFacts(context,'work'),context.expiresAt);
+    }
     const entry=this.settings.workTools?'work':this.settings.assistOnly?'chat':this.settings.workStatus?'status':undefined;
     if(!entry&&context.kind==='assistance')throw new DeliveryCancelledError('SSH assistance is unavailable');
     return this.startTurn(text,images,undefined,inputFacts(context,entry));
   }
 
-  private async startTurn(text:string,images?:ImageInput[],goal?:NativeGoal,facts?:string):Promise<NativePromptAcceptance|undefined> {
+  private async startTurn(text:string,images?:ImageInput[],goal?:NativeGoal,facts?:string,expiresAt?:number):Promise<NativePromptAcceptance|undefined> {
     if(this.starting||this.activeTurnId)throw new DeliveryCancelledError('A Codex turn is already starting or running; no new input sent');
-    const launch:TurnLaunch={facts,threadId:this.threadId,revision:this.turnRevision,sent:false,cancelled:false};
+    const launch:TurnLaunch={facts,expiresAt,threadId:this.threadId,revision:this.turnRevision,sent:false,cancelled:false};
     this.starting=launch;
     try{return await this.prepareTurn(launch,text,images,goal);}
     catch(error){
@@ -1105,6 +1118,14 @@ class CodexSession implements PiSession {
     const sourceOverrides=await this.refreshMishuContext();
     if(this.turnInstructions || this.settings.foregroundContext)await this.ensureNativeModeInstructions();
     assertCurrent();
+    if(launch.expiresAt!==undefined){
+      // Reject a restored active goal before marking a fresh thread nonempty.
+      const state=await goalCapability(this.server,this.threadId,'idle');
+      assertCurrent();
+      if(Date.now()>=launch.expiresAt)throw new DeliveryCancelledError('Host test input expired during preparation');
+      if(state==='conflict'||state==='unavailable'||!this.administratorTestPid())
+        throw new DeliveryCancelledError('Cannot verify an idle Codex goal for Host testing');
+    }
     this.nativeInputSeen=true;
     await this.updatePreferences({});
     assertCurrent();
@@ -1133,6 +1154,8 @@ class CodexSession implements PiSession {
     // enter the native mode slot. Never reuse the previous turn's application state.
     const context:Obj=launch.facts?{additionalContext:{pi_coffee_input:{kind:'application',value:launch.facts}}}:{};
     assertCurrent();
+    if(launch.expiresAt!==undefined&&(Date.now()>=launch.expiresAt||!this.administratorTestPid()))
+      throw new DeliveryCancelledError('Host test input cancelled or expired during preparation');
     launch.sent=true;
     const result = command?.[1]==='review'
       ? await this.server.request('review/start',{threadId:this.threadId,delivery:'inline',target:command[2]?{type:'custom',instructions:command[2]}:{type:'uncommittedChanges'}},30000) as Obj

@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {INDEPENDENT_SSH_RULE,PREVIOUS_HOST_ENVIRONMENT,PREVIOUS_WORK_POLICY,PREVIOUS_WORK_TARGET_RULE,PREVIOUS_WORK_TOOLS_HINT,revision3WorkHints} from '../session-instructions.js';
+import {INDEPENDENT_SSH_RULE,PREVIOUS_HOST_ENVIRONMENT,PREVIOUS_WORK_POLICY,PREVIOUS_WORK_TARGET_RULE,PREVIOUS_WORK_TOOLS_HINT,revision3WorkHints,revision4WorkHints} from '../session-instructions.js';
 export interface DesktopEndpoint {registry:true;url:string;token:string;access:'session'}
 const object={type:'object',additionalProperties:false} as const;
 export const fixedTools=[
@@ -155,6 +155,7 @@ const desktopHint='For authorized GUI work use desktop.inspect with window read-
 const targetGuard='Verify purpose=sshme with inspect before acting. Never read runner configuration, use a test machine or substitute another connection. If unavailable, stop and request /sshme again.';
 export const legacyAssistanceHints=[
  ...revision3WorkHints,
+ ...revision4WorkHints,
  revision3WorkHints[0]+' Use Coffee Tools for managed remote work and GUI. Check runner.inspect for managed target status. Use runner.select for explicit future test choices only.',
  'Within PI Coffee Work only, if tools fail check the same target with node "$PI_COFFEE_WORK_STATUS" ORIGIN [operationId] or ORIGIN test [linux|windows] [job]. Never replay uncertain actions or use shell GUI input.',
  PREVIOUS_HOST_ENVIRONMENT,PREVIOUS_WORK_TARGET_RULE,PREVIOUS_WORK_TOOLS_HINT,PREVIOUS_WORK_POLICY,

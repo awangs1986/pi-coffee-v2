@@ -1,3 +1,5 @@
+import {postChecks,scoped} from './candidate/scripts/lib/verification-risk.mjs';
+import {applicationEvidence} from './candidate/scripts/lib/verification-attempts.mjs';
 import {remoteReceipt} from './candidate/scripts/lib/remote-p0.mjs';
 import assert from 'node:assert/strict';
 import {readFile,readdir} from 'node:fs/promises';
@@ -19,30 +21,28 @@ const verified=await load('verified.json');
 const full=await readFile('full.log');
 assert.equal(verified.fullLogSha256,sha256(full),'verification log mismatch');
 await verifyOriginals(verified,full,name=>readFile(join(b,'previous',name)));
+const limited=scoped(verified.risk);
+const application=limited?undefined:applicationEvidence(full);
 const reviewBytes=await readFile(join(repo,'.coffee-verification/review.json'));
 const review=JSON.parse(reviewBytes);
-const plan=await load('candidate/scripts/verification-plan.json');
+const evidence=await readFile('review.md');
+const plan=await requireVerification(repo,identity,verified,{reviewBytes,evidence,full});
 for(const obj of [identity,verified,review]){
   assert.equal(obj.commit,sha);
   assert.equal(obj.tree,tree);
   assert.equal(obj.sourceFingerprint,identity.sourceFingerprint);
 }
 assert.equal(review.evidenceSha256,review_digest);
-assert.equal(verified.risk,'complete');
+assert.equal(verified.risk,plan.risk??'complete');
 assert.equal(verified.node,'v22.23.2');
 assert.ok(verified.startedAt&&verified.finishedAt);
-assert.deepEqual(plan.steps.map(s=>s.name),['check-without-mishu','goalplus-workspace','goalplus-activation']);
+if(!limited)assert.deepEqual(plan.steps.map(s=>s.name),['check-without-mishu','goalplus-workspace','goalplus-activation']);
 assert.deepEqual(verified.steps.map(s=>s.name),plan.steps.map(s=>s.name));
-await requireVerification(repo,identity,verified,{reviewBytes});
+const required=postChecks(verified.risk);
 assert.ok(JSON.stringify(verified.dependencies)===JSON.stringify(await dependencyArtifacts(join(repo,'node_modules'))),'dependency inventory mismatch');
-if(process.argv[2]==='verify')process.exit(0);
+if(process.argv[2]==='verify'){console.log(required.join(' '));process.exit(0);}
 assert.equal(process.argv[2],'archive');
 const after=(await readdir('results')).filter(f=>f.endsWith('.ok')).map(f=>f.slice(0,-3)).sort();
-const required=[
-  'stage-host','stage-web','stage-browser','http','http-r14','actual-client','pi-ack-0','codex-ack-0','pi-ack-1','codex-ack-1',
-  'installed-goal','standalone-kit','startup','roles','native-boundaries','cutover','codex-exit','mixed-new','mixed-neighbor',
-  'menu','network','recovery','browser-control','browser-preparation','browser-before-ack','browser-after-ack','browser-background'
-];
 assert.deepEqual(after,required.sort());
 for(const label of after){
   const log=await readFile(join('results',label+'.log'));
@@ -90,10 +90,10 @@ assert.equal(http.desktop.availability,'unavailable');
 assert.deepEqual(online.desktop,{policy:'runner-only',availability:'registered',version:'0.13.2'});
 const lines=full.toString().split('\n').filter(x=>/^ *Tests +\d+ passed|^ *Test Files +\d+ passed|^BROWSER |^VERIFY |^ *Duration  /.test(x)).map(s=>s.trim());
 const {commit,status,risk,startedAt,finishedAt,steps,planSha256,node}=verified;
-const remoteP0=remoteReceipt(full,{commit,tree,manifests});
-assert.ok(remoteP0.integration?.length,'remote integration evidence missing');
-assert.ok(lines.includes('BROWSER probe-remote-work.mjs'),'remote browser check missing');
-const summary={commit,tree,remoteP0,status,risk,startedAt,finishedAt,steps,planSha256,node,roles,lines,after,http,r16,r14:online.desktop,
+const remoteP0=limited?undefined:remoteReceipt(full,{commit,tree,manifests});
+if(!limited)assert.ok(remoteP0.integration?.length,'remote integration evidence missing');
+if(!limited)assert.ok(lines.includes('BROWSER probe-remote-work.mjs'),'remote browser check missing');
+const summary={commit,tree,remoteP0,application,...(limited?{stepLogs:verified.stepLogs}:{}),status,risk,startedAt,finishedAt,steps,planSha256,node,roles,lines,after,http,r16,r14:online.desktop,
   sourceFingerprint:identity.sourceFingerprint,reviewSha256:verified.reviewSha256,manifests,upstream:'loopback fixture, isolated Linux, no production sessions'};
 const {writeFile}=await import('node:fs/promises');
 await writeFile('verified-summary.json',JSON.stringify(summary,null,2)+'\n',{mode:0o600});

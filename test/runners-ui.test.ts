@@ -190,3 +190,20 @@ it('drops a stale private form even if the conversation changed immediately befo
  expect(editor.editing()).toBe(false);
  expect(attach).not.toHaveBeenCalled();expect(fetch).not.toHaveBeenCalled();
 });
+
+it('keeps the dedicated Linux SSH destination when its verified desktop pair is withdrawn',async()=>{
+ document.documentElement.innerHTML=readFileSync('public/index.html','utf8');
+ HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};
+ const row={id:'test',name:'test',host:'linux.invalid',username:'fixture',port:22,workdir:'/tmp',platform:'linux'};
+ const calls:any[]=[];
+ vi.stubGlobal('fetch',vi.fn(async(_url,init)=>{
+  calls.push(JSON.parse(init.body));
+  return {ok:true,json:async()=>({runners:[row],deviceDesktopReady:false})};
+ }));
+ initRunners({onOpen:vi.fn()});
+ document.getElementById('runners-btn')!.click();await tick();
+ expect((document.getElementById('runner-platform') as HTMLSelectElement)?.value).toBe('linux');
+ document.getElementById('runner-form')!.dispatchEvent(new Event('submit',{cancelable:true}));await tick();
+ expect(calls[1]).toMatchObject({action:'save',runner:row});
+ expect(document.getElementById('runners-status')!.textContent).toContain('SSH 仍可使用');
+});

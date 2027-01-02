@@ -231,3 +231,40 @@ it('does not request control from a restored provider until the same turn has re
   await turn.close();
  }finally{db.close();}
 });
+
+it.each(['stop_unknown','display_return_unconfirmed'] as const)(
+ 'keeps an unconfirmed %s across restart despite a worker exit',async reason=>{
+ const root=await directory(),{b}=binding(root);
+ let db=await DesktopJournal.open(root);
+ try{
+  db.opened(b,true);
+  db.stopped(b,{confirmed:true,displayReturned:true},reason);
+  db.close();db=await DesktopJournal.open(root);
+  expect(db.latest(b)).toMatchObject(reason==='stop_unknown'?{confirmed:false}:
+   {confirmed:true,display:'unconfirmed',displayReturned:false});
+  expect(db.retirement().ready).toBe(false);
+  expect(()=>db.opened({...b,generation:'v2'},true)).toThrow('desktop_stop_unconfirmed');
+ }finally{db.close();}
+});
+
+it('only accepts a stop receipt for the exact original turn and closes that session once',async()=>{
+ const root=await directory(),{b}=binding(root),db=await DesktopJournal.open(root);
+ const close=vi.fn(async()=>{db.stopped(b,{confirmed:true,displayReturned:true});});
+ const turn=new DesktopTurn({id:'desktop-runner',version:'0.17.0',delivery:{release:'Rust'},
+  journal:db,capabilities:[],async open(){
+   db.opened(b,true);
+   return {close,async invoke(){return {status:'ok',result:{status:'observed'}};}};
+  }},b,'control');
+ try{
+  await turn.invoke('desktop.status',{},b.signal,'read');
+  await Promise.all([turn.close(),turn.close()]);
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(turn.stopConfirmed()).toBe(true);
+  const later={...b,turn:randomUUID()};
+  db.opened(later,true);
+  db.stopped(later,{confirmed:false});
+  expect(turn.stopConfirmed()).toBe(true);
+  expect(db.latest(later)?.confirmed).toBe(false);
+  await turn.close();expect(close).toHaveBeenCalledTimes(1);
+ }finally{db.close();}
+});

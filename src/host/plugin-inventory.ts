@@ -39,7 +39,8 @@ export async function hostPluginInventory(options:HostServerOptions,installation
       row.state=desktop.availability==='registered'?'selected':'unavailable';
       row.source=provider?'external':'unknown';
       row.effectiveVersion=desktop.version;
-      row.installedVersion=(await metadata(join(root,'node_modules',provider?.delivery?.release==='R16'?'@computer-use/provider':'@pi-coffee/desktop-provider')))?.version;
+      row.installedVersion=provider?.delivery?.release==='Rust'||provider instanceof DesktopReleases&&provider.unavailable?desktop.version:
+       (await metadata(join(root,'node_modules',provider?.delivery?.release==='R16'?'@computer-use/provider':'@pi-coffee/desktop-provider')))?.version;
       if(provider instanceof DesktopReleases){row.management='controller';row.draining=provider.draining().length;}
       return row;
     }

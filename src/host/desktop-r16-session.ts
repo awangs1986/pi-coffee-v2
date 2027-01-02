@@ -12,7 +12,8 @@ const unknown=(operationId:string):DesktopReply=>({status:'effect_unknown',reaso
 function project(reply:Reply,id?:string):DesktopReply{
  const {image,...rest}=reply;
  const r=reply.result;
- if(id&&r.operationId!==undefined&&r.operationId!==id)return unknown(id);
+ if(id&&r.operationId!==id&&(r.operationId!==undefined||
+    reply.status==='ok'&&(r.status==='delivered'||r.status==='verified')))return unknown(id);
  if(id&&r.operationId===id&&r.id===undefined&&reply.status==='ok'&&
     (r.status==='delivered'||r.status==='verified'))rest.result={...r,id};
  if(image?.data&&(image.mimeType==='image/png'||image.mimeType==='image/jpeg'))

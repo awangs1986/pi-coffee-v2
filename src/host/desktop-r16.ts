@@ -12,11 +12,13 @@ import {adaptR16Session} from './desktop-r16-session.js';
 import {bindR16Transfer} from './desktop-r16-transfer.js';
 import type {LocalSendTarget,TransferServer} from './transfer.js';
 import {r16Transport} from './desktop-r16-transport.js';
+import {loadRustPair,rustTransfer,type RustPairPin,type RustPlatform} from './desktop-rust.js';
 
 type Candidate={
- root:string;assets:string;transfer?:TransferServer;tasks:readonly string[];mode:'view'|'business';
+ root:string;assets:string;transfer?:TransferServer;tasks?:readonly string[];mode:'view'|'business';
  initializeTurn?:InitializeTurn;onReminder?:DesktopOptions['onReminder'];
  channel?:(request:ChannelRequest)=>Promise<Connection>;
+ rust?:ReadonlyMap<RustPlatform,RustPairPin>;
 };
 type Lease={session:Session;close():Promise<void>};
 const listed=(tasks:readonly string[],scope:string,task:string)=>
@@ -24,9 +26,9 @@ const listed=(tasks:readonly string[],scope:string,task:string)=>
 const object=(properties:Record<string,unknown>,required:string[]=[])=>({type:'object',properties,required,additionalProperties:false});
 const natural={type:'integer',minimum:0},positive={type:'integer',minimum:1};
 const text={type:'string',minLength:1};
-function catalog({release,tools}:ReturnType<ComputerUse['describe']>):DesktopCapability[]{
- if(release.assistant!==R16.version||release.profile!==R16.profile||release.driver!==R16.driver||
-    release.protocol!==R16.protocol||release.buildId!==R16.buildId||tools.length!==3)throw Error('desktop_release_mismatch');
+function catalog({release,tools}:ReturnType<ComputerUse['describe']>,expected:ReturnType<ComputerUse['describe']>['release']):DesktopCapability[]{
+ if(release.assistant!==expected.assistant||release.profile!==expected.profile||release.driver!==expected.driver||
+    release.protocol!==expected.protocol||release.buildId!==expected.buildId||tools.length!==3)throw Error('desktop_release_mismatch');
  function schema(name:string,effect:string,properties:Record<string,unknown>,required:string[]=[]){
   const entry=tools.find(tool=>tool.name===name);
   if(!entry||entry.effect!==effect||JSON.stringify(entry.required)!==JSON.stringify(required)||
@@ -74,21 +76,46 @@ function scopedReports(live:Map<DesktopBinding,Lease>,store?:ReportStore):Report
 
 export async function createR16Provider(config:Candidate){
  const {root,assets,mode,tasks,channel,onReminder,initializeTurn}=config;
- if(!['view','business'].includes(mode)||!tasks.length)throw Error('desktop_not_authorized');
+ if(!['view','business'].includes(mode)||(!config.rust&&!tasks?.length))throw Error('desktop_not_authorized');
  const base=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
  const project=basename(base)==='dist'?dirname(base):base;
- await verifyR16Install(project,assets);
- if(fileURLToPath(import.meta.resolve(R16.name))!==resolve(project,'node_modules',R16.name,R16.entry))
-  throw Error('desktop_install_mismatch');
- const {createComputerUse}=await import('@computer-use/provider');
- const probe=createComputerUse({signal:new AbortController().signal,current:()=>false,async channel(){throw Error('unavailable');}});
- const capabilities=catalog(probe.describe());
- if(!(await probe.retire()).ready)throw Error('desktop_manifest_mismatch');
- const legacy=await verifyDesktopInstall().then(()=>import('@pi-coffee/desktop-provider')).catch(()=>undefined);
+ if(config.rust&&channel)throw Error('desktop_not_authorized');
+ if(!config.rust){
+  await verifyR16Install(project,assets);
+  if(fileURLToPath(import.meta.resolve(R16.name))!==resolve(project,'node_modules',R16.name,R16.entry))
+   throw Error('desktop_install_mismatch');
+ }
+ const r16=config.rust?undefined:await import('@computer-use/provider');
+ const baseOptions={signal:new AbortController().signal,current:async()=>false};
+ async function verifyCatalog(probe:ComputerUse,release:ReturnType<ComputerUse['describe']>['release']){
+  try{return catalog(probe.describe(),release);}
+  finally{if(!(await probe.retire()).ready)throw Error('desktop_manifest_mismatch');}
+ }
+ const rustPairs=new Map<RustPlatform,Awaited<ReturnType<typeof loadRustPair>>>();
+ let capabilities:DesktopCapability[]=[];
+ if(config.rust){
+  for(const [platform,pin] of config.rust){
+   try{
+    const pair=await loadRustPair(pin,mode,platform);
+    const probe=pair.connect({root,...baseOptions,async execute(){throw Error('unavailable');},
+     async launch(){throw Error('unavailable');}});
+    capabilities=await verifyCatalog(probe,pair.release);
+    rustPairs.set(platform,pair);
+   }catch{console.warn('[pi-coffee] desktop_rust_pair_unavailable',{platform});}
+  }
+  if(!rustPairs.size)throw Error('desktop_rust_release_mismatch');
+ }else{
+  const probe=r16!.createComputerUse({...baseOptions,async channel(){throw Error('unavailable');}});
+  capabilities=await verifyCatalog(probe,{assistant:R16.version,driver:R16.driver,profile:R16.profile,
+   protocol:R16.protocol,buildId:R16.buildId});
+ }
+ const version=rustPairs.values().next().value?.release.assistant??R16.version;
+ const legacy=config.rust?undefined:
+  await verifyDesktopInstall().then(()=>import('@pi-coffee/desktop-provider')).catch(()=>undefined);
  const journal=await DesktopJournal.open(root),listeners=new Set<WithdrawalListener>();
  const live=new Map<DesktopBinding,Lease>(),opening=new Set<Promise<unknown>>();
- const reports=scopedReports(live,legacy?.createReports(root));
- const accepts=(scope:string,task:string)=>!draining&&listed(tasks,scope,task);
+ const reports=scopedReports(live,rustPairs.values().next().value?.createReports(root)??legacy?.createReports(root));
+ const accepts=(scope:string,task:string)=>!draining&&(tasks?listed(tasks,scope,task):!!scope&&!!task);
  const lifetime=new AbortController();
  let draining=false,closing:Promise<{ready:boolean;reason?:string}>|undefined;
  const stopped=(b:DesktopBinding,receipt:Release,reason?:string)=>{
@@ -102,16 +129,22 @@ export async function createR16Provider(config:Candidate){
  async function open(b:DesktopBinding){
   const {scope,task,generation,target:{purpose,revision}}=b;
   const grant=await resolveAuthorizedWindowsTurn(b);
-  if(!grant||!accepts(scope,task)||!['view','background','control'].includes(grant.mode))throw Error('desktop_not_authorized');
+  if(!grant||!accepts(scope,task)||!['view','background','control'].includes(grant.mode))
+   throw Error('desktop_not_authorized');
+  const authorizedPlatform=grant.platform;
+  const rust=authorizedPlatform?rustPairs.get(authorizedPlatform):undefined;
+  if(config.rust&&(!rust||!isTestingBinding(b)&&authorizedPlatform!=='windows'))throw Error('desktop_not_authorized');
+  await rust?.verify();
   const level=mode==='view'?'view':grant.mode;
   const binding:Binding={scope,task,generation,target:{domain:purpose,revision},mode:level};
   const signal=AbortSignal.any([lifetime.signal,b.signal]);
   const current=async (ctx:Binding)=>!signal.aborted&&ctx.scope===scope&&ctx.task===task&&ctx.generation===generation&&
    ctx.target.domain===purpose&&ctx.target.revision===revision&&ctx.mode===level&&
    b.scope===scope&&b.task===task&&b.generation===generation&&b.target.purpose===purpose&&b.target.revision===revision&&
-   await resolveAuthorizedWindowsTurn(b)===grant&&!signal.aborted;
-  const transport=r16Transport(b,grant,assets);
-  const extensions:Extensions={images:b.images===true};
+   await resolveAuthorizedWindowsTurn(b)===grant&&grant.platform===authorizedPlatform&&!signal.aborted;
+  const platform=rust?.platform??'windows';
+  const transport=r16Transport(b,grant,assets,undefined,platform);
+  const extensions:Extensions&{linuxReconnect?:boolean;macReconnect?:boolean;posixFile?:string}={images:b.images===true};
   if(grant.nativeDesktop&&purpose==='saved'&&level==='control')extensions.allowLaunch=true;
   if(isTestingBinding(b)){
    if(level!=='view'){
@@ -129,9 +162,12 @@ export async function createR16Provider(config:Candidate){
     console.info('[pi-coffee] desktop_r16_event',{eventId:event.eventId,status:event.system.status});
    };
    const file=process.env.PI_COFFEE_DESKTOP_DISPLAY_FILE;
-   if(!channel&&file){
-    if(!legacy)throw Error('desktop_display_unavailable');
-    const display=await registeredR16Display(file,process.env.PI_COFFEE_DESKTOP_RDP_RUNTIME,b,grant,transport,legacy);
+   // Only the matching device policy can authorize unattended recovery.
+   if(rust&&platform!=='windows')extensions.posixFile=process.env.PI_COFFEE_DESKTOP_POSIX_FILE;
+   if(!channel&&file&&platform==='windows'){
+    const connector=rust??legacy;
+    if(!connector)throw Error('desktop_display_unavailable');
+    const display=await registeredR16Display(file,process.env.PI_COFFEE_DESKTOP_RDP_RUNTIME,b,grant,transport,connector,!!rust);
     if(display?.start){
      const start=display.start;
      display.start=request=>{journal.display(b,'unconfirmed');return start(request);};
@@ -140,13 +176,13 @@ export async function createR16Provider(config:Candidate){
    }
   }
   if(!await current(binding))throw Error('binding_changed');
-  const target:LocalSendTarget={scope,task,target:b.target.alias,revision,windows:true,
+  const target:LocalSendTarget={scope,task,generation,purpose,target:b.target.alias,revision,windows:platform==='windows',
    current:()=>current(binding),
    execute:({command,input,signal})=>transport.file({kind:'exec',command,localSendInput:input},binding,signal)
   };
   // One lifetime per binding. The package checks the remote cache before asking for a byte channel.
   const deadline=performance.now()+340000;
-  const managed=channel?undefined:bindR16Transfer({
+  const managed=channel||rust?undefined:bindR16Transfer({
    binding,signal,target,current,server:config.transfer?.directAvailable?config.transfer:undefined,
    remainingMs:()=>deadline-performance.now(),reserveMs:60000,
    scp:async({source,destination,signal})=>{
@@ -157,8 +193,12 @@ export async function createR16Provider(config:Candidate){
    onReceipt:entry=>console.info('[pi-coffee] desktop_r16_transfer_receipt',entry),
    onAttempt:entry=>console.info('[pi-coffee] desktop_r16_transfer_attempt',entry)
   });
-  const provider=channel?createComputerUse({root,signal,current,extensions,channel}):
-   createComputerUse({root,extensions,...transport,...managed!});
+  const commandOnly=platform==='windows'&&process.env.PI_COFFEE_RUST_COMMAND_ONLY==='1';
+  const provider=rust?rust.connect({root,signal,current,extensions,execute:transport.execute,launch:commandOnly?undefined:transport.launch,
+    executeCommand:transport.executeCommand,
+    ...rustTransfer(config.transfer,target,binding,transport)}):
+   channel?r16!.createComputerUse({root,signal,current,extensions,channel}):
+    r16!.createComputerUse({root,extensions,...transport,...managed!});
   let raw:Session;
   try{
    raw=await provider.open(binding);
@@ -168,9 +208,11 @@ export async function createR16Provider(config:Candidate){
   const adapted=adaptR16Session(raw,b,level,async()=>{
    let receipt:Release={confirmed:false},reason:string|undefined='stop_unknown';
    try{
-    receipt=await raw.close();
-    const retirement=await provider.retire();
-    reason=retirement.ready?undefined:retirement.reason??'stop_unknown';
+    try{receipt=await raw.close();}
+    finally{
+     const retirement=await provider.retire();
+     reason=retirement.ready?undefined:retirement.reason??'stop_unknown';
+    }
    }finally{
     signal.removeEventListener('abort',abort);
     live.delete(b);
@@ -193,8 +235,10 @@ export async function createR16Provider(config:Candidate){
   })();
  }
  const result:ManagedProvider & {retire:typeof retire}={
-  id:'desktop-runner',version:R16.version,delivery:{release:'R16',windowsPackageVersion:R16.version},
-  capabilities,savedWindows:true,viewOnly:mode==='view',journal,reports,accepts,retire,deliversReminders:!!onReminder,
+  id:'desktop-runner',version,delivery:{release:config.rust?'Rust':'R16',
+   windowsPackageVersion:!config.rust||rustPairs.has('windows')?version:undefined},
+  capabilities,savedWindows:!config.rust||rustPairs.has('windows'),viewOnly:mode==='view',
+  targetPlatforms:config.rust?new Set(rustPairs.keys()):undefined,journal,reports,accepts,retire,deliversReminders:!!onReminder,
   async open(b){
    if(draining)throw Error('provider_retired');
    const request=open(b);

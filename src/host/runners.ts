@@ -502,10 +502,12 @@ export class RunnerManager {
   return result.password;
  }
  private async decision(row:Runner):Promise<DesktopDecision|undefined>{
-  if(this.purpose!=='testing'||row.platform!=='windows')return;
+  if(this.purpose!=='testing'||row.platform==='wsl')return;
   // A dedicated runner is configured once. Ignore legacy checkbox files,
   // including an old 'off', without rewriting the inventory during upgrade.
-  if(this.decisionRoot===this.root){
+  // A pre-existing POSIX login is not a desktop grant. It must have been
+  // explicitly saved as the dedicated target from the authenticated form.
+  if(this.decisionRoot===this.root&&row.platform==='windows'){
    try{
     if(typeof row.id!=='string'||!idPattern.test(row.id))return;
     validate(row);
@@ -525,7 +527,7 @@ export class RunnerManager {
   }catch{return;}
  }
  private async webView(row:Runner,unique=true){
-  if(!unique||this.purpose!=='testing'||row.platform!=='windows')return view(row);
+  if(!unique||this.purpose!=='testing'||row.platform==='wsl')return view(row);
   const decision=await this.decision(row);
   // Older clients use this opaque edit tag. It cannot enable or disable a dedicated target.
   const desktopVersion=createHash('sha256').update(this.revision(row)+(decision?.id??'')).digest('hex');
@@ -800,11 +802,11 @@ export class RunnerManager {
  }
  // Only the authenticated /api/runners route calls this entrypoint. CLI,
  // SSHME and registry requests cannot opt into it via their request body.
- async handleWeb(input:Record<string,unknown>):Promise<unknown>{
+ async handleWeb(input:Record<string,unknown>,platforms?:ReadonlySet<string>):Promise<unknown>{
   if(this.purpose!=='testing')throw Error('仅支持 Windows 测试机');
-  return this.manage(input,true);
+  return this.manage(input,true,undefined,platforms);
  }
- private async manage(input:Record<string,unknown>,web:boolean,bindUploads?:BindUploads):Promise<unknown>{
+ private async manage(input:Record<string,unknown>,web:boolean,bindUploads?:BindUploads,platforms?:ReadonlySet<string>):Promise<unknown>{
   if(this.decisionRoot!==this.root&&!['list','desktop'].includes(String(input.action)))
    throw Error('共享的连接清单只允许读取设备及管理本实例的桌面授权');
   const continuous=Object.hasOwn(input,'continuous');
@@ -1024,12 +1026,15 @@ export class RunnerManager {
     return {ok:true};
    }
    const value=validate(input.runner),r=input.runner as Record<string,unknown>;
-   if(this.purpose==='testing'&&value.platform!=='windows')throw new Error('请配置 Windows 电脑；Linux 通过这台电脑的 WSL 运行');
    if(this.purpose==='sshme'&&!['windows','linux','macos'].includes(value.platform))throw new Error('Choose Windows, Linux or macOS');
    if(r.password!==undefined&&(!text(r.password,4096)))throw new Error('Invalid SSH password');
    if(r.clearPassword!==undefined&&typeof r.clearPassword!=='boolean')throw new Error('Invalid password option');
    const existing=r.id===undefined?undefined:rows.find(row=>row.id===r.id);
    if(r.id!==undefined&&(!idPattern.test(String(r.id))||!existing))throw new Error('Unknown runner');
+   const posix=this.purpose==='testing'&&value.platform!=='windows';
+   const supported=web&&platforms?.has(value.platform);
+   if(posix&&(value.platform==='wsl'||!supported&&existing?.platform!==value.platform))
+    throw new Error('请配置 Windows 电脑；Linux 通过这台电脑的 WSL 运行');
    if(asked&&existing)await verifyEdit(existing);
    if(existing?.credentialFile && !r.password && !r.clearPassword && ['host','port','username','platform'].some(key=>existing[key as keyof Runner]!==value[key as keyof typeof value]))throw new Error('SSH 地址或用户已改变，请重新输入密码或明确选择 SSH 密钥');
    if(!existing&&rows.length>=1)throw new Error('请编辑现有连接配置');
@@ -1061,6 +1066,7 @@ export class RunnerManager {
     throw error;
    }
    if(existing&&changed&&this.purpose==='testing')await rm(this.permissionPath(existing),{force:true});
+   if(posix&&supported)await this.decide(row,true);
    if(existing)await deletePrivateConnections(this.root,{id,keep:credentialFile})
     .catch(()=>{throw Error('登录已更新，但旧凭据未能清理，请重试保存');});
    return {runner:web?await this.webView(row,rows.length===1||!existing):view(row),

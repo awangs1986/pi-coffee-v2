@@ -60,7 +60,8 @@ it('SV-15 counts held and uncertain queues across cold scopes without opening an
  const {join}=await import('node:path');
  const {QueueStore}=await import('../src/host/queue-store.js');
  const {observeMaintenance}=await import('../src/host/maintenance-evidence.js');
- const workdir=await mkdtemp('/tmp/coffee-cold-');
+ const {tmpdir}=await import('node:os');
+ const workdir=await mkdtemp(join(tmpdir(),'coffee-cold-'));
  try{
   const path=join(workdir,'gitea-8','projects','.coffee');
   await mkdir(path,{mode:0o700,recursive:true});

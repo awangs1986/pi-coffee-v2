@@ -6,7 +6,7 @@
         "$NODE",
         "scripts/check.mjs",
         "--without-mishu",
-        "--retry-transient-tests"
+        "--retry-unstarted-tests"
       ]
     },
     {

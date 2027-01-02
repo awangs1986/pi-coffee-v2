@@ -30,6 +30,8 @@ export function publicDesktopPlugin(value:unknown) {
   const release=typeof row.release==='string' && /^R\d{1,4}(?:\.\d{1,4}){0,2}(?: RC\d{1,3})?$/.test(row.release)
     ? row.release : undefined;
   const windowsPackageVersion=pluginVersion(row.windowsPackageVersion);
+  if(row.release==='Rust')return {availability:'registered',version,release:'Rust',
+    ...(windowsPackageVersion===version?{windowsPackageVersion}:{})};
   return {availability:'registered',version,...(release && windowsPackageVersion ? {release,windowsPackageVersion} : {})};
 }
 

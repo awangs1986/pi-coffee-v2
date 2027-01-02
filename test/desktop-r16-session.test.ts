@@ -183,3 +183,17 @@ it('maps document verification and finish only on the still-authorized testing s
  expect(provider.checkResources).toHaveBeenCalledExactlyOnceWith('finish');
  await turn.close();
 });
+
+it('never settles an operation from an unrelated driver id or a receipt missing the Host ID',async()=>{
+ const {session,provider,acquire,invoke}=fixture();
+ await acquire();
+ const unlinked={status:'ok',result:{id:'device-only',dispatch:'sent',status:'verified'}};
+ provider.run.mockResolvedValueOnce(unlinked as any);
+ expect(await invoke('desktop.run',edit,'original')).toMatchObject({status:'effect_unknown',
+  result:{operationId:'original',canReplay:false}});
+ provider.receipt.mockResolvedValueOnce(unlinked);
+ expect(await session.receipt('original')).toMatchObject({status:'effect_unknown',result:{operationId:'original'}});
+ provider.receipt.mockResolvedValueOnce({...unlinked,result:{...unlinked.result,operationId:'original'}});
+ expect(await session.receipt('original')).toMatchObject({status:'ok',result:{id:'device-only',operationId:'original'}});
+ expect(provider.run).toHaveBeenCalledTimes(1);
+});

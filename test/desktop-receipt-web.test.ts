@@ -15,11 +15,11 @@ const cleanup:Array<()=>Promise<unknown>>=[];
 afterEach(async()=>{for(const close of cleanup.splice(0).reverse())await close();vi.restoreAllMocks();});
 const device={name:'PRIVATE',host:'work.invalid',port:22,username:'fixture',platform:'windows',workdir:''};
 const operationId='f55b24b2-d734-4517-9128-013e111c00bb';
-async function fixture(){
+async function fixture(platform:'windows'|'linux'='windows'){
  const root=await mkdtemp(join(tmpdir(),'coffee-desktop-receipt-'));
  cleanup.push(()=>rm(root,{recursive:true,force:true,maxRetries:4}));
  const manager=new RunnerManager(join(root,'runner')),sshme=new RunnerManager(join(root,'personal'),'sshme');
- const row=(await manager.handleWeb({action:'save',runner:device}) as any).runner;
+ const row=(await manager.handleWeb({action:'save',runner:{...device,platform}},new Set([platform])) as any).runner;
  const task:Conversation={id:'same',workspaceKind:'project',projectId:'p',engine:'pi',createdAt:'2026-12-01',archived:false,cwd:root,branch:'main'};
  const factory={list:async()=>[],delete:async()=>false,create:async()=>{throw Error('No native session');}};
  const open=vi.fn(async()=>{throw Error('No desktop input');});
@@ -32,9 +32,10 @@ async function fixture(){
    eventId:'PRIVATE',lastOperation:{id:'PRIVATE',status:'effect_unknown'},
    document:{operationId:'f55b24b2-d734-4517-9128-013e111c00bc',file:'disk_verified',progress:'reopened',path:'PRIVATE'},operation:{
     operationId,id:'PRIVATE',status:'effect_unknown',dispatch:'unknown',canReplay:false,
+    phase:'dispatch',reason:'receipt_unconfirmed',effect:'unknown',
     fileEvidence:{state:'observed',sha256:'PRIVATE'},progress:'PRIVATE'}} as const;
  });
- const provider:ManagedProvider={id:'desktop-runner',version:'0.10.0',open,capabilities:[],lastStop};
+ const provider:ManagedProvider={id:'desktop-runner',version:'0.10.0',open,capabilities:[],lastStop,targetPlatforms:new Set([platform])};
  const host=new HostServer({port:0,token:'test',factory,requireUser:true,desktopProvider:provider,
   scopeForUser:user=>{
    const workspaces=new Workspaces(join(root,user));
@@ -140,4 +141,17 @@ it.each(['saved','sshme'] as const)('shows the last %s stop via the current Work
  expect((await (await fetch(await f.web('bob'))).json()).receipt).toBeNull();
  await revoke();
  expect((await fetch(f.url)).status).toBe(404);
+});
+
+it('returns the authorized Linux operation, phase and bounded error over Web without opening a device',async()=>{
+ const f=await fixture('linux');
+ const response=await fetch(f.url);
+ expect(response.status).toBe(200);
+ const result=await response.json();
+ expect(result.receipt.operation).toMatchObject({operationId,status:'effect_unknown',dispatch:'unknown',
+  phase:'dispatch',reason:'receipt_unconfirmed',effect:'unknown',canReplay:false});
+ expect(JSON.stringify(result)).not.toContain('PRIVATE');
+ f.provider.targetPlatforms=new Set(['windows']);
+ expect((await fetch(f.url)).status).toBe(404);
+ expect(f.open).not.toHaveBeenCalled();
 });

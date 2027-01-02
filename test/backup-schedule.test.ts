@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {BackupCoordinator,WriterAdmissionFence} from '../src/host/backup.js';
 import {BackupRepository} from '../src/host/backup-repository.js';
-import {BackupJobRunner} from '../src/host/backup-job-runner.js';
+import {BackupJobRunner,scheduledBackupWindow} from '../src/host/backup-job-runner.js';
 import {HostServer} from '../src/host/server.js';
 import {Workspaces} from '../src/host/workspaces.js';
 
@@ -75,12 +75,27 @@ it.skipIf(!process.env.PI_COFFEE_TEST_RESTIC)('persists failure, stale, retry an
   status=await runner.status('alice');expect(status.coverage.state).toBe('complete');expect(status.runs[0].state).toBe('succeeded');
   expect(status.alerts.filter(a=>a.kind==='point-stale')).toHaveLength(1);expect(status.alerts.find(a=>a.kind==='point-stale')!.resolvedAt).toBe('2026-10-25T09:00:00.000Z');
   const successful=(await repository.jobs()).filter(j=>j.state==='succeeded');expect(successful).toHaveLength(2);
+  // A deployment reads the actual independent schedule and the exact
+  // repository job. It never calls tick, restores data or takes a new cut.
+  const protection=()=>scheduledBackupWindow(runner.root,['alice','bob'],()=>repository,()=>time);
+  const witness=await protection();
+  const job=status.runs[0].attempts.at(-1)!.id;
+  expect(witness.evidence).toEqual({kind:'scheduled',job,digest:expect.stringMatching(/^[0-9a-f]{64}$/)});
+  expect(JSON.stringify(witness.evidence)).not.toContain('alice');
+  expect((await repository.jobs()).filter(j=>j.state==='succeeded')).toHaveLength(2);
+  await expect(scheduledBackupWindow(runner.root,['other'],()=>repository,()=>time)).rejects.toMatchObject({releaseCode:'backup_scope'});
+  await expect(scheduledBackupWindow(runner.root,['alice'],()=>repository,()=>time+120001)).rejects.toMatchObject({releaseCode:'backup_expired'});
+  await rename(disk,disk+'-offline');
+  expect(()=>witness.assertHeld()).toThrow('protection');
+  await expect(protection()).rejects.toThrow('protection');
+  await rename(disk+'-offline',disk);
   // Model a repository service outage through its actual durable boundary.
   await rename(join(root,'repository'),join(root,'repository-offline'));await writeFile(join(root,'repository'),'unavailable service storage');
   status=await runner.status('alice');expect(status.coverage).toMatchObject({state:'unknown',repositoryAvailable:false});expect(status.coverage.points).toHaveLength(3);expect(status.coverage.points.every(p=>p.captureAt==='2026-10-25T08:01:00.000Z')).toBe(true);
   await runner.tick();expect((await runner.status('alice')).alerts.filter(a=>a.kind==='repository-unavailable'&&!a.resolvedAt)).toHaveLength(1);
   await rm(join(root,'repository'));await rename(join(root,'repository-offline'),join(root,'repository'));
 
+  await expect(protection()).rejects.toThrow('protection');
   await server.close();server=undefined;time=Date.parse('2026-10-26T08:00:00Z');await runner.tick();
   status=await runner.status('alice');expect(status.coverage.state).toBe('unknown');expect(status.coverage.points.every(p=>p.captureAt==='2026-10-25T08:01:00.000Z')).toBe(true);
   expect(status.alerts.filter(a=>a.kind==='inventory-unavailable'&&!a.resolvedAt)).toHaveLength(1);
@@ -117,7 +132,7 @@ it.skipIf(!process.env.PI_COFFEE_TEST_RESTIC)('reconciles a lost successful repo
   await coordinator.capture('alice','task','pi');const disk=join(root,'disk');await mkdir(disk,{mode:0o700});await repository.configure({destination:disk,binary:process.env.PI_COFFEE_TEST_RESTIC!});await repository.verifyRecoveryPackage(await repository.exportRecoveryPackage());
   const runner=new BackupJobRunner({root:join(root,'schedule'),repository,coordinator,now:()=>time});await runner.configure({revision:'ipc-v1',scopes:['alice']});await runner.updateInventory('alice',[{taskId:'task',engine:'pi'}]);
   const worker=join(root,'scheduler.mjs');await writeFile(worker,`
-import {BackupJobRunner} from ${JSON.stringify(pathToFileURL(join(process.cwd(),'dist/src/host/backup-job-runner.js')).href)};
+import {BackupJobRunner,scheduledBackupWindow} from ${JSON.stringify(pathToFileURL(join(process.cwd(),'dist/src/host/backup-job-runner.js')).href)};
 import {BackupCoordinator} from ${JSON.stringify(pathToFileURL(join(process.cwd(),'dist/src/host/backup.js')).href)};
 let sequence=0;const pending=new Map();process.on('message',message=>{const item=pending.get(message.id);if(item){pending.delete(message.id);message.error?item.reject(Object.assign(Error('transport error'),{code:message.error})):item.resolve(message.result);}});
 const call=(method,args=[])=>new Promise((resolve,reject)=>{const id=++sequence;pending.set(id,{resolve,reject});process.send({method,args,id});});

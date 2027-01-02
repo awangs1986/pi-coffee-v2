@@ -1,6 +1,6 @@
 // A combination selects bytes from whole independently verified releases.
 // It never relabels an old role directory or modifies its release.json.
-import {join,resolve} from 'node:path';
+import {isAbsolute,join,resolve} from 'node:path';
 import {homedir} from 'node:os';
 import {readFile,realpath} from 'node:fs/promises';
 import {isDeepStrictEqual} from 'node:util';
@@ -112,7 +112,9 @@ export async function recordCombination({mode,scope,combination,candidate,readRe
  const whole=await record(candidate,mode);
  const result=await record(combined,mode==='verify'&&whole.status==='READY'?'status':mode);
  requireMatch(result.status!=='READY'||whole.status==='READY','missing_release_ready');
- const checks=[...new Set([...(candidate.steps??[]),...(candidate.probes??[])])].map(name=>({name,status:'passed'}));
+ const checks=[...new Set([...(candidate.steps??[]),...(candidate.probes??[])])].map(name=>({
+  name,status:'passed',...(candidate.verification?.find(step=>step.name===name)??{})
+ }));
  return {...result,combinationSha256:sha256(JSON.stringify(scope)),scope,checks};
 }
 
@@ -126,9 +128,23 @@ export async function archiveRecord({candidate,records,root}){
  return record;
 }
 
-async function inspectSource(commit,repo,root,packages,archived=false){
+// Activation is separate from choosing a shorter plan. The issuer reopens
+// the original release and checks its full READY, including the sealed forge
+// observation. Never accept a chain of scoped approvals as the trust anchor.
+export async function requireRuleRelease(commit,{records,archive}){
+ requireMatch(commitId(commit)&&typeof archive==='string'&&isAbsolute(archive)&&
+  typeof records==='string'&&isAbsolute(records),'missing_rule_archive');
+ const base=join(archive,commit),repo=join(base,'source'),root=join(base,'candidate');
+ requireMatch(await realpath(repo)===repo,'redirected_rule_source');
+ const candidate=await inspectCandidate(repo,root,join(base,'packages'),{archived:true,ruleSource:true});
+ requireMatch(candidate.identity.commit===commit&&candidate.plan===await fileDigest(join(repo,'scripts/verification-plan.json'))&&
+  isDeepStrictEqual(candidate.steps,['check-without-mishu','goalplus-workspace','goalplus-activation']),'rule_not_complete');
+ return (await archiveRecord({candidate,records,root})).recordSha256;
+}
+
+async function inspectSource(commit,repo,root,packages,options){
  requireMatch(await realpath(repo)===repo,'redirected_root');
- const candidate=await inspectCandidate(repo,root,packages,{archived});
+ const candidate=await inspectCandidate(repo,root,packages,options);
  requireMatch(candidate.identity.commit===commit,'release_identity');
  const manifests={};
  for(const role of roles){
@@ -155,12 +171,12 @@ export async function qualifyCombination({mode='status',repo=process.cwd(),candi
  records=resolve(records);
  for(const commit of commits){
   if(commit===target.commit){
-   releases[commit]=await inspectSource(commit,resolve(repo),root,resolve(packages));
+   releases[commit]=await inspectSource(commit,resolve(repo),root,resolve(packages),{records,archive});
   }else{
    requireMatch(archive,'missing_archive');
    const base=resolve(archive,commit);
    const original=join(base,'candidate');
-   const source=await inspectSource(commit,join(base,'source'),original,join(base,'packages'),true);
+   const source=await inspectSource(commit,join(base,'source'),original,join(base,'packages'),{archived:true,records,archive});
    source.record=await archiveRecord({candidate:source.candidate,records,root:original});
    releases[commit]=source;
   }

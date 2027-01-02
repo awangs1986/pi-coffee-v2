@@ -250,3 +250,36 @@ it('requires a matching READY combination and external asset hash before prepari
   expect(f.events).toEqual(['load 0.13.2']);
  }finally{await f.close();}
 });
+
+it.each(['pi','codex'] as const)('withdraws %s desktop immediately on disable without ending SSH or reopening the grant',async engine=>{
+ const f=await setup(engine,false);
+ try{
+  await f.begin();
+  const old=await f.search();
+  await f.call(old.handle);
+  f.policy.change({instance:'fixture',expected:1,plugin:'desktop-runner',enabled:false,confirmed:true});
+  await Promise.all([f.tools.disableDesktop(),f.tools.disableDesktop()]);
+  expect(f.events.filter(e=>e==='close 0.13.2')).toHaveLength(1);
+  expect(f.tools.desktopReturned()).toBe(true);
+  f.policy.change({instance:'fixture',expected:2,plugin:'desktop-runner',enabled:true,confirmed:true});
+  expect(await f.search()).toBeUndefined();
+  expect((await f.send('search',{query:'runner.exec',origin:'testing'})).matches[0]).toMatchObject({name:'runner.exec'});
+  await f.begin();expect(await f.search()).toMatchObject({name:'desktop.inspect'});
+ }finally{await f.close();}
+});
+
+it('keeps an unacknowledged stop pending without a second dispatch or blocking ordinary commands',async()=>{
+ const f=await setup('codex',false,undefined,{stopFails:true});
+ try{
+  await f.begin();
+  const old=await f.search();
+  await f.call(old.handle);
+  f.policy.change({instance:'fixture',expected:1,plugin:'desktop-runner',enabled:false,confirmed:true});
+  expect(await f.tools.disableDesktop()).toBe(false);
+  expect(await f.tools.disableDesktop()).toBe(false);
+  expect(f.tools.maintenanceBlocked()).toBe(true);
+  expect(f.events.filter(e=>e==='close 0.13.2')).toHaveLength(1);
+  expect((await f.send('search',{query:'runner.exec',origin:'testing'})).matches[0]).toMatchObject({name:'runner.exec'});
+  expect(await f.search()).toBeUndefined();
+ }finally{await f.close();}
+});

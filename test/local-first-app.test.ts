@@ -133,6 +133,30 @@ function assistantEvent(engine: Engine, text: string, complete = false) {
   return complete ? { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text }] } } : { type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: text } };
 }
 
+it.each(['codex','pi'] as const)('sends an explicit %s administrator command once and retains only ordinary text for retry',async engine=>{
+  const app=await setup(engine,1,undefined,'project');
+  const socket=await app.select('a');
+  const form=document.querySelector<HTMLFormElement>('#composer')!;
+  const command='/administrator test check service';
+  draft(command);await tick(250);
+  expect(JSON.stringify(sessionStorage)).not.toContain('/administrator');
+  form.requestSubmit();await tick();
+  const sent=allFrames.filter(frame=>frame.type==='prompt');
+  expect(sent).toMatchObject([{text:command}]);
+  expect(thread().textContent).toContain('check service');
+  expect(thread().textContent).not.toContain('/administrator');
+  draft(command);form.requestSubmit();
+  expect(allFrames.filter(frame=>frame.type==='prompt')).toHaveLength(1);
+  draft('');
+  socket.receive({type:'error',requestId:sent[0].requestId,code:'operation_failed',message:'rejected'});
+  await tick();
+  const recover=Array.from(thread().querySelectorAll('button')).find(button=>button.textContent==='恢复到输入框');
+  expect(recover).toBeDefined();recover!.click();
+  expect(prompt().value).toBe('check service');
+  form.requestSubmit();
+  expect(allFrames.filter(frame=>frame.type==='prompt')).toMatchObject([{text:command},{text:'check service'}]);
+});
+
 it('offers a confirmed Web-side restart from the top-left menu when the Agent socket is down',async()=>{
  const {sockets,network}=await setup();
  const socket=sockets.at(-1)!;socket.close();socket.onclose({code:1006});

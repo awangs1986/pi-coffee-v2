@@ -14,7 +14,7 @@ import {sha} from '../src/host/restore-files.js';
 // A synthetic block-device witness for temporary files only. No executable has
 // an environment or CLI override for the actual mount / filesystem checks.
 const volume='f1000000-0000-4000-8000-000000000001';
-const kernel=vi.hoisted(()=>({boot:'',delta:0,asset:'',epoch:''}));
+const kernel=vi.hoisted(()=>({boot:'',delta:0,asset:'',epoch:'',expireOnSync:false,expired:false}));
 let layered:any;
 vi.mock('../src/host/custody-layers.js',()=>({custodyLayers:async()=>layered}));
 // Model a reboot without changing the real mounts, files, permissions or flocks.
@@ -33,6 +33,10 @@ vi.mock('node:fs/promises',async importOriginal=>{
   readFile:(path:string,...a:any[])=>kernel.boot&&path==='/proc/sys/kernel/random/boot_id'?Promise.resolve(kernel.boot):(fs.readFile as any)(path,...a),
   open:async(...a:any[])=>{
    const file=await (fs.open as any)(...a),stat=file.stat.bind(file);
+   if(kernel.expireOnSync&&String(a[0]).includes('/.restore-')){
+    const sync=file.sync.bind(file);
+    file.sync=async()=>{await sync();kernel.expired=true;};
+   }
    file.stat=async(...options:any[])=>renumber(await stat(...options));
    return file;
   }};
@@ -44,17 +48,18 @@ vi.mock('../src/host/personal-volume.js',()=>({
 const roots:string[]=[];
 afterEach(async()=>{
  layered=undefined;
- Object.assign(kernel,{boot:'',delta:0,asset:'',epoch:''});
+ Object.assign(kernel,{boot:'',delta:0,asset:'',epoch:'',expireOnSync:false,expired:false});
  for(const root of roots.splice(0))await rm(root,{recursive:true,force:true});
 });
 async function fixture(){
  // Reclaim needs exclusive leases up to the first owner-controlled directory.
  // TMPDIR may be below the user's home, sharing claims with unrelated Hosts.
  // The private fixture must be its own anchor, including when run as root.
- const parent=await lstat('/tmp');
+ const base=process.env.TMPDIR==='/dev/shm'?'/dev/shm':'/tmp';
+ const parent=await lstat(base);
  if(!parent.isDirectory() || (parent.uid===process.getuid?.() && !(parent.mode&0o022)))
-  throw Error('Personal reclaim fixture requires a shared Linux /tmp');
- const root=await mkdtemp('/tmp/personal-reclaim-');roots.push(root);
+  throw Error('Personal reclaim fixture requires a shared Linux temporary directory');
+ const root=await mkdtemp(join(base,'personal-reclaim-'));roots.push(root);
  const privateWrite=(file:string,value:unknown)=>writeFile(file,JSON.stringify(value),{mode:0o600});
  const runtime=join(root,'personal'),writers=join(runtime,'writers'),lock=join(runtime,'writers.lock');
  await mkdir(writers,{recursive:true,mode:0o700});
@@ -263,7 +268,7 @@ it('SV-33 uses the boot handoff only for a proven renumbering, never for enrollm
  await f.reclaim(digest);
  kernel.asset=sha('inventory');kernel.epoch='device-reclaim-'+digest;
  const authorize=vi.fn(async()=>{});
- const automatic=()=>reconcilePersonalVolume([f.root],f.options,authorize);
+ const automatic=()=>reconcilePersonalVolume([f.root],f.options,{confirm:authorize,assertConnected:()=>{}});
  await expect(automatic()).rejects.toThrow();
  expect(authorize).not.toHaveBeenCalled();
  await reconcilePersonalVolume([f.root],f.options);
@@ -276,7 +281,7 @@ it('SV-33 uses the boot handoff only for a proven renumbering, never for enrollm
  const backup=acquireFileLease(join(schedule,'runner.lock'),'exclusive');
  try{await expect(automatic()).rejects.toThrow();}finally{backup!.release();}
  expect(authorize).not.toHaveBeenCalled();
- await expect(reconcilePersonalVolume([f.root],f.options,async()=>{throw Error('stale supervisor');})).rejects.toThrow('stale supervisor');
+ await expect(reconcilePersonalVolume([f.root],f.options,{confirm:async()=>{throw Error('stale supervisor');},assertConnected:()=>{}})).rejects.toThrow('stale supervisor');
  expect(await automatic()).toEqual({generation:2,changed:true});
  const timer=acquireFileLease(join(schedule,'runner.lock'),'exclusive',false);
  try{expect(await automatic()).toEqual({generation:2,changed:false});}finally{timer!.release();}
@@ -287,6 +292,24 @@ it('SV-33 uses the boot handoff only for a proven renumbering, never for enrollm
  const personal=await PersonalBackup.open(f.root,owner.personalDevice);
  expect((await personal.sourceProof()).known).toBe(false);
  await owner.closed();
+});
+
+it.each(['before write','during sync'])('stops a renumbering when the boot window expires %s',async phase=>{
+ const f=await fixture(),{digest}=await f.reclaim();
+ await f.reclaim(digest);
+ kernel.asset=sha('inventory');kernel.epoch='device-reclaim-'+digest;
+ await reconcilePersonalVolume([f.root],f.options);
+ const owner=await readFile(f.record);
+ kernel.delta=7;kernel.boot=randomUUID();
+ const confirm=vi.fn(async()=>{
+  kernel.expired=phase==='before write';
+  kernel.expireOnSync=phase==='during sync';
+ });
+ const expired=()=>{if(kernel.expired)throw Error('expired');};
+ await expect(reconcilePersonalVolume([f.root],f.options,{confirm,assertConnected:expired})).rejects.toMatchObject({reason:'volume_window'});
+ expect(confirm).toHaveBeenCalledTimes(1);
+ expect(await readFile(f.record)).toEqual(owner);
+ await expect(lstat(join(f.runtime,'device-generation-2.json'))).rejects.toMatchObject({code:'ENOENT'});
 });
 
 it('SV-35 binds a proven history layer to the enrolled volume and original activity directory',async()=>{

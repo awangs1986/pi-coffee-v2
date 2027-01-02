@@ -20,6 +20,7 @@ import {mountOptionalSpeech} from './speech-bootstrap.js';
 import {initBackupControls} from './backup.js';
 import {storageDialog} from './storage-usage.js';
 import {CODEX_COMMANDS,parseCodexCommand} from './codex-commands.js';
+import {administratorTestDescription} from './administrator-test.js';
 import {goalSummary,initGoalControls} from './goal-controls.js';
 import {recentHistoryPanel,createRecentContent,historyRetry} from './recent-history.js';
 import {isProcessEvent,isTranscriptEvent} from './display-events.js';
@@ -254,7 +255,8 @@ const draftKey=()=>JSON.stringify([currentUser,activeId]);
 function queuedDraft(){return queuedPrompt?.sshmeDraft??queuedPrompt?.text;}
 function rememberTextDraft(){
   const pending=queuedDraft()??(temporaryPending?.first&&temporaryPending.task===activeId?temporaryPending.draft:undefined);
-  const entered=ui.prompt.value;
+  // A restored draft can be edited as ordinary text, never as past authority.
+  const entered=administratorTestDescription(ui.prompt.value)??ui.prompt.value;
   textDrafts.set(activeId,pending&&pending!==entered?[pending,entered].filter(Boolean).join('\n\n'):entered);
 }
 function flushTextDraft(){rememberTextDraft();textDrafts.flush();}
@@ -885,7 +887,7 @@ function flushFirstPrompt() {
   }
   const draft=ui.prompt.value,laterImages=attachments.filter(image=>!q.images?.includes(image));
   const files=completedUploads();
-  if(submitPrompt(q.text || (files.length ? '（附件）' : '（图片）'),q.images,q.sshmeId,undefined,true)===false){queuedPrompt=q;restoreQueuedPrompt();}
+  if(submitPrompt(q.text || (files.length ? '（附件）' : '（图片）'),q.images,q.sshmeId,undefined,true,undefined,q.administratorTest)===false){queuedPrompt=q;restoreQueuedPrompt();}
   else if(temporaryPending?.first)temporaryPending.laterImages=laterImages;
   else {ui.prompt.value=draft;attachments=laterImages;renderAttachments();autoGrow();refreshComposer();}
 }
@@ -1074,10 +1076,10 @@ async function switchMishuBrain(d) {
   const submission={action:'switchBrain',operationId,secretaryId:d.id,expectedRevision:d.revision,brainToken:d.brainToken,
     engine:d.engine,provider:d.model.provider,model:d.model.id};
   let result;
-  try {result=await mishuRequest(submission,AbortSignal.timeout(30000));}
+  try {result=await mishuRequest(submission,AbortSignal.timeout(30000),d.user);}
   catch(error) {
     if(error.status>=400 && error.status<500)throw error;
-    result=await mishuRequest({action:'openRoster',operationId},AbortSignal.timeout(15000));
+    result=await mishuRequest({action:'openRoster',operationId},AbortSignal.timeout(15000),d.user);
     if(result.committedRevision!==d.revision+1)throw Error('无法确认切换结果，请重新打开 MISHU 核对。');
   }
   if(d.user!==currentUser||d.id!==activeId||d.epoch!==taskSelectionEpoch)return;
@@ -2310,6 +2312,7 @@ async function whoAmI(epoch, signal, live=false) {
     if(previousUser!==verified)serviceHealth.close();
     currentUser = verified;
     if(previousUser!==currentUser){
+      closeMishuPanels();
       cancelTemporary();temporaryVault.clear();
       sshmePanel?.reset();
       if(!ui.pluginsModal.classList.contains('hidden'))closePlugins();
@@ -3281,7 +3284,10 @@ function renderDesktopReceipt(){
   const id=receipt.operation?.operationId;
   const fileId=receipt.document?.operationId;
   const validId=value=>typeof value==='string'&&/^[a-f0-9-]{36}$/i.test(value);
-  desktopStatus.title=[validId(id)?'操作号 '+id:'',validId(fileId)&&fileId!==id?'文档操作号 '+fileId:''].filter(Boolean).join(' · ');
+  const op=receipt.operation;
+  const fact=(label,value)=>typeof value==='string'&&/^[a-z_]{1,48}$/.test(value)?label+' '+value:'';
+  desktopStatus.title=[validId(id)?'操作号 '+id:'',validId(fileId)&&fileId!==id?'文档操作号 '+fileId:'',
+    fact('阶段',op?.phase),fact('原因',op?.reason),fact('效果',op?.effect)].filter(Boolean).join(' · ');
 }
 async function refreshDesktopReceipt(force=false){
   const task=currentTask();
@@ -4584,8 +4590,17 @@ $('#composer').addEventListener('submit', (event) => {
     toast('请从左上角的 MISHU 菜单选择关注的对话。');
     return;
   }
-  if(!assistance&&handleCodexSlash(entered))return;
-  const text = assistance?entered:codexSkillPrompt(entered);
+  const description=administratorTestDescription(entered);
+  if(description==='')return toast('请输入 /administrator test 和测试任务描述，请勿嵌套命令。');
+  if(description!==null){
+    if(assistance||temporary)return toast('管理员测试不能与临时登录或 SSHME 混用。');
+    if(streaming||compacting)return toast('请在当前任务结束后直接发送管理员测试命令。');
+    if((activeId?currentTask()?.workspaceKind:$('#task-kind').value)!=='project'||isSecretary())
+      return toast('管理员测试仅适用于普通 Work 对话。');
+  }
+  if(description===null&&!assistance&&handleCodexSlash(entered))return;
+  const text = description??(assistance?entered:codexSkillPrompt(entered));
+  const administratorTest=description!==null?{user:currentUser,connection:connectionEpoch}:undefined;
   if(text===null)return;
   const files = completedUploads();
   const pendingNewTaskFiles = !opened && filesAwaitingTransfer.length > 0;
@@ -4619,7 +4634,7 @@ $('#composer').addEventListener('submit', (event) => {
     return;
   }
   if(draftFiles.length){
-    queuedPrompt={text,images,sshmeId:sshmeRequestId};
+    queuedPrompt={text,images,sshmeId:sshmeRequestId,administratorTest};
     const pending=draftFiles;draftFiles=[];
     ui.prompt.value='';autoGrow();refreshComposer();
     void uploadFiles(pending).then(()=>flushFirstPrompt());
@@ -4629,7 +4644,7 @@ $('#composer').addEventListener('submit', (event) => {
   if (!opened) {
     // First message of a brand-new conversation: (re)use the in-flight open
     // and send once `history` confirms the Session.
-    queuedPrompt = { text, images,sshmeId:sshmeRequestId,sshmeDraft:assistance?.draft };
+    queuedPrompt = { text, images,sshmeId:sshmeRequestId,sshmeDraft:assistance?.draft,administratorTest };
     if(assistance)assistance.accepted=true;
     attachments = [];
     renderAttachments();
@@ -4640,7 +4655,7 @@ $('#composer').addEventListener('submit', (event) => {
     if (!pendingOpenId) openSession(null);
     return;
   }
-  const accepted=submitPrompt(text || (files.length ? '（附件）' : '（图片）'), images,sshmeRequestId);
+  const accepted=submitPrompt(text || (files.length ? '（附件）' : '（图片）'), images,sshmeRequestId,undefined,false,undefined,administratorTest);
   if(assistance)assistance.accepted=accepted===true;
 });
 const restartControls=createRestartController({notify:toast,scope:()=>currentUser,accepted:text=>{if(ui.prompt.value===text){ui.prompt.value='';ui.slash.classList.add('hidden');autoGrow();refreshComposer();}}});
@@ -4705,8 +4720,14 @@ async function reserveTemporary(split,draft,images,wireText,first) {
     }
   }
 }
-function submitPrompt(text, images,sshmeId,temporary,firstQueued=false,sshmeRelation) {
+function submitPrompt(text, images,sshmeId,temporary,firstQueued=false,sshmeRelation,administratorTest) {
   if(maintenanceError)return false;
+  // Neither regenerated history nor another command may mint a fresh request.
+  if(administratorTestDescription(text)!==null)return false;
+  if(administratorTest&&(administratorTest.user!==currentUser||administratorTest.connection!==connectionEpoch||
+     !opened||!activeId||streaming||sshmeId||temporary||sshmeRelation||currentLogins())){
+    toast('任务或连接已变化，请核对后重新输入管理员测试命令。');return false;
+  }
   const assistance=sshmeId?null:parseSshme(text);
   if(assistance!==null){openAssistance(assistance,text,images);return false;}
   if (!mishuEnabled && /^\/mishu(?:-|\s|$)/i.test(text.trim())) {
@@ -4747,7 +4768,9 @@ function submitPrompt(text, images,sshmeId,temporary,firstQueued=false,sshmeRela
   }
   const wireText = text + manifest;
   if(temporary&&temporary.wireText!==wireText)return false;
-  const frame = { v: 1, type: 'prompt', requestId: temporary?.requestId??sshmeId??'web-'+randomId(), text: wireText,...(activeRecoveryGeneration?{recoveryGeneration:activeRecoveryGeneration}:{}) };
+  // Only the authenticated submission carries the command. The outbox,
+  // optimistic history and regeneration controls retain the task body alone.
+  const frame = { v: 1, type: 'prompt', requestId: temporary?.requestId??sshmeId??'web-'+randomId(), text: administratorTest?'/administrator test '+wireText:wireText,...(activeRecoveryGeneration?{recoveryGeneration:activeRecoveryGeneration}:{}) };
   if(!temporary&&!sshmeId&&!images?.length&&!files.length&&sshmeRelation)
     frame.sshmeRelation=sshmeRelation;
   // Only the secretary's direct text prompts can establish a timed watch.
@@ -4819,14 +4842,18 @@ mountOptionalSpeech({
  onReady:instance=>{completionSpeech=instance;void instance.refresh();},
  onError:error=>{const button=$('#speech-master');button.disabled=true;button.hidden=false;button.textContent=error.kind==='compatibility'?'完成播报（组件不兼容，请更新页面）':'完成播报（组件暂不可用，自动重试中）';}
 });
-async function mishuRequest(body,signal) {
-  const response=await fetch('/api/mishu',{method:'POST',signal,headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+async function mishuRequest(body,signal,owner=currentUser) {
+  const check=()=>{if(owner!==currentUser)throw Object.assign(Error('账号已改变，请重新打开 MISHU。'),{status:409});};
+  check();
+  const response=await fetch('/api/mishu',{method:'POST',signal,headers:{'content-type':'application/json',
+    'x-coffee-expected-scope':encodeURIComponent(owner??'')},body:JSON.stringify(body)});
   const value=await response.json();
+  check();
   if(!response.ok)throw Object.assign(Error(value.error||'MISHU 设置失败'), {status:response.status});
   return value;
 }
 const mishuRoster=initMishuRoster({
-  overlay:$('#mishu-roster'), dialogs, request:mishuRequest, onRead:setMishuSecretary,
+  overlay:$('#mishu-roster'), dialogs, scope:()=>currentUser, request:mishuRequest, onRead:setMishuSecretary,
   onSaved(snapshot, attached) {
     showArchived=false;
     setMishuSecretary(snapshot);

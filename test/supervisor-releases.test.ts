@@ -171,3 +171,16 @@ linux('SV-36 separates a live scheduler and a recovered Host from frozen persona
   expect((await read('id:42')).backup).toMatchObject({scheduler:'active',source:'unknown',generation:null,changed:null});
  }finally{await new Promise<void>(done=>server.close(done));await rm(root,{recursive:true,force:true});}
 });
+
+linux('projects only recognized backup and format blockers from a sealed release preview',async()=>{
+ const {preview}=await import('../scripts/lib/supervisor-releases.mjs');
+ const plan={side:'target',role:'host',key:'core',combinationSha256:'1'.repeat(64)};
+ const receipt={status:'READY',recordSha256:'2'.repeat(64),combinationSha256:plan.combinationSha256};
+ const blocked=async(reasons:string[])=>preview(plan,{status:{current:{generation:1}},client:{
+  command:async()=>({receipt,status:'blocked',reasons})}});
+ for(const code of ['backup_schedule','backup_scope','backup_coverage','backup_expired','backup_changed',
+  'backup_repository','backup_protection','incompatible_data_format']){
+  expect((await blocked(['private-value',code])).preview.reasons).toEqual([code]);
+ }
+ expect((await blocked(['private-value'])).preview.reasons).toEqual(['candidate_unavailable']);
+});

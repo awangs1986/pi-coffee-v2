@@ -1,16 +1,45 @@
 import {lstat,readdir,realpath} from 'node:fs/promises';
+import {setTimeout as delay} from 'node:timers/promises';
 import {join,resolve} from 'node:path';
 import {normalizeUsername} from '../shared/identity.js';
 import {QueueStore,type StoredInput} from './queue-store.js';
 import {LEGACY_BACKUP_SCOPE} from './backup.js';
 import {managedScopeLayout} from './managed-source-layout.js';
 import {openReceiptStore} from './receipt-store.js';
+import type {Conversation} from './workspaces.js';
 import {exists,readJson,sha} from './restore-files.js';
 
 export type MaintenanceRoots={workdir:string;projectRoot:string;sessionRoot?:string;
  runnerRoot:string;desktopRoots:string[];managedParent?:string};
-type Active=ReadonlyMap<string,ReadonlySet<string>>;
+type Active=ReadonlyMap<string,ReadonlyMap<string,readonly string[]>>;
+
+export function maintenanceBinding(task:Conversation){
+ return sha(JSON.stringify([task.id,task.cwd,task.taskRoot,task.workspaceKind,task.engine,task.nativeBinding,
+  task.repositoryRevision,task.preparationId,task.recoveryReceipt,task.archived,task.workspaceRemoved,
+  task.cleanupStarted,task.quiesced,task.creationState,task.runState,task.lastRunStatus]));
+}
 const unknown=()=>Error('unknown_delivery');
+
+// Stable across shutdown and rollback. The active Host separately pins
+// dev/ino at the interrupt boundary. A disk can be renumbered on recovery,
+// so its live device number must not become a persistent task identity.
+async function continuityBinding(name:string,task:Conversation){
+ let inode:string|undefined;
+ if(task.cwd&&!task.workspaceRemoved){
+  const info=await lstat(task.cwd,{bigint:true}).catch(error=>{
+   if(error.code!=='ENOENT')throw error;
+  });
+  if(info){
+   if(!info.isDirectory()||await realpath(task.cwd)!==task.cwd)throw unknown();
+   inode=String(info.ino);
+  }
+ }
+ const engine=task.engine??'pi';
+ return sha(JSON.stringify([name,task.id,engine,task.nativeBinding?.id??(engine==='pi'?task.id:undefined),
+  task.cwd,inode,task.taskRoot,task.workspaceKind,task.repositoryRevision,task.preparationId,
+  task.recoveryReceipt?.operationId,task.recoveryReceipt?.digest,task.contextReset?.id,
+  task.takeoverSegments?.at(-1)?.id,task.workspaceRemoved===true]));
+}
 
 export function queueEvidence(queues:StoredInput[][]){
  const held:string[][]=[],seen=new Set<string>();
@@ -44,22 +73,39 @@ async function devicesPending(root:string,kind:'desktop'|'tools'){
  }finally{db.close();}
 }
 
-async function unknownCommands(path:string,live:boolean,queue:StoredInput[],generation:string){
- if(!await exists(path))return false;
- const info=await lstat(path);
- if(!info.isFile()||info.nlink!==1||info.uid!==process.getuid?.()||info.mode&0o077||await realpath(path)!==path)throw unknown();
+async function commandEvidence(path:string,requests:readonly string[]|undefined,queue:StoredInput[],generation:string){
+ if(!await exists(path))return {uncertain:false,receipt:undefined};
  const {DatabaseSync}=await import('node:sqlite');
- const db=new DatabaseSync(path,{readOnly:true});
- try{
-  for(const row of db.prepare('SELECT id,body FROM receipts WHERE generation=?').iterate(generation)){
+ const original=await lstat(path);
+ // A journal writer can hold an exclusive lock for a short commit. Yield
+ // between read-only observations, never waiting synchronously on the Host.
+ const pauses=[20,60];
+ for(let attempt=0;;attempt++){
+  const info=attempt?await lstat(path):original;
+  if(info.dev!==original.dev||info.ino!==original.ino||!info.isFile()||info.nlink!==1||
+    info.uid!==process.getuid?.()||info.mode&0o077||await realpath(path)!==path)throw unknown();
+  try{
+   const db=new DatabaseSync(path,{readOnly:true});
+   try{return inspect(db);}finally{db.close();}
+  }catch(error){
+   if((error as {errcode?:number}).errcode!==5||attempt>=pauses.length)throw error;
+  }
+  await delay(pauses[attempt]);
+ }
+ function inspect(db:import('node:sqlite').DatabaseSync){
+  let receipt:string|undefined;
+  for(const row of db.prepare('SELECT id,body,inputDigest FROM receipts WHERE generation=?').iterate(generation)){
    const command=JSON.parse(String(row.body));
    if(command.requestId!==row.id)throw unknown();
-   if(['settled','cancelled'].includes(command.state)||command.state==='running'&&live||
+   if(command.state==='running'&&requests?.includes(command.requestId)){
+    receipt=sha(JSON.stringify([generation,row.body,row.inputDigest]));continue;
+   }
+   if(['settled','cancelled'].includes(command.state)||
     command.state==='accepted'&&queue.some(item=>item.requestId===row.id))continue;
-   return true;
+   return {uncertain:true,receipt};
   }
-  return false;
- }finally{db.close();}
+  return {uncertain:false,receipt};
+ }
 }
 
 /** Passive all-scope census. Opening Workspaces here would reconcile a cold
@@ -77,7 +123,8 @@ export async function observeMaintenance(roots:MaintenanceRoots,active:Active){
  }
  for(const scope of active.keys())if(!scopes.has(scope))throw unknown();
  if(!scopes.size||new Set(scopes.values()).size!==scopes.size)throw unknown();
- const queues:StoredInput[][]=[],identities:string[]=[];
+ const queues:StoredInput[][]=[],identities:string[]=[],bindings:string[]=[];
+ const running=new Map<string,{binding:string;receipt?:string;held:string[]}>();
  let tasks=0,devices=false,writes=false,uncertain=0;
  for(const name of [...scopes.keys()].sort()){
   const folder=join(scopes.get(name)!,'.coffee'),state=join(folder,'state.json');
@@ -104,15 +151,19 @@ export async function observeMaintenance(roots:MaintenanceRoots,active:Active){
    }
    const rows=await store.read(id);
    queues.push(rows);
+   bindings.push(await continuityBinding(name,task));
    identities.push(sha(JSON.stringify([name,id,task.recoveryReceipt?.operationId])));
    const live=active.get(name)?.has(id)??false;
    writes||=(!live&&(task.runState==='running'||task.lastRunStatus==='running'))||
-    task.creationState==='creating'||task.takeover?.status==='preparing'||task.forking?.status==='preparing'||
+    task.nativeBinding?.writers==='unknown'||task.creationState==='creating'||task.takeover?.status==='preparing'||task.forking?.status==='preparing'||
     task.fork?.status==='preparing'||task.nativeBinding?.state==='starting'||!!task.cleanupStarted&&!task.workspaceRemoved;
    const journal=join(folder,'command-journal',sha(name+'\0'+id)+'.sqlite');
-   if(await unknownCommands(journal,live,rows,task.recoveryReceipt?.operationId??''))uncertain++;
+   const command=await commandEvidence(journal,active.get(name)?.get(id),rows,task.recoveryReceipt?.operationId??'');
+   if(command.uncertain)uncertain++;
+   if(live)running.set(JSON.stringify([name,id]),{binding:maintenanceBinding(task),receipt:command.receipt,
+    held:rows.filter(row=>row.held).map(row=>row.id)});
   }
-  for(const id of active.get(name)??[])if(!ids.has(id))throw unknown();
+  for(const id of active.get(name)?.keys()??[])if(!ids.has(id))throw unknown();
   if(await exists(directory))for(const file of await readdir(directory)){
    if(files.has(file))continue;
    if(!/^[a-f0-9]{64}\.json$/.test(file))throw unknown();
@@ -122,6 +173,7 @@ export async function observeMaintenance(roots:MaintenanceRoots,active:Active){
  }
  for(const root of roots.desktopRoots)devices||=await devicesPending(root,'desktop');
  const evidence=queueEvidence(queues);
- return {scopes:scopes.size,tasks,devices,writes,queues:{...evidence,unknown:evidence.unknown+uncertain,
-  digest:sha(JSON.stringify([identities,evidence.digest]))}};
+ const digest=sha(JSON.stringify([identities,evidence.digest]));
+ return {running,scopes:scopes.size,tasks,devices,writes,continuity:sha(JSON.stringify([bindings,digest])),
+  queues:{...evidence,unknown:evidence.unknown+uncertain,digest}};
 }

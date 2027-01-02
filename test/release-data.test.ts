@@ -45,3 +45,9 @@ it('rejects unknown custody, pending durable recovery or changed mount without p
  state.mount='other';expect(()=>guard.assertHeld()).toThrow('authority');guard.release();
  expect(()=>guard.assertHeld()).toThrow('authority');
 });
+
+it('never borrows a scheduled backup to authorize a different live data format',async()=>{
+ const state=facts(),source={observe:()=>state,assertHeld(){}};
+ const next={...schema,write:2};
+ await expect(releaseDataWindow(source,{from:next,to:next,rollback:schema})).rejects.toThrow('format');
+});

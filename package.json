@@ -1,6 +1,6 @@
 {
   "name": "pi-coffee-server",
-  "version": "2.1.2",
+  "version": "2.1.3",
   "private": true,
   "repository": {"type": "git", "url": "https://github.com/awangs1986/pi-coffee-v2.git"},
   "description": "PI Coffee V2 — Host, Web, Relay and Agent plugins",
@@ -9,7 +9,7 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "build": "npm run build --workspaces && node scripts/clean.mjs && tsc -p tsconfig.json && node scripts/build-linux-kernel.mjs && node scripts/copy-runtime.mjs && node scripts/build-vendor.mjs && node scripts/copy-public.mjs",
+    "build": "npm run build --workspaces && node scripts/clean.mjs && tsc -p tsconfig.json && node scripts/build-linux-kernel.mjs && node scripts/copy-runtime.mjs && node scripts/release-content.mjs vendor && node scripts/copy-public.mjs",
     "test": "vitest run",
     "check": "node scripts/check.mjs",
     "check:remote": "node scripts/check.mjs --remote",

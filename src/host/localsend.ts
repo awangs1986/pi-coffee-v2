@@ -12,6 +12,8 @@ import {deliveryFingerprint} from './answer-deliveries.js';
 export interface LocalSendTarget {
   scope: string;
   task: string;
+  generation?: string;
+  purpose?: string;
   target: string;
   revision: string;
   windows?: boolean;
@@ -46,7 +48,7 @@ type Offer = {
 };
 type Entry = {owner: string; object: string; result: LocalSendReceipt; until: number};
 const digest = (...items: unknown[]) => createHash('sha256').update(JSON.stringify(items)).digest('hex');
-const owner = (t: LocalSendTarget) => digest(t.scope, t.task, t.target, t.revision, !!t.windows);
+const owner = (t: LocalSendTarget) => digest(t.scope, t.task, t.generation, t.purpose, t.target, t.revision, !!t.windows);
 const unknown = (operationId: string): LocalSendReceipt => ({operationId, via: 'localsend', state: 'unknown', bytes: 0});
 type Endpoint = {url: string; fingerprint: string; pin: string; limit: number};
 
@@ -108,7 +110,8 @@ export class LocalSendTransfers {
       result: unknown(operationId), until: Date.now() + 86400000};
     try {
       const endpoint = this.endpoint();
-      if (!endpoint || !await target.current() || signal.aborted) return refused;
+      if (!endpoint || !await target.current() || signal.aborted)
+        return this.entries.has(operationId) ? unknown(operationId) : refused;
       const prior = this.entries.get(operationId);
       if (prior) return prior.until > Date.now() && prior.owner === row.owner && prior.object === row.object ? {...prior.result} : unknown(operationId);
       if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > endpoint.limit || !/^[a-f0-9]{64}$/.test(sha256) ||
@@ -159,7 +162,9 @@ export class LocalSendTransfers {
         this.active--;
       }
     } catch {
-      if (this.entries.get(operationId) === row) this.entries.delete(operationId);
+      const prior = this.entries.get(operationId);
+      if (prior && prior !== row) return unknown(operationId);
+      if (prior === row) this.entries.delete(operationId);
       return refused;
     }
   }

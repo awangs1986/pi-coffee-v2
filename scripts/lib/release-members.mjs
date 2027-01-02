@@ -4,7 +4,7 @@ import {join,resolve} from 'node:path';
 import {lstat,readFile,realpath} from 'node:fs/promises';
 import {sha256} from './artifacts.mjs';
 import {partDigest} from './release-combination.mjs';
-import {prepareDesktopMember} from './desktop-activation.mjs';
+import {desktopMemberSource,prepareDesktopMember} from './desktop-activation.mjs';
 import {qualifiedWebArtifact} from './web-activation.mjs';
 import {qualifiedBusinessArtifact} from './business-activation.mjs';
 
@@ -109,26 +109,31 @@ export async function prepareMember(controllers,receipt,options,key,side='target
   }
   dispose=()=>{};
  }else if(type==='desktop'){
-  if(!source.files?.every(name=>name.startsWith('node_modules/@pi-coffee/desktop-provider/')))
-   throw Error('Unsupported desktop package');
-  if(!options.desktop?.root||process.env.PI_COFFEE_DESKTOP_SSH==='off'||process.env.PI_COFFEE_MANAGED_PROFILE_FILE)
-   throw Error('Desktop upgrade is not enabled');
+  if(!source.files?.length)throw Error('Unsupported desktop package');
+  const enabled=options.desktop?.root&&process.env.PI_COFFEE_DESKTOP_SSH!=='off'&&!process.env.PI_COFFEE_MANAGED_PROFILE_FILE;
+  const member=desktopMemberSource(root,part,[...source.files],options.desktop);
   if(!initial&&side==='target'&&source.commit===receipt.commit){
+   if(!enabled)throw Error('Desktop upgrade is not enabled');
    const next=await prepareDesktopMember(controller,receipt,options);
    check=next.assertReady;commit=next.activate;dispose=next.discard;
   }else{
    // Initial and rollback selections may refer to a different sealed Host
    // archive than the incoming candidate. Never rewrite the receipt to fit.
-   const {loadDesktopPackage}=await import('../../dist/src/host/desktop-r10.js');
-   const {desktopRelease}=await import('../../dist/src/host/desktop-artifacts.js');
-   const {assets,coexist,version,digest}=part;
-   if(assets!==desktopRelease.assets[0].sha256)throw Error('Desktop assets changed');
-   const pkg={root,version,digest,files:[...source.files]};
-   const next=await controller.prepare({id:key,version,digest,assets,coexist,
-    load:()=>loadDesktopPackage(pkg,options.desktop)});
-   check=()=>controller.assertReady(next,expected);
-   commit=()=>controller.activate(next,expected);
-   dispose=()=>controller.discard(next);
+   try{
+    if(!enabled)throw Error('Desktop upgrade is not enabled');
+    const next=await controller.prepare(member);
+    check=()=>controller.assertReady(next,expected);
+    commit=()=>controller.activate(next,expected);
+    dispose=()=>controller.discard(next);
+   }catch(error){
+    if(initial!=='restore'||!member.paired||member.coexist!==false)throw error;
+    // Missing external pairs may disable CU. Damage to the READY member
+    // itself is never a valid reason to relax the startup proof.
+    const {rustIndexDigests}=await import('../../dist/src/host/desktop-rust.js');
+    await rustIndexDigests({root,version:part.version,digest:part.digest,assets:part.assets,files:source.files});
+    const offline=await controller.prepareUnavailable(member,options.desktop?.root);
+    check=offline.assertReady;commit=offline.activate;dispose=offline.discard;
+   }
   }
  }else if(type==='tools'){
   if(source.files?.length!==1)throw Error('Invalid tool selection');

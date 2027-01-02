@@ -473,3 +473,51 @@ it('keeps a live watch through the Pi to Codex switch and accepts a direct stop 
     codex.socket.close(); target.socket.close();
   } finally {await app.close();await cleanRosterTemp(root);}
 },90000);
+
+it.runIf(process.env.PI_COFFEE_TEST_MISHU_PROJECTS==='1')('consumes one Rust receipt handoff on the first matching turn without repeating the assignment',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'coffee-roster-')),home=join(root,'codex');
+ const app=await setupRosterPi(root,'alice',undefined,home),post=authenticated(app.host);
+ const lines=async()=> (await readFile(join(home,'mishu-input.jsonl'),'utf8')).trim().split('\n').map(s=>JSON.parse(s)).filter(e=>e.method==='turn/start');
+ try{
+  const menu=await post({action:'openRoster'});
+  const {secretaryId}=await post({action:'commitRoster',operationId:'select',rosterToken:menu.rosterToken,
+    expectedRevision:0,selectedIds:[app.targetId]});
+  const pi=await open(app.host,secretaryId,'pi');
+  const target=app.targetId;
+  const goal=await post({action:'submitGoal',operationId:'case-50',expectedRevision:1,text:'交接检查，禁止改动线上设置\n交给海港：核对接口，保留参数且禁止发布'});
+  expect(goal.tasks.map((t:any)=>t.id)).toEqual([target]);
+  await post({action:'dispatchGoal',operationId:'case-50',expectedRevision:1});
+  const current=()=>post({action:'goalStatus',operationId:'case-50'});
+  await expect.poll(async()=>(await current()).tasks[0].nativeRunId,{timeout:20000}).toBeTruthy();
+  const before=(await current()).tasks[0],roster=await post({action:'openRoster'});
+  const changed=await post({action:'switchBrain',secretaryId,expectedRevision:roster.revision,brainToken:roster.brainToken,
+    operationId:'transfer',engine:'codex',provider:'codex',model:'gpt-fake-mini'});
+  expect(changed.revision).toBe(2);
+  pi.socket.close();
+  const codex=await open(app.host,secretaryId,'codex');
+  await post({action:'openRoster'});
+  await codex.ask('foreign',app.otherId+' 进展如何？');
+  await codex.ask('first','海港进展如何？');
+  await codex.ask('after','海港进展如何？');
+  const turns=(await lines()).map(t=>JSON.stringify(t));
+  expect(turns.map(s=>s.includes('本轮交接资料'))).toEqual([false,true,false]);
+  expect(turns[1]).toContain('保留参数且禁止发布');
+  expect(turns[1]).toContain('禁止改动线上设置');
+  expect(turns[1]).toContain('没有可核实的工作记录');
+  expect((await current()).tasks[0]).toMatchObject({assignment:before.assignment,nativeRunId:before.nativeRunId});
+  expect((await current()).tasks[0].handoff).toMatchObject({mode:'lightweight',state:'consumed',requestId:'first'});
+  const after=await post({action:'openRoster'});
+  await post({action:'switchBrain',secretaryId,expectedRevision:after.revision,brainToken:after.brainToken,
+   operationId:'return',engine:'pi',provider:'fixture',model:'fixture-large'});
+  codex.socket.close();
+  const back=await open(app.host,secretaryId,'pi');
+  const offset=app.requests.length;
+  await back.ask('back-1','海港进展如何？');
+  await back.ask('back-2','海港进展如何？');
+  expect(app.requests.slice(offset).map(req=>JSON.stringify(req.messages).includes('本轮交接资料'))).toEqual([true,false]);
+  expect((await current()).tasks[0]).toMatchObject({assignment:before.assignment,nativeRunId:before.nativeRunId});
+  expect((await current()).tasks[0].handoff).toMatchObject({state:'consumed',requestId:'back-1'});
+  expect(app.starts.filter(id=>id===target)).toHaveLength(1);
+  back.socket.close();
+ }finally{await app.close();await cleanRosterTemp(root);}
+},120000);

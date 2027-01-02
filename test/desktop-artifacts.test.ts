@@ -1,8 +1,16 @@
 import {expect,it} from 'vitest';
 import {tmpdir} from 'node:os';
-import {cp,writeFile,appendFile,mkdir,mkdtemp,rm,symlink,readFile} from 'node:fs/promises';
+import {cp,writeFile,rename,mkdir,mkdtemp,rm,symlink,readFile} from 'node:fs/promises';
 import {resolve,join} from 'node:path';
 import {verifyDesktopBuild,verifyDesktopInstall,verifyDesktopAssets,desktopRelease,R16,verifyR16Install} from '../src/host/desktop-artifacts.js';
+
+// Copies of cached packages retain their read-only mode. Replace just the
+// disposable fixture inode, keeping the installed bytes and permissions intact.
+async function corruptFixture(file:string,suffix:string){
+ const temp=file+'.test-change';
+ await writeFile(temp,Buffer.concat([await readFile(file),Buffer.from(suffix)]),{flag:'wx',mode:0o600});
+ await rename(temp,file);
+}
 
 it('pins the installed R14 tree and its own file list, including the provider entry',async()=>{
  const root=await mkdtemp(join(tmpdir(),'desktopRelease-artifacts-'));
@@ -11,9 +19,9 @@ it('pins the installed R14 tree and its own file list, including the provider en
   await verifyDesktopBuild(process.cwd());
   await cp(original,root,{recursive:true});
   await verifyDesktopInstall(root);
-  await appendFile(join(root,desktopRelease.provider.entry),'changed');
+  await corruptFixture(join(root,desktopRelease.provider.entry),'changed');
   await expect(verifyDesktopInstall(root)).rejects.toThrow('desktop_install_mismatch');
-  await appendFile(join(root,'FILES.sha256'),'forged');
+  await corruptFixture(join(root,'FILES.sha256'),'forged');
   await expect(verifyDesktopInstall(root)).rejects.toThrow('desktop_inventory_mismatch');
  }finally{await rm(root,{recursive:true,force:true});}
 });
@@ -79,7 +87,7 @@ it('rejects R16 package shadowing, lock drift and modified installed code before
   await expect(verifyR16Install(root,assets)).rejects.toThrow('desktop_lock_mismatch');
   await cp(resolve('package-lock.json'),join(root,'package-lock.json'));
   const entry=join(root,prefix,R16.entry);
-  await appendFile(entry,'changed');
+  await corruptFixture(entry,'changed');
   await expect(verifyR16Install(root,assets)).rejects.toThrow('desktop_install_mismatch');
   await rm(entry);
   await symlink(resolve(prefix,R16.entry),entry);

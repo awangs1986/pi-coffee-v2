@@ -91,7 +91,11 @@ prepare(){
     node --version; npm --version; git --version
     sha256sum candidate.bundle review.md candidate/package-lock.json candidate/scripts/verification-plan.json assets/coffee-094.zip run.sh post.sh check.mjs
   } > identity.txt
-  (cd candidate && npm ci "--$mode" --ignore-scripts --no-audit --no-fund) > install.log 2>&1
+  if [[ -n ${COFFEE_CONTENT_ROOT:-} ]];then
+    (cd candidate && node scripts/release-content.mjs prepare "$mode") > install.log 2>&1
+  else
+    (cd candidate && npm ci "--$mode" --ignore-scripts --no-audit --no-fund) > install.log 2>&1
+  fi
   check_head
   sha256sum identity.txt > prepared.ok
 }
@@ -135,7 +139,7 @@ verify(){
       node scripts/review-receipt.mjs --verdict passed --evidence "$b/review.md"
     fi
     node scripts/verify.mjs --require-review .coffee-verification/review.json --receipt "$b/verified.json" \
-      --acceptance-log "$b/full.log" "${resume[@]}"
+      --release-review "$b/review.md" --acceptance-log "$b/full.log" "${resume[@]}"
   )
   check_head
   sha256sum verified.json full.log > verify.status
@@ -150,7 +154,9 @@ post(){
   check_verified
   require_tools
   export PI_COFFEE_TEST_CODEX_ROOT="$root/cli177"
-  node check.mjs verify
+  post_checks=$(node check.mjs verify)
+  [[ -n $post_checks ]] || die 'missing post checks'
+  export post_checks
   bash post.sh >> post.log 2>&1
   check_head
   printf '%s\n' "$post_key" > post.ok
@@ -163,8 +169,14 @@ archive(){
   mkdir "$out"
   cp verified-summary.json "$out/"
   tar -czf "$out/verified.tgz" verified.json candidate/.coffee-verification/review.json review.md identity.txt
-  tar -czf "$out/proof.tgz" identity.txt attempts.log bundle-check.log install.log full.log post.log results previous run.sh post.sh check.mjs
-  tar -cf - -C stage packages recovery | gzip -1c > "$out/release.tar.gz"
+  local -a extra=()
+  if [[ -n ${COFFEE_CONTENT_ROOT:-} ]];then
+    node candidate/scripts/release-content.mjs pack "$b" "$out"
+    extra=(stage-index.json)
+  else
+    tar -cf - -C stage packages recovery | gzip -1c > "$out/release.tar.gz"
+  fi
+  tar -czf "$out/proof.tgz" identity.txt attempts.log bundle-check.log install.log full.log post.log results previous run.sh post.sh check.mjs "${extra[@]}"
   (cd "$out" && sha256sum verified-summary.json verified.tgz proof.tgz release.tar.gz >SHA256SUMS)
   mv -T -n "$out" output
   [[ ! -e $out ]] || die 'output already present'

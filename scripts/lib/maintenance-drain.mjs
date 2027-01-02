@@ -24,7 +24,10 @@ export async function drainWork(driver,mode){
   const reason=blocker(state);
   if(mode==='ordinary'&&await driver.force()===true)mode='force';
   if(!reason||(mode==='force'&&reason==='active_tasks')){pin=state.queues.digest;break;}
-  if(mode==='force'||!['active_tasks','pending_queue'].includes(reason))throw Error(reason);
+  // An ordinary restart can drain its queue under preflight. Cold changes
+  // already block delivery, so release the fence if a new row raced the check.
+  const canDrain=reason==='active_tasks'||reason==='pending_queue'&&!driver.admissionFrozen;
+  if(mode==='force'||!canDrain)throw Error(reason);
   await driver.publish('preflight',reason);
   await driver.wait();
  }

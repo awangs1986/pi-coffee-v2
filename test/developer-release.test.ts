@@ -1,5 +1,5 @@
 import {it,expect} from 'vitest';
-import {mkdtemp,mkdir,writeFile,readFile,rm,symlink,chmod,rename} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,rm,symlink,chmod,rename,lstat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {execFile,execFileSync} from 'node:child_process';
@@ -180,3 +180,23 @@ it('does not accept arbitrary dependency links outside node_modules',async()=>{
   await expect(exec(process.execPath,[resolve('scripts/verify.mjs'),'--repo',f.repo,'--plan',join(f.root,'plan.json'),'--receipt',f.receipt])).rejects.toThrow();
  }finally{await rm(f.root,{recursive:true,force:true});}
 });
+
+it.runIf(process.platform==='linux')('stages immutable dependency bytes by reference and keeps mutable inputs isolated',async()=>{
+ const f=await fixture(true);
+ try{
+  const args=[resolve('scripts/release.mjs'),'stage','--fixture','--role','host','--source',f.repo,'--commit',f.commit,'--verification',f.receipt,'--config',f.config];
+  const input=join(f.repo,'node_modules','fixture','cli.js');
+  await chmod(input,0o555);
+  const env={...process.env,COFFEE_CONTENT_ROOT:join(f.root,'cache')};
+  const result=JSON.parse((await exec(process.execPath,args,{env})).stdout);
+  const dir=join(f.root,'releases',f.commit+'-host');
+  const manifest=JSON.parse(await readFile(join(dir,'release.json'),'utf8'));
+  expect(result.reusedBytes).toBeGreaterThan(0);
+  expect(manifest.content).toMatchObject({platform:process.platform,arch:process.arch,node:process.version});
+  expect(manifest.content.lock).toEqual(manifest.metadata['package-lock.json']);
+  expect(manifest.content.dependencies).toBe(createHash('sha256').update(JSON.stringify(manifest.dependencies)).digest('hex'));
+  expect((await lstat(join(dir,'node_modules/fixture/cli.js'))).ino).toBe((await lstat(input)).ino);
+  expect((await lstat(join(dir,'public/app.js'))).ino).not.toBe((await lstat(join(f.repo,'dist/public/app.js'))).ino);
+  expect(await readFile(join(f.active,'app.js'),'utf8')).toContain('old');
+ }finally{await rm(f.root,{recursive:true,force:true});}
+},15000);

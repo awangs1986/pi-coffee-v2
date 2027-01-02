@@ -100,7 +100,7 @@ it('binds the operation and status to one account, task, target and revision, in
     return execute(request);
   }});
   expect(await old.send(file)).toMatchObject({state: 'staged'});
-  for (const changed of [{scope: 'other'}, {task: 'fork'}, {task: 'other'}, {target: 'other'}, {revision: 'rotated'}]) {
+  for (const changed of [{generation: '2'}, {scope: 'other'}, {task: 'fork'}, {task: 'other'}, {target: 'other'}, {revision: 'rotated'}]) {
     const files = server.bind({...target, ...changed, execute: async () => {
       attempts++;
       throw Error('unexpected');
@@ -111,6 +111,7 @@ it('binds the operation and status to one account, task, target and revision, in
     }
   }
   active = false;
+  expect(await old.send(file)).toMatchObject({state: 'unknown'});
   expect(await old.status(file.operationId)).toMatchObject({state: 'unknown'});
   for (const direction of ['send', 'receive'] as const)
     expect(await old[direction]({...file, operationId: direction})).toMatchObject({state: 'not_sent'});

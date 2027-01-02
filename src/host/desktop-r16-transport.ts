@@ -4,24 +4,27 @@ import type {Writable} from 'node:stream';
 import {resolveAuthorizedWindowsTurn,type DesktopAuthority,type Mode} from './desktop-authority.js';
 import type {DesktopBinding} from './desktop-provider.js';
 import type {ChannelRequest as Request} from './desktop-r16-contract.js';
-import {r16DisplayCommand} from './desktop-r16-display.js';
+import {isR16RdpCommand,r16DisplayCommand} from './desktop-r16-display.js';
 import {desktopSshArgs,killRunnerChild,runRunner} from './runner-ssh.js';
 import {validSshHost} from './work-connections.js';
 
-const budgets={probe:20000,verify:45000,upload:180000,launch:15000,display:8000};
+const budgets={probe:20000,verify:45000,upload:180000,launch:15000,display:8000,command:90000};
 type Stage=keyof typeof budgets;
 export type R16SshTrace={stage:Stage;inputBytes:number;durationMs:number;timeoutMs:number;
  stdinFinished?:boolean;code?:number;stdoutType?:'string';reason?:string};
+type DesktopPlatform='windows'|'linux'|'macos';
 type Route={host:string;port:number;username:string;knownHosts:string;mode:Mode};
 const level={view:0,background:1,control:2};
 class Failure extends Error {}
 
 // Only called by the pinned Provider. No model arguments or default runner
 // selection may enter this transport. One Provider instance owns one route.
-export function r16Transport(binding:DesktopBinding,grant:DesktopAuthority,assets:string,trace?:(row:R16SshTrace)=>void){
+export function r16Transport(binding:DesktopBinding,grant:DesktopAuthority,assets:string,trace?:(row:R16SshTrace)=>void,targetPlatform:DesktopPlatform='windows'){
  const {scope,task,generation,target:{purpose,revision}}=binding;
  const {grantId,mode:ceiling}=grant;
  let route:Route;
+ // Keep one fixed cleanup capability only for the worker started by this grant.
+ let shutdown:{command:string;session:string;fixed:Awaited<ReturnType<typeof prepare>>}|undefined;
  async function prepare(command:string,{context}:Request,signal:AbortSignal){
   const mode=context.mode??'view';
   const check=async()=>{
@@ -30,7 +33,7 @@ export function r16Transport(binding:DesktopBinding,grant:DesktopAuthority,asset
       binding.generation!==generation||binding.target.purpose!==purpose||binding.target.revision!==revision)
     throw new Failure('binding_changed');
   };
-  if(!command||command.length>8000||/[\0\r\n]/.test(command))throw new Failure('invalid_bootstrap');
+  if(!command||command.length>8000||/[\0\r]/.test(command)||targetPlatform==='windows'&&command.includes('\n'))throw new Failure('invalid_bootstrap');
   if(!grant.withConnection||context.scope!==scope||context.task!==task||context.generation!==generation||
      context.target.domain!==purpose||context.target.revision!==revision||!Object.hasOwn(level,mode)||level[mode]>level[ceiling])
    throw new Failure('binding_changed');
@@ -38,7 +41,7 @@ export function r16Transport(binding:DesktopBinding,grant:DesktopAuthority,asset
   // The callback completes inside RunnerManager's serial queue. DNS and
   // the second authority check must run after that queue has been released.
   const {next,password}=await grant.withConnection(({host,port,username,platform},knownHosts,password)=>{
-   if(platform!=='windows'||!validSshHost(host)||!Number.isInteger(port)||port<1||port>65535||
+   if(platform!==targetPlatform||!validSshHost(host)||!Number.isInteger(port)||port<1||port>65535||
       !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(username)||!isAbsolute(knownHosts)||/[\0\r\n%]/.test(knownHosts))
     throw new Failure('target_changed');
    return {next:{host,port,username,knownHosts,mode},password};
@@ -102,6 +105,7 @@ export function r16Transport(binding:DesktopBinding,grant:DesktopAuthority,asset
    return await new Promise<{code:number;stdout:string}>((resolve,reject)=>{
     const chunks:Buffer[]=[];
     let bytes=0;
+    const outputLimit=stage==='command'?48*1024*1024-1024:65536;
     const fail=(error:Failure)=>{kill();reject(error);};
     const cancel=()=>fail(cancelled());
     signal.addEventListener('abort',cancel,{once:true});
@@ -111,13 +115,17 @@ export function r16Transport(binding:DesktopBinding,grant:DesktopAuthority,asset
      if(typeof code!=='number')return reject(new Failure('desktop_ssh_interrupted'));
      summary.code=code;
      if(code===0&&!summary.stdinFinished)return reject(new Failure('desktop_ssh_incomplete'));
-     summary.stdoutType='string';
-     resolve({code,stdout:Buffer.concat(chunks).toString('utf8')});
+     const output=Buffer.concat(chunks,bytes);
+     try{
+      const stdout=stage==='command'?new TextDecoder('utf-8',{fatal:true}).decode(output):output.toString('utf8');
+      summary.stdoutType='string';
+      resolve({code,stdout});
+     }catch{reject(new Failure('desktop_ssh_invalid_utf8'));}
     });
     stdout.on('error',()=>fail(new Failure('desktop_ssh_interrupted')));
     stdout.on('data',(chunk:Buffer)=>{
      bytes+=chunk.length;
-     if(bytes>65536)return fail(new Failure('desktop_ssh_output_limit'));
+     if(bytes>outputLimit)return fail(new Failure('desktop_ssh_output_limit'));
      chunks.push(chunk);
     });
     summary.stdinFinished=false;
@@ -144,7 +152,7 @@ export function r16Transport(binding:DesktopBinding,grant:DesktopAuthority,asset
    const signal=AbortSignal.any([binding.signal,attempt]);
    const {password}=await prepare('file',{context,signal},signal);
    const {username,host,port,knownHosts}=route;
-   const row={username,host,port,platform:'windows' as const,id:grantId,name:'R16',workdir:''};
+   const row={username,host,port,platform:targetPlatform,id:grantId,name:'R16',workdir:''};
    return runRunner(row,password,knownHosts,{...op,requireKnownHost:true,singleFile:true,signal},{
     row,current:async()=>!signal.aborted&&await resolveAuthorizedWindowsTurn(binding)===grant&&
      grant.grantId===grantId&&grant.mode===ceiling&&!signal.aborted
@@ -152,9 +160,8 @@ export function r16Transport(binding:DesktopBinding,grant:DesktopAuthority,asset
   },
   // Issued before starting our own RDP client. No command, destination,
   // credential lookup or new grant can be supplied on display return.
-  async reserveDisplayProbe(request:Request){
-   if(purpose!=='testing')throw Error('binding_changed');
-   const command=r16DisplayCommand();
+  async reserveDisplayProbe(request:Request,command=r16DisplayCommand()){
+   if(purpose!=='testing'||targetPlatform!=='windows')throw Error('binding_changed');
    const fixed=await prepare(command,request,AbortSignal.any([binding.signal,request.signal]));
    if(!fixed.password)throw Error('display_unavailable');
    const {host,username,port}=route;
@@ -165,8 +172,23 @@ export function r16Transport(binding:DesktopBinding,grant:DesktopAuthority,asset
    }};
   },
   async execute(command:string,input:Uint8Array|undefined,request:Request){
-   const result=await start(input?'upload':command.startsWith('where.exe ')?'probe':command===r16DisplayCommand()?'display':'verify',
+   const result=await start(input?'upload':command.startsWith('where.exe ')?'probe':
+    command===r16DisplayCommand()||isR16RdpCommand(command)?'display':'verify',
     command,request,input);
+   if(!('code' in result))throw Error('invalid_transport');
+   return result;
+  },
+  async executeCommand(command:string,input:Uint8Array,request:Request){
+   const msg=JSON.parse(Buffer.from(input).toString('utf8'));
+   if(msg.name==='open'&&typeof msg.session==='string'&&/^[a-f0-9]{64}$/.test(msg.session)){
+    shutdown={command,session:msg.session,fixed:await prepare(command,request,AbortSignal.any([binding.signal,request.signal]))};
+   }
+   const closing=msg.name==='close'&&Object.keys(msg.args??{}).length===0&&shutdown!==undefined&&
+    shutdown.command===command&&shutdown.session===msg.session&&Number.isSafeInteger(msg.id);
+   const reserved=closing?shutdown?.fixed:undefined;
+   if(closing)shutdown=undefined;
+   const result=await start('command',command,request,reserved?
+    Buffer.from(JSON.stringify({session:msg.session,id:msg.id,name:'close',args:{}})+'\n'):input,reserved);
    if(!('code' in result))throw Error('invalid_transport');
    return result;
   },
