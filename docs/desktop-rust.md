@@ -14,7 +14,7 @@
 
 `configuredDesktopProvider` 验证清单及制品，`CoffeeTools` 仅对当前目标平台、账号、任务、代次和授权创建绑定。平台从已选登录取得。Web 只为已验配平台显示新增选项，已有 POSIX 登录需经专用测试机设置明确保存才有相应设备授权。已有合法 SSH 登录即使桌面不可用也可继续使用。设备会话及助手握手由上游负责。显示设置只查状态，不自动启用 RDP。
 
-V2 的 Pi 扩展和 Codex MCP 合成调用验证接口发现、原号和回传。无副作用的本地 `desktop.status` 返回 `unverified` 不能证明远端可用。真实模型自主选择与各平台实际握手须分别记录。Windows 与 Linux 按平台取证，macOS 未验记为 NOT RUN。验收遵循 [V2 边界](r12-desktop.md#验证边界)，不代跑设备功能用例。
+V2 的 Pi 扩展和 Codex MCP 合成调用验证接口发现、原号和回传。无副作用的本地 `desktop.status` 返回 `unverified` 不能证明远端可用。真实模型自主选择与各平台实际握手须分别记录。Windows 与 Linux 按平台取证，macOS 未验记为 NOT RUN。V2 只验证插件接入。设备功能用例由桌面助手团队负责。
 
 ## 传包与输入回执
 
